@@ -2351,6 +2351,50 @@ fn import_folds_a_role_every_account_has_into_a_rule_once() {
     );
 }
 
+/// An access key or `aws login` profile named like an integration of
+/// another type comes in as `<name>-2` once, and importing again finds it
+/// there instead of adding `<name>-3`.
+#[test]
+fn import_aws_finds_what_it_renamed_last_time() {
+    let fob = Fob::new("import-aws-renamed");
+    fob.write_config(
+        "[integrations.work]\ntype = \"aws-sso\"\nstart_url = \"https://work.awsapps.com/start\"\nsso_region = \"eu-west-1\"\n\n\
+         [integrations.laptop]\ntype = \"gcp\"\n",
+    );
+    let mut text = String::from(
+        "[profile work]\nregion = eu-west-1\n\
+         [profile ops]\nsource_profile = work\nrole_arn = arn:aws:iam::111111111111:role/ops\n\
+         [profile laptop]\nlogin_session = arn:aws:iam::111111111111:user/me\nregion = us-west-2\n",
+    );
+    std::fs::write(fob.aws_config(), &text).unwrap();
+    let (_, stderr) = fob.ok(&["import", "aws", "--write"]);
+    assert!(stderr.contains("as aws-iam 'work-2'"), "{stderr}");
+    assert!(stderr.contains("as aws-login 'laptop-2'"), "{stderr}");
+
+    let (_, stderr) = fob.ok(&["import", "aws"]);
+    assert!(stderr.contains("nothing new to import"), "{stderr}");
+    assert!(
+        stderr.contains("is already configured as 'work-2'")
+            && stderr.contains("is already configured as 'laptop-2'"),
+        "{stderr}"
+    );
+
+    // A new role goes to the integration made last time.
+    text.push_str(
+        "[profile dev]\nsource_profile = work\nrole_arn = arn:aws:iam::222222222222:role/dev\n",
+    );
+    std::fs::write(fob.aws_config(), &text).unwrap();
+    let (stdout, stderr) = fob.ok(&["import", "aws"]);
+    assert!(
+        stderr.contains("is configured as 'work-2'; 1 role(s) to add"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("[integrations.work-2.roles.\"dev\"]"),
+        "{stdout}"
+    );
+}
+
 /// The account whose role signed an AWS request, from the access key ID
 /// `mount_role_credentials` hands out (`ASIA<account>`).
 fn signing_account(request: &Request) -> String {
