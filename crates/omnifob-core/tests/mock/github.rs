@@ -94,7 +94,7 @@ async fn a_sign_in_stores_the_token_with_its_account() {
 }
 
 #[tokio::test]
-async fn a_token_for_another_account_than_login_is_refused() {
+async fn a_token_for_another_account_than_username_is_refused() {
     let (_scratch, server) = setup().await;
     user(&server, "tok-2", "someone-else", None).await;
     let config = config("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n");
@@ -103,7 +103,7 @@ async fn a_token_for_another_account_than_login_is_refused() {
     let error = github::login("gh", &gh, "tok-2").await.unwrap_err();
     assert!(
         format!("{error:#}").contains(
-            "the token belongs to someone-else, but 'gh' signs in as octocat; sign in as octocat, or change `login`"
+            "the token belongs to someone-else, but 'gh' signs in as octocat; sign in as octocat, or change `username`"
         ),
         "{error:#}"
     );
@@ -111,7 +111,7 @@ async fn a_token_for_another_account_than_login_is_refused() {
 }
 
 #[tokio::test]
-async fn a_changed_login_asks_for_a_new_sign_in() {
+async fn a_changed_username_asks_for_a_new_sign_in() {
     let (_scratch, server) = setup().await;
     user(&server, "tok-3", "octocat", None).await;
     let before = config("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n");
@@ -227,7 +227,7 @@ async fn a_sync_records_the_account_and_its_organisations() {
 }
 
 #[tokio::test]
-async fn a_configured_login_gives_a_profile_before_the_sign_in() {
+async fn the_profile_exists_before_the_sign_in() {
     let (_scratch, _server) = setup().await;
     let config = config("[integrations.work]\ntype = \"github\"\nusername = \"Mona-Lisa\"\n");
     let profiles = github::discover("work", &github(&config, "work"))
