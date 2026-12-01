@@ -47,6 +47,11 @@ use crate::import_export::{
 use crate::logging::log_subscriber;
 use crate::shell::Shell;
 
+/// The variables by which fob recognises a coding agent, for the end-to-end
+/// tests, which clear them so they run alike under an agent.
+#[doc(hidden)]
+pub use agent::MARKERS as AGENT_MARKERS;
+
 pub fn main() -> ExitCode {
     // Like other command-line tools, end quietly when the reader of stdout
     // goes away (`fob list | head`) instead of panicking on a broken pipe.
