@@ -352,6 +352,8 @@ Under an agent, roles whose config names no `session_name` start sessions named 
 
 ## 2026-11-25: Default profiles per directory, in the user's config, and not for agents
 
+> Partly superseded on 2026-12-02: `fob console` takes the default too ([`fob console` opens the directory's profile](#2026-12-02-fob-console-opens-the-directorys-profile)).
+
 `[directories]` maps a directory to a profile id, which `fob exec` and `fob use` take when no profile is named; the longest matching directory wins, compared by whole path components and also through the configured directory's real path, since the working directory never holds a symbolic link (macOS's `/var` is one). The 2026-10-07 entry deferred aliases to this, and the 2026-10-09 entry asked that such a mapping stay in omnifob's config rather than in repositories: a file in the repository would carry one person's integration names to everyone who clones it. Only `exec` and `use` take the default; `creds`, `console` and the rest keep asking, since a credential printed or a console opened as a surprise is worse than a prompt. Under a coding agent the default does not apply and the error names it, because the agent rules (2026-11-16) want a command to say which profile it uses, so a permission rule can match it.
 
 ## 2026-11-25: Profiles picked by account and role
@@ -613,3 +615,7 @@ Previously, whenever a coding agent ran fob, fob wrote `omnifob-agent` into AWS 
 ## 2026-12-02: Conventional Commits in PR titles, and issue labels for tracking
 
 Squash merges make each PR title the commit subject on `main`, so the title is where the format is enforced: a small workflow checks it on `opened`, `edited`, `synchronize` and `reopened`, so retitling a PR reruns that check alone rather than the OS matrix. It is a shell regex rather than a marketplace action, so it needs no token and no third-party code. Dependabot writes `build(deps): ...` for Cargo and `ci: ...` for Actions so its PRs pass. Release notes stay hand-written in the signed tag: Conventional Commits makes the history easier to scan and the breaking changes (`!`) easy to find, not a source for generated notes. Labels stay few: `tracking`, `upstream` and `needs-live-test` say why an issue stays open, and per-provider labels would cost upkeep for little filtering on a short issue list.
+
+## 2026-12-02: `fob console` opens the directory's profile
+
+The 2026-11-25 entry kept `fob console` asking in a mapped directory, since a console opened as a surprise seemed worse than a prompt. In practice the console a person opens from a project is the account they work in there, which is the one `fob exec` already uses without asking, and the 2026-11-27 audit listed the difference as a gap. `fob console` now takes the `[directories]` default when no profile is named; `--print` and `--copy` still hand the URL only to the person who typed the command, and under an agent the default still does not apply. `fob creds` keeps asking, since it prints credentials. `--account-id` and `--role` now also work on `fob check`, `fob revoke` and `fob export gcp-adc`, the commands that pick a profile and did not take them.
