@@ -110,6 +110,16 @@ impl CloudflareConfig {
             }
         }
         check_cloudflare_ttl("ttl", self.ttl)?;
+        // The session is how long the bootstrap token lasts, and a token
+        // minted with it never outlives it.
+        if let Some(session) = self.session
+            && session <= crate::credentials::EXPIRY_MARGIN
+        {
+            return Err(format!(
+                "session must be longer than {:#}, the shortest a minted token may last",
+                crate::credentials::EXPIRY_MARGIN
+            ));
+        }
         check_ips("ips", &self.ips)?;
         if let Some(scopes) = &self.scopes
             && (scopes.is_empty() || scopes.iter().any(|s| s.trim().is_empty()))
@@ -339,6 +349,11 @@ mod tests {
                 "token_type = \"account\" needs account_id",
             ),
             ("token", "ttl = \"5m\"", "ttl must be longer than 5m"),
+            (
+                "token",
+                "session = \"5m\"",
+                "session must be longer than 5m",
+            ),
             (
                 "token",
                 "ips = [\"10.0.0.0/33\"]",

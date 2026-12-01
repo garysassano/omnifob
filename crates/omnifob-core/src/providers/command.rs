@@ -88,10 +88,11 @@ fn program_name(config: &CommandConfig) -> &str {
         .unwrap_or_default()
 }
 
-/// The program as configured, with `~/` made the home directory.
+/// The program as configured, with `~/` (or `~\` on Windows) made the home
+/// directory.
 fn program_path(config: &CommandConfig) -> anyhow::Result<std::path::PathBuf> {
     let program = program_name(config);
-    match program.strip_prefix("~/") {
+    match crate::config::command::home_relative(program) {
         Some(rest) => Ok(std::env::home_dir()
             .filter(|home| home.is_absolute())
             .context("there is no home directory to find ~/ in")?

@@ -3387,6 +3387,13 @@ async fn cloudflare_templates_are_listed_and_added() {
     // needs --replace.
     let (stdout, _) = fob.ok(&["list", "cf", "site"]);
     assert_eq!(lines(&stdout), ["cf/acme/site"]);
+    // A token that would need minting again at once is refused before any
+    // call, as `ttl` in the config is.
+    let stderr = fob.fails(&["creds", "cf/acme/site", "--ttl", "5m"]);
+    assert!(
+        stderr.contains("--ttl must be longer than 5m for Cloudflare tokens"),
+        "{stderr}"
+    );
     let stderr = fob.fails(&["cf", "add-template", "cf", "site", "-p", "Pages Write"]);
     assert!(stderr.contains("--replace"), "{stderr}");
     fob.ok(&[

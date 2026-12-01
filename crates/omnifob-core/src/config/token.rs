@@ -63,6 +63,43 @@ impl TokenConfig {
         for var in self.vars.keys() {
             check_var_name("vars", var)?;
         }
+        // One variable can hold one value: two secrets, or a secret (from
+        // `secrets` or a `preset`) and a fixed variable, set to the same one
+        // would leave which wins to the order they are exported in.
+        let mut targets: BTreeMap<String, String> = BTreeMap::new();
+        let secret_vars: Vec<(String, String)> = if self.secrets.is_empty() {
+            self.preset
+                .as_deref()
+                .and_then(|name| crate::providers::token::preset(name).ok())
+                .into_iter()
+                .flat_map(|preset| {
+                    preset.secrets.iter().flat_map(move |(_, vars)| {
+                        vars.iter().map(move |var| {
+                            ((*var).to_string(), format!("preset '{}'", preset.name))
+                        })
+                    })
+                })
+                .collect()
+        } else {
+            self.secrets
+                .iter()
+                .flat_map(|(name, vars)| {
+                    vars.iter()
+                        .map(move |var| (var.clone(), format!("secrets.{name}")))
+                })
+                .collect()
+        };
+        let fixed = self
+            .vars
+            .keys()
+            .map(|var| (var.clone(), "vars".to_string()));
+        for (var, key) in secret_vars.into_iter().chain(fixed) {
+            if let Some(first) = targets.insert(var.clone(), key.clone()) {
+                return Err(format!(
+                    "{first} and {key} both set {var}; an environment variable can hold one value"
+                ));
+            }
+        }
         if let Some(url) = &self.verify_url {
             let parsed = parse_url("verify_url", url)?;
             // The token goes to this URL: only over TLS, or to this machine.
@@ -137,6 +174,18 @@ mod tests {
             (
                 "[integrations.t.secrets]\nkey = [\"MY-KEY\"]",
                 "secrets.key: 'MY-KEY' is not an environment variable name",
+            ),
+            (
+                "[integrations.t.secrets]\na = [\"MY_KEY\"]\nb = [\"OTHER\", \"MY_KEY\"]",
+                "secrets.a and secrets.b both set MY_KEY",
+            ),
+            (
+                "vars = { MY_KEY = \"x\" }\n[integrations.t.secrets]\na = [\"MY_KEY\"]",
+                "secrets.a and vars both set MY_KEY",
+            ),
+            (
+                "preset = \"hetzner\"\nvars = { HCLOUD_TOKEN = \"x\" }",
+                "preset 'hetzner' and vars both set HCLOUD_TOKEN",
             ),
             (
                 "preset = \"hetzner\"\nvars = { \"1X\" = \"y\" }",

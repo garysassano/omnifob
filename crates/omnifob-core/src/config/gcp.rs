@@ -52,6 +52,18 @@ impl GcpConfig {
         }
         for (label, sa) in &self.service_accounts {
             check_service_account_email(&format!("service_accounts.{label}.email"), &sa.email)?;
+            super::check_not_blank(
+                &format!("service_accounts.{label}.project"),
+                sa.project.as_deref(),
+            )?;
+            if let Some(scopes) = &sa.scopes
+                && (scopes.is_empty() || scopes.iter().any(|s| s.trim().is_empty()))
+            {
+                return Err(format!(
+                    "service_accounts.{label}.scopes must name at least one scope, and none may \
+                     be empty; leave it out for the default"
+                ));
+            }
             for delegate in &sa.delegates {
                 check_service_account_email(
                     &format!("service_accounts.{label}.delegates"),
@@ -160,6 +172,26 @@ mod tests {
                 error.contains(&format!("service_accounts.ci.email '{bad}' must be")),
                 "{error}"
             );
+        }
+        for (extra, message) in [
+            (
+                "project = \" \"",
+                "service_accounts.ci.project must not be empty",
+            ),
+            (
+                "scopes = []",
+                "service_accounts.ci.scopes must name at least one scope",
+            ),
+            (
+                "scopes = [\"\"]",
+                "service_accounts.ci.scopes must name at least one scope",
+            ),
+        ] {
+            let error = gcp(&format!(
+                "email = \"ci@p.iam.gserviceaccount.com\"\n{extra}"
+            ))
+            .unwrap_err();
+            assert!(error.contains(message), "{extra}: {error}");
         }
         let error =
             gcp("email = \"ci@p.iam.gserviceaccount.com\"\ndelegates = [\"x/y@p\"]").unwrap_err();

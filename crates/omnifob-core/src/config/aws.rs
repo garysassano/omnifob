@@ -59,6 +59,7 @@ impl AwsSsoConfig {
         check_region("sso_region", &self.sso_region)?;
         if let Some(region) = &self.region {
             check_region("region", region)?;
+            check_same_partition("region", region, "sso_region", &self.sso_region)?;
         }
         if self.scopes.is_empty() || self.scopes.iter().any(|s| s.trim().is_empty()) {
             return Err(
@@ -178,6 +179,22 @@ fn check_region_partition(key: &str, region: &str, role_arn: &str) -> Result<(),
     if role != of_region {
         return Err(format!(
             "{key} {region} is in the {of_region} partition, but role_arn is in {role}"
+        ));
+    }
+    Ok(())
+}
+
+/// Fails when Regions `region` and `of` are in different partitions: the
+/// credentials belong to the partition of `of`, so exporting `region` would
+/// send every call to endpoints that refuse them.
+fn check_same_partition(key: &str, region: &str, of_key: &str, of: &str) -> Result<(), String> {
+    let (Ok(partition), Ok(expected)) = (Partition::of_region(region), Partition::of_region(of))
+    else {
+        return Ok(());
+    };
+    if partition != expected {
+        return Err(format!(
+            "{key} {region} is in the {partition} partition, but {of_key} {of} is in {expected}, which the credentials belong to"
         ));
     }
     Ok(())
@@ -798,6 +815,7 @@ impl AwsLoginConfig {
         check_region("login_region", &self.login_region)?;
         if let Some(region) = &self.region {
             check_region("region", region)?;
+            check_same_partition("region", region, "login_region", &self.login_region)?;
         }
         for (label, role) in &self.roles {
             role.validate(&self.login_region)
@@ -1171,10 +1189,11 @@ mod tests {
             error.contains("source_region cn-north-1 is in the aws-cn partition"),
             "{error}"
         );
-        // ...also when it comes from region.
+        // ...also when it comes from region, which the portal already
+        // keeps in its own partition.
         let error = cross_partition_error("us-east-1", "region = \"us-gov-west-1\"", GOV_ROLE);
         assert!(
-            error.contains("region (the default source_region)"),
+            error.contains("region us-gov-west-1 is in the aws-us-gov partition, but sso_region"),
             "{error}"
         );
 
@@ -1512,7 +1531,22 @@ mod tests {
             Config::parse(&format!("[integrations.u]\ntype = \"aws-iam\"\n{extra}")).map(|_| ())
         };
         let error = |result: anyhow::Result<()>| format!("{:#}", result.unwrap_err());
-        assert!(sso("sso_region = \"eu-west-1\"\nregion = \"us-gov-west-1\"").is_ok());
+        assert!(sso("sso_region = \"eu-west-1\"\nregion = \"us-east-1\"").is_ok());
+        // The credentials belong to the portal's partition, and so must the
+        // Region they are used in.
+        assert!(
+            error(sso("sso_region = \"eu-west-1\"\nregion = \"us-gov-west-1\"")).contains(
+                "region us-gov-west-1 is in the aws-us-gov partition, but sso_region eu-west-1 is in aws"
+            )
+        );
+        let login = |extra: &str| {
+            Config::parse(&format!(
+                "[integrations.l]\ntype = \"aws-login\"\nlogin_region = \"cn-north-1\"\n{extra}"
+            ))
+            .map(|_| ())
+        };
+        assert!(login("region = \"cn-northwest-1\"").is_ok());
+        assert!(error(login("region = \"eu-west-1\"")).contains("but login_region cn-north-1"));
         // Isolated Regions pass the shape check; the console refuses them later.
         assert!(sso("sso_region = \"us-isob-east-1\"").is_ok());
         let bad = "attacker.example#";

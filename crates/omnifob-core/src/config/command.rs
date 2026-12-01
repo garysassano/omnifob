@@ -77,6 +77,14 @@ pub enum CommandFormat {
 /// `{ttl_seconds}` in an argument.
 pub const TTL_PLACEHOLDER: &str = "{ttl_seconds}";
 
+/// What follows `~/` in a program under the home directory, or `~\` on
+/// Windows, where both separators work.
+pub(crate) fn home_relative(program: &str) -> Option<&str> {
+    program
+        .strip_prefix("~/")
+        .or_else(|| program.strip_prefix("~\\").filter(|_| cfg!(windows)))
+}
+
 impl CommandConfig {
     pub(super) fn validate(&self) -> Result<(), String> {
         let Some(program) = self.command.first() else {
@@ -92,7 +100,7 @@ impl CommandConfig {
         }
         let path = std::path::Path::new(program);
         let bare = path.components().count() == 1 && !program.contains(['/', '\\']);
-        if !bare && !path.is_absolute() && !program.starts_with("~/") {
+        if !bare && !path.is_absolute() && home_relative(program).is_none() {
             return Err(format!(
                 "command: '{program}' must be a program name on PATH, an absolute path or one under ~/, not relative to wherever fob runs"
             ));
@@ -175,6 +183,11 @@ mod tests {
         assert_eq!(c.timeout(), jiff::SignedDuration::from_mins(2));
         assert!(command("command = [\"saml2aws\", \"--duration={ttl_seconds}\"]\nttl = \"1h\"\nformat = \"credential-process\"\nregion = \"eu-west-1\"").is_ok());
         assert!(command("command = [\"~/bin/creds\"]\nname = \"ci\"\ntimeout = \"30s\"").is_ok());
+        // `~\` is the home directory on Windows only.
+        assert_eq!(
+            command("command = ['~\\bin\\creds.exe']").is_ok(),
+            cfg!(windows)
+        );
         for (extra, message) in [
             ("command = []", "command must name a program"),
             ("command = [\" \"]", "command must name a program"),
