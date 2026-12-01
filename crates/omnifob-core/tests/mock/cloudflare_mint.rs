@@ -122,16 +122,16 @@ async fn user_token_is_scoped_named_and_old_tokens_are_pruned() {
         .and(path("/user/tokens"))
         .and(query_param("page", "1"))
         .respond_with(ok(json!([
-            { "id": "old-ours", "name": "omnifob:cf/a/t@2026-10-01T00:00:00Z", "status": "expired" },
-            { "id": "old-expiry", "name": "omnifob:cf/a/t@x", "status": "active", "expires_on": "2026-10-06T11:00:00Z" },
-            { "id": "fresh-ours", "name": "omnifob:cf/a/t@y", "status": "active", "expires_on": "2026-10-06T13:00:00Z" },
+            { "id": "tracked-expired", "name": "omnifob t", "status": "expired" },
+            { "id": "tracked-past-expiry", "name": "omnifob t", "status": "active", "expires_on": "2026-10-06T11:00:00Z" },
+            { "id": "tracked-fresh", "name": "omnifob t", "status": "active", "expires_on": "2026-10-06T13:00:00Z" },
             { "id": "theirs", "name": "terraform", "status": "expired" },
-            { "id": "tracked-old", "name": "omnifob t", "status": "expired" },
+            { "id": "untracked-prefix", "name": "omnifob:cf/a/t@2026-10-01T00:00:00Z", "status": "expired" },
             { "id": "bootstrap", "name": "omnifob bootstrap", "status": "expired" }
         ])))
         .mount(&server)
         .await;
-    for id in ["old-ours", "old-expiry", "tracked-old"] {
+    for id in ["tracked-expired", "tracked-past-expiry"] {
         Mock::given(method("DELETE"))
             .and(path(format!("/user/tokens/{id}")))
             .respond_with(ok(json!({ "id": id })))
@@ -139,9 +139,9 @@ async fn user_token_is_scoped_named_and_old_tokens_are_pruned() {
             .mount(&server)
             .await;
     }
-    // Never touched: a live legacy token, someone else's token, and an
-    // omnifob-looking name that omnifob did not mint (the bootstrap).
-    for id in ["fresh-ours", "theirs", "bootstrap"] {
+    // Never touched: a live tracked token, someone else's token, and
+    // untracked omnifob-looking names (such as a bootstrap token).
+    for id in ["tracked-fresh", "theirs", "untracked-prefix", "bootstrap"] {
         Mock::given(method("DELETE"))
             .and(path(format!("/user/tokens/{id}")))
             .respond_with(ok(json!({})))
@@ -156,9 +156,14 @@ async fn user_token_is_scoped_named_and_old_tokens_are_pruned() {
         r#""Workers Scripts Edit", "DNS Write", "Zone Read", "User Details Read""#,
     );
     let mut catalog = Catalog::default();
-    catalog
-        .minted
-        .insert("cf/a/t".into(), vec!["tracked-old".into()]);
+    catalog.minted.insert(
+        "cf/a/t".into(),
+        vec![
+            "tracked-expired".into(),
+            "tracked-past-expiry".into(),
+            "tracked-fresh".into(),
+        ],
+    );
     let creds = mint(
         &client,
         &config,
@@ -172,8 +177,8 @@ async fn user_token_is_scoped_named_and_old_tokens_are_pruned() {
     .unwrap();
     assert_eq!(
         catalog.minted["cf/a/t"],
-        ["new"],
-        "the new token is tracked, the deleted one forgotten"
+        ["tracked-fresh", "new"],
+        "the live and new tokens are tracked, the deleted ones forgotten"
     );
 
     assert_eq!(creds.env["CLOUDFLARE_API_TOKEN"], "minted-secret");
@@ -666,25 +671,15 @@ async fn revoke_deletes_only_this_profiles_tokens() {
         .respond_with(ok(json!([
             { "id": "n1", "name": "omnifob workers", "status": "active" },
             { "id": "n2", "name": "omnifob workers", "status": "active" },
-            { "id": "a1", "name": "omnifob:cf/acct/workers@2026-10-06T12:00:00Z", "status": "active" },
-            { "id": "a2", "name": "omnifob:cf/acct/workers@2026-10-06T13:00:00Z", "status": "active" },
-            { "id": "b1", "name": "omnifob:cf/acct/workers-2@2026-10-06T13:00:00Z", "status": "active" },
-            { "id": "c1", "name": "omnifob:cf/acct/dns-edit@2026-10-06T13:00:00Z", "status": "active" },
+            { "id": "n3", "name": "omnifob workers", "status": "active" },
+            { "id": "u1", "name": "omnifob:cf/acct/workers@2026-10-06T12:00:00Z", "status": "active" },
             { "id": "d1", "name": "terraform", "status": "active" }
         ])))
         .mount(&server)
         .await;
-    // n1 is tracked for this profile; n2 has the same name but belongs to
-    // another profile; a1 and a2 are legacy names of this profile.
-    for (id, times) in [
-        ("n1", 1),
-        ("n2", 0),
-        ("a1", 1),
-        ("a2", 1),
-        ("b1", 0),
-        ("c1", 0),
-        ("d1", 0),
-    ] {
+    // n1 and n3 are tracked for this profile; n2 has the same name but belongs
+    // to another profile; u1 and d1 are untracked.
+    for (id, times) in [("n1", 1), ("n2", 0), ("n3", 1), ("u1", 0), ("d1", 0)] {
         Mock::given(method("DELETE"))
             .and(path(format!("/user/tokens/{id}")))
             .respond_with(ok(json!({ "id": id })))
@@ -695,7 +690,7 @@ async fn revoke_deletes_only_this_profiles_tokens() {
     let mut catalog = Catalog::default();
     catalog
         .minted
-        .insert("cf/acct/workers".into(), vec!["n1".into()]);
+        .insert("cf/acct/workers".into(), vec!["n1".into(), "n3".into()]);
     catalog
         .minted
         .insert("cf/other/workers".into(), vec!["n2".into()]);
@@ -708,7 +703,7 @@ async fn revoke_deletes_only_this_profiles_tokens() {
     )
     .await
     .unwrap();
-    assert_eq!(n, 3);
+    assert_eq!(n, 2);
     assert!(!catalog.minted.contains_key("cf/acct/workers"));
     assert_eq!(catalog.minted["cf/other/workers"], ["n2"]);
 }
@@ -992,6 +987,7 @@ impl SignedIn {
                 "expires_at": Timestamp::now() + jiff::SignedDuration::from_hours(1),
                 "refresh_token": null,
                 "scopes": [],
+                "client_id": "x",
             }),
         )
         .unwrap();
@@ -1083,7 +1079,7 @@ async fn logout_under_oauth_revokes_the_minted_tokens_of_every_account() {
         "acct-b",
         json!([
             { "id": "b1", "name": "omnifob workers", "status": "active" },
-            { "id": "b2", "name": "omnifob:cf/acct-b/dns@2026-10-06T13:00:00Z", "status": "active" }
+            { "id": "b2", "name": "omnifob dns", "status": "active" }
         ]),
     )
     .await;
@@ -1091,7 +1087,7 @@ async fn logout_under_oauth_revokes_the_minted_tokens_of_every_account() {
         ("acct-a", "a1", 1),
         ("acct-a", "a9", 0),
         ("acct-b", "b1", 1),
-        ("acct-b", "b2", 1),
+        ("acct-b", "b2", 0),
     ] {
         cf.deletes(account, id, ok(json!({ "id": id })), times)
             .await;
@@ -1102,7 +1098,7 @@ async fn logout_under_oauth_revokes_the_minted_tokens_of_every_account() {
     let deleted = providers::revoke_all("cf", &cf.integration, &accounts)
         .await
         .unwrap();
-    assert_eq!(deleted, 3);
+    assert_eq!(deleted, 2);
     let saved = SignedIn::load_catalog().unwrap();
     assert!(saved.minted.is_empty(), "{:?}", saved.minted);
 

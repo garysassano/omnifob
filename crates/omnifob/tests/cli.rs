@@ -3529,6 +3529,7 @@ permissions = ["Workers Scripts Write"]
             "expires_at": "2000-01-01T00:00:00Z",
             "refresh_token": "oauth-refresh-1",
             "scopes": ["account-api-tokens.write", "workers-scripts.write"],
+            "client_id": "client-1",
         }),
     );
     fob.ok(&["sync"]);
