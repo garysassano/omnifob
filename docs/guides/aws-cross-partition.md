@@ -138,6 +138,8 @@ The user ID is shown in IAM Identity Center > Users > the user (User ID). Keep t
 
 > **Tried live:** the token carried `identity_store_user_id`, a UUID-shaped user ID. It did **not** carry `identity_store_arn`, which AWS's table lists, so do not put `<issuer host>:identity_store_arn` in a trust policy: an absent key fails `ArnEquals` and the role refuses every token. It did not carry `mfa_present` either. AWS documents that claim as `"true"` when the principal authenticated with MFA and left out otherwise; whether an Identity Center sign-in with MFA sets it is **not yet tried**, so do not require `<issuer host>:mfa_present` until you have seen it in your own token.
 
+If your Identity Center instance has turned on the simplified trusted identity propagation experience, its tokens should also carry the user name, in an `origin_identity` claim. A token from an instance on the legacy experience, the default, carries no such claim (checked again on 2026-12-01), and omnifob has not tried one from the simplified experience, so pin by `identity_store_user_id` until you have seen the claim in your own token.
+
 ## Using the profile
 
 `fob sync` adds the profile; then use it like any other: `fob exec acme/gov-audit/Audit -- aws sts get-caller-identity`, `fob use`, `fob creds`, `fob console`. `fob check acme/gov-audit/Audit` checks the credentials with `GetCallerIdentity` in the destination Region.
