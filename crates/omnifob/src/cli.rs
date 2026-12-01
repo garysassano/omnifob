@@ -57,7 +57,7 @@ pub(crate) enum Command {
         /// Start a device sign-in and return at once, after printing where to
         /// approve it and the code; `--wait` then finishes it. For agents and
         /// scripts, which see a command's output only when it ends (AWS IAM
-        /// Identity Center and Azure)
+        /// Identity Center, Azure, and GitHub with an OAuth app)
         #[arg(
             long,
             conflicts_with_all = ["wait", "token_stdin", "from_clipboard", "device_code"]

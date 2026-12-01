@@ -12,6 +12,10 @@ pub struct GitHubConfig {
     /// the token belongs to.
     #[serde(default)]
     pub login: Option<String>,
+    /// The client ID of the OAuth app `fob login` signs in through, with
+    /// GitHub's device flow. Without it, `fob login` takes a pasted token.
+    #[serde(default)]
+    pub client_id: Option<String>,
     /// The browser in `[browsers]` that this integration's sign-ins and
     /// consoles open in; by default the system's.
     #[serde(default)]
@@ -22,6 +26,16 @@ impl GitHubConfig {
     pub(super) fn validate(&self) -> Result<(), String> {
         if let Some(login) = &self.login {
             check_login(login).map_err(|e| format!("login: {e}"))?;
+        }
+        if let Some(id) = &self.client_id
+            && (id.is_empty()
+                || !id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-'))
+        {
+            return Err(format!(
+                "client_id: '{id}' is not an OAuth app's client ID (letters, digits, . _ -)"
+            ));
         }
         Ok(())
     }
@@ -65,6 +79,9 @@ mod tests {
             let error = github(&format!("login = \"{bad}\"")).unwrap_err();
             assert!(error.contains("is not a GitHub login"), "{bad}: {error}");
         }
+        assert!(github("client_id = \"Ov23liAbC.d_e-1\"").is_ok());
+        let error = github("client_id = \"a b\"").unwrap_err();
+        assert!(error.contains("is not an OAuth app's client ID"), "{error}");
         let error = github("host = \"ghe.example.com\"").unwrap_err();
         assert!(error.contains("unknown field `host`"), "{error}");
     }

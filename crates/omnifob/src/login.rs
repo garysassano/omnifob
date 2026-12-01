@@ -351,6 +351,25 @@ impl App {
                 let arn = aws::iam::login(name, config, &key_id, &secret).await?;
                 eprintln!("fob: the access key belongs to {arn}; it stays in the keychain");
             }
+            Integration::GitHub(config)
+                if !token_stdin && !from_clipboard && github::client_id(config).is_some() =>
+            {
+                let account = github::device_login(name, config, |start| {
+                    eprintln!("fob: approve the sign-in for '{name}' on GitHub");
+                    eprintln!("     {}", start.url);
+                    eprintln!("     code: {}", start.user_code);
+                    if let Some(login) = &config.login {
+                        eprintln!("     Sign in to GitHub as {login} there first.");
+                    }
+                    if !no_browser
+                        && let Err(e) = crate::browser::open(&self.config, name, &start.url)
+                    {
+                        eprintln!("fob: could not open a browser ({e}); open the URL above");
+                    }
+                })
+                .await?;
+                eprintln!("fob: the token acts as {}", account.describe());
+            }
             Integration::GitHub(config) => {
                 let token = if token_stdin {
                     let mut token = String::new();
@@ -446,7 +465,10 @@ impl App {
         force: bool,
     ) -> anyhow::Result<()> {
         let integration = self.config.integration(name)?;
-        if !matches!(integration, Integration::AwsSso(_) | Integration::Azure(_)) {
+        if !matches!(
+            integration,
+            Integration::AwsSso(_) | Integration::Azure(_) | Integration::GitHub(_)
+        ) {
             bail!(two_step_only(name));
         }
         if !force && self.keeps_sign_in(name, integration).await {
@@ -463,6 +485,10 @@ impl App {
             }
             Integration::Azure(config) => {
                 let started = azure::start_device_login(name, config).await?;
+                (started.url, started.user_code, started.expires_at)
+            }
+            Integration::GitHub(config) => {
+                let started = github::start_device_login(name, config).await?;
                 (started.url, started.user_code, started.expires_at)
             }
             _ => unreachable!("checked above"),
@@ -487,6 +513,7 @@ impl App {
         let pending = match integration {
             Integration::AwsSso(_) => aws::sso::has_pending_login(name)?,
             Integration::Azure(_) => azure::has_pending_login(name)?,
+            Integration::GitHub(_) => github::has_pending_login(name)?,
             _ => bail!(two_step_only(name)),
         };
         // `--start` kept a sign-in that works, so there is nothing to wait for.
@@ -498,6 +525,10 @@ impl App {
             Integration::Azure(config) => {
                 let username = azure::finish_device_login(name, config).await?;
                 eprintln!("fob: signed in to Entra ID as {username}");
+            }
+            Integration::GitHub(config) => {
+                let account = github::finish_device_login(name, config).await?;
+                eprintln!("fob: the token acts as {}", account.describe());
             }
             _ => unreachable!("checked above"),
         }
@@ -608,7 +639,7 @@ impl App {
 /// Why `--start` and `--wait` do not apply to integration `name`.
 fn two_step_only(name: &str) -> String {
     format!(
-        "--start and --wait apply to device sign-ins (AWS IAM Identity Center and Azure); `fob login {name}` signs in to '{name}' through a browser on this machine instead"
+        "--start and --wait apply to device sign-ins (AWS IAM Identity Center, Azure, and GitHub with an OAuth app); `fob login {name}` signs in to '{name}' through a browser on this machine instead"
     )
 }
 
