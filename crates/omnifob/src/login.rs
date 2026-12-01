@@ -28,36 +28,39 @@ static LINK_MODE: std::sync::OnceLock<LinkMode> = std::sync::OnceLock::new();
 /// can open here (SSH, a container, no display), opened for agents and
 /// scripts otherwise, and as the person picks, once per run, at a terminal;
 /// the menu stays on screen with its answer marked.
-fn link_mode(no_browser: bool) -> LinkMode {
+fn link_mode(no_browser: bool) -> anyhow::Result<LinkMode> {
     if no_browser || omnifob_core::oauth::browser_is_elsewhere() {
-        return LinkMode::Show;
+        return Ok(LinkMode::Show);
     }
     if !interactive() {
-        return LinkMode::Open;
+        return Ok(LinkMode::Open);
     }
-    *LINK_MODE.get_or_init(|| {
-        const PROMPT: &str = "Sign-in pages";
-        const CHOICES: [&str; 2] = ["Open in my browser", "Show me the links"];
-        let picked = dialoguer::Select::new()
-            .with_prompt(PROMPT)
-            .items(CHOICES)
-            .default(0)
-            .report(false)
-            .interact_on_opt(&Term::stderr());
-        let picked = matches!(picked, Ok(Some(1))) as usize;
-        // dialoguer clears the menu once answered; draw it again as it was,
-        // marker on the answer, so nothing on screen disappears.
-        eprintln!("{PROMPT}:");
-        for (i, choice) in CHOICES.iter().enumerate() {
-            eprintln!("{} {choice}", if i == picked { ">" } else { " " });
-        }
-        eprintln!();
-        if picked == 1 {
-            LinkMode::Show
-        } else {
-            LinkMode::Open
-        }
-    })
+    if let Some(&mode) = LINK_MODE.get() {
+        return Ok(mode);
+    }
+    const PROMPT: &str = "Sign-in pages";
+    const CHOICES: [&str; 2] = ["Open in my browser", "Show me the links"];
+    let picked = dialoguer::Select::new()
+        .with_prompt(PROMPT)
+        .items(CHOICES)
+        .default(0)
+        .report(false)
+        .interact_on_opt(&Term::stderr())?
+        .context("sign-in cancelled")?;
+    // dialoguer clears the menu once answered; draw it again as it was,
+    // marker on the answer, so nothing on screen disappears.
+    eprintln!("{PROMPT}:");
+    for (i, choice) in CHOICES.iter().enumerate() {
+        eprintln!("{} {choice}", if i == picked { ">" } else { " " });
+    }
+    eprintln!();
+    let mode = if picked == 1 {
+        LinkMode::Show
+    } else {
+        LinkMode::Open
+    };
+    let _ = LINK_MODE.set(mode);
+    Ok(mode)
 }
 
 /// A device sign-in's code, bold yellow at a terminal.
@@ -180,8 +183,8 @@ impl App {
                 } else {
                     aws::sso::Flow::for_this_session()
                 };
+                let mode = link_mode(no_browser)?;
                 aws::sso::login(name, config, flow, |prompt| {
-                    link_mode(no_browser);
                     match &prompt.user_code {
                         Some(_) => {
                             eprintln!("fob: approve the sign-in for '{name}' on any device");
@@ -193,7 +196,7 @@ impl App {
                             );
                         }
                     }
-                    self.open_or_copy(name, &prompt.url, prompt.user_code.as_deref(), no_browser);
+                    self.open_or_copy(name, &prompt.url, prompt.user_code.as_deref(), mode);
                 })
                 .await?;
             }
@@ -208,18 +211,22 @@ impl App {
                 if !browser_here && !interactive() {
                     bail!("no terminal to paste the AWS code into; run `fob login {name}` in one");
                 }
+                let mode = if browser_here {
+                    Some(link_mode(no_browser)?)
+                } else {
+                    None
+                };
                 let identity = aws::login::login(
                     name,
                     config,
                     browser_here,
                     |url| {
-                        if browser_here {
-                            link_mode(no_browser);
+                        if let Some(mode) = mode {
                             eprintln!("fob: pick the console session for '{name}' in your browser");
                             eprintln!(
                                 "     The browser must run on this machine; elsewhere, use --device-code."
                             );
-                            self.open_or_copy(name, url, None, no_browser);
+                            self.open_or_copy(name, url, None, mode);
                         } else {
                             eprintln!(
                                 "fob: open this on any device, pick the console session for '{name}', and copy the code AWS shows"
@@ -249,18 +256,22 @@ impl App {
                 if !browser_here && !interactive() {
                     bail!("no terminal to paste Google's code into; run `fob login {name}` in one");
                 }
+                let mode = if browser_here {
+                    Some(link_mode(no_browser)?)
+                } else {
+                    None
+                };
                 let email = gcp::login(
                     name,
                     config,
                     browser_here,
                     |url| {
-                        if browser_here {
-                            link_mode(no_browser);
+                        if let Some(mode) = mode {
                             eprintln!("fob: approve the sign-in for '{name}' in your browser");
                             eprintln!(
                                 "     The browser must run on this machine; elsewhere, use --device-code."
                             );
-                            self.open_or_copy(name, url, None, no_browser);
+                            self.open_or_copy(name, url, None, mode);
                         } else {
                             eprintln!(
                                 "fob: open this on any device, approve the sign-in for '{name}', and copy the code Google shows"
@@ -285,8 +296,8 @@ impl App {
                     return Ok(());
                 }
                 let browser_here = !device_code && !omnifob_core::oauth::browser_is_elsewhere();
+                let mode = link_mode(no_browser)?;
                 let username = azure::login(name, config, browser_here, |prompt| {
-                    link_mode(no_browser);
                     match prompt.user_code {
                         Some(_) => {
                             eprintln!("fob: approve the sign-in for '{name}' on any device");
@@ -298,7 +309,7 @@ impl App {
                             );
                         }
                     }
-                    self.open_or_copy(name, prompt.url, prompt.user_code, no_browser);
+                    self.open_or_copy(name, prompt.url, prompt.user_code, mode);
                 })
                 .await?;
                 eprintln!("fob: signed in to Entra ID as {username}");
@@ -310,11 +321,11 @@ impl App {
                 if !force && self.keeps_sign_in(name, integration).await {
                     return Ok(());
                 }
+                let mode = link_mode(no_browser)?;
                 let session = cloudflare::oauth::login(name, config, |url| {
-                    link_mode(no_browser);
                     eprintln!("fob: approve the sign-in for '{name}' in your browser");
                     eprintln!("     Pick the accounts, and turn on Account API Tokens Write under Sensitive scopes.");
-                    self.open_or_copy(name, url, None, no_browser);
+                    self.open_or_copy(name, url, None, mode);
                 })
                 .await?;
                 if let Some(ends) = session {
@@ -337,10 +348,10 @@ impl App {
                             "no terminal to prompt for the token; copy it and use --from-clipboard, or pipe it to --token-stdin"
                         );
                     }
-                    link_mode(no_browser);
+                    let mode = link_mode(no_browser)?;
                     let url = cloudflare::bootstrap_url(config);
                     eprintln!("{}", cloudflare_bootstrap_help(config.minting()));
-                    self.open_or_copy(name, &url, None, no_browser);
+                    self.open_or_copy(name, &url, None, mode);
                     let typed = dialoguer::Password::new()
                         .with_prompt("Paste the token, or copy it and press Enter")
                         .allow_empty_password(true)
@@ -396,14 +407,27 @@ impl App {
                         "'{name}' signs in through its GitHub App in the browser; it takes no token"
                     );
                 }
+                if !force && self.keeps_sign_in(name, integration).await {
+                    return Ok(());
+                }
+                if agent::active() {
+                    bail!(
+                        "'{name}' signs in through a local browser redirect, which an agent cannot complete; ask the user to run `fob login {name}`"
+                    );
+                }
+                if omnifob_core::oauth::browser_is_elsewhere() {
+                    bail!(
+                        "'{name}' signs in through a local browser redirect, which cannot reach this machine over SSH or without a local browser; sign in on a machine with a browser, or use `sign_in = \"oauth\"`"
+                    );
+                }
                 if !github::app::has_app(name)? {
                     eprintln!(
                         "fob: '{name}' signs in through a private GitHub App of your own; fob creates it on your account first"
                     );
                 }
-                link_mode(no_browser);
+                let mode = link_mode(no_browser)?;
                 let open = |url: &str| {
-                    self.open_or_copy(name, url, None, no_browser);
+                    self.open_or_copy(name, url, None, mode);
                 };
                 let account = github::app::login(name, config, |step| match step {
                     github::app::Step::Create(url) => {
@@ -427,19 +451,22 @@ impl App {
             Integration::GitHub(config)
                 if !token_stdin && !from_clipboard && config.sign_in == GitHubSignIn::Oauth =>
             {
+                if !force && self.keeps_sign_in(name, integration).await {
+                    return Ok(());
+                }
                 let mut config = config.clone();
                 let registering = config.client_id.is_none() && interactive() && !agent::active();
                 if registering {
                     config.client_id =
                         Some(self.github_oauth_app(name, &config.username, no_browser)?);
                 }
+                let mode = link_mode(no_browser)?;
                 let account = github::device_login(name, &config, |start| {
-                    link_mode(no_browser);
                     eprintln!(
                         "fob: approve the sign-in to '{name}' on GitHub, as {}",
                         config.username
                     );
-                    self.open_or_copy(name, &start.url, Some(&start.user_code), no_browser);
+                    self.open_or_copy(name, &start.url, Some(&start.user_code), mode);
                 })
                 .await?;
                 eprintln!("fob: the token acts as {}", account.describe());
@@ -457,7 +484,7 @@ impl App {
                             "no terminal to prompt for the token; copy it and use --from-clipboard, or pipe it to --token-stdin"
                         );
                     }
-                    link_mode(no_browser);
+                    let mode = link_mode(no_browser)?;
                     let url = github::new_token_url(name, config);
                     let account = format!(" as {}", config.username);
                     if config.token_kind() == GitHubTokenKind::Classic {
@@ -469,7 +496,7 @@ impl App {
                             "fob: create a fine-grained personal access token{account} on GitHub; the page opens with its owner, a 30-day expiry and the permissions gh and git need filled in. Choose its repositories there, then Generate:"
                         );
                     }
-                    self.open_or_copy(name, &url, None, no_browser);
+                    self.open_or_copy(name, &url, None, mode);
                     let typed = dialoguer::Password::new()
                         .with_prompt("Paste the token, or copy it and press Enter")
                         .allow_empty_password(true)
@@ -535,11 +562,10 @@ impl App {
     /// opened here, and a blank line to end the step. Callers ask
     /// [`link_mode`] before printing their step's title, so the question
     /// comes first.
-    fn open_or_copy(&self, name: &str, url: &str, code: Option<&str>, no_browser: bool) {
+    fn open_or_copy(&self, name: &str, url: &str, code: Option<&str>, mode: LinkMode) {
         let short = url.split('?').next().unwrap_or(url);
         let short = short.trim_start_matches("https://");
         let link = dialoguer::console::style(url).cyan();
-        let mode = link_mode(no_browser);
         let mut on_clipboard = false;
         match mode {
             LinkMode::Open => match crate::browser::open(&self.config, name, url) {
@@ -586,7 +612,7 @@ impl App {
         no_browser: bool,
     ) -> anyhow::Result<String> {
         let term = Term::stderr();
-        link_mode(no_browser);
+        let mode = link_mode(no_browser)?;
         eprintln!(
             "fob: register an OAuth app for '{name}' on GitHub, as {username} (once per account)"
         );
@@ -595,7 +621,7 @@ impl App {
         eprintln!("     • untick Expire user access tokens");
         eprintln!("     • click Register application, then copy the Client ID");
         let url = github::new_oauth_app_url(username);
-        self.open_or_copy(name, &url, None, no_browser);
+        self.open_or_copy(name, &url, None, mode);
         let is_client_id = |id: &str| {
             !id.is_empty()
                 && id
@@ -722,9 +748,9 @@ impl App {
             }
             _ => unreachable!("checked above"),
         };
-        link_mode(no_browser);
+        let mode = link_mode(no_browser)?;
         eprintln!("fob: approve the sign-in for '{name}' on any device");
-        self.open_or_copy(name, &url, Some(&code), no_browser);
+        self.open_or_copy(name, &url, Some(&code), mode);
         eprintln!(
             "fob: then run `fob login {name} --wait`, before the code expires at {}",
             expires_at.strftime("%H:%M UTC")

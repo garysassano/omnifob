@@ -4291,3 +4291,102 @@ fn a_github_account_signs_in_through_an_oauth_app_by_default() {
     let stderr = fob.fails(&["list"]);
     assert!(stderr.contains("add sign_in = \"token\""), "{stderr}");
 }
+
+#[test]
+fn shim_works_with_invalid_config_and_app_login_refuses_under_agent() {
+    let fob = Fob::new("gh-shim-and-app-agent");
+    fob.write_config("this is not valid toml = [");
+    let shims = fob.root.join("shims");
+    fob.ok(&["shim", "gh", "--dir", shims.to_str().unwrap()]);
+    let expected = if cfg!(windows) { "gh.cmd" } else { "gh" };
+    assert!(shims.join(expected).is_file());
+
+    // `sign_in = "app"` refuses cleanly under an agent instead of waiting on a
+    // local browser redirect.
+    fob.write_config(
+        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"app\"\n",
+    );
+    let output = fob.run_as_agent(&["login", "gh"]);
+    let (_, stderr) = texts(&output);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("local browser redirect") && stderr.contains("fob login gh"),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gh_passes_through_local_and_enterprise_commands_and_handles_bare_repos() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fob = Fob::new("gh-passthrough-bare");
+    fob.write_config(
+        "[integrations.me]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"token\"\n",
+    );
+    let bin = fob.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("gh");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\necho \"token=${GH_TOKEN:-} ent=${GH_ENTERPRISE_TOKEN:-} args=$*\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        [bin.clone()]
+            .into_iter()
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+
+    // Local command (`gh --version`) runs even with no signed-in accounts and
+    // outside a repository, and scrubs ambient GH_TOKEN.
+    let output = fob
+        .command(&["gh", "--version"])
+        .current_dir(&fob.root)
+        .env("PATH", &path)
+        .env("GH_TOKEN", "ambient")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stdout, "token= ent= args=--version\n");
+
+    // GitHub Enterprise (`GH_HOST` or `-R ghe...`) passes through with
+    // `GH_ENTERPRISE_TOKEN` preserved and no `github.com` token injected.
+    let output = fob
+        .command(&["gh", "pr", "list"])
+        .current_dir(&fob.root)
+        .env("PATH", &path)
+        .env("GH_HOST", "ghe.example.com")
+        .env("GH_ENTERPRISE_TOKEN", "ghe-tok")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stdout, "token= ent=ghe-tok args=pr list\n");
+
+    // Bare repository counts as inside a repository (reports no signed-in
+    // account rather than "outside a repository").
+    let bare = fob.root.join("bare.git");
+    let init = Command::new("git")
+        .args(["init", "--bare", "-q"])
+        .arg(&bare)
+        .env("HOME", fob.home())
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let output = fob
+        .command(&["gh", "pr", "list"])
+        .current_dir(&bare)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    let (_, stderr) = texts(&output);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("no GitHub account is signed in"),
+        "{stderr}"
+    );
+}

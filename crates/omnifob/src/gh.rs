@@ -28,6 +28,12 @@ use crate::App;
 /// The line that marks a file as a fob shim, so the real gh is never one.
 const SHIM_MARK: &str = "fob shim:";
 
+/// Tracks `fob gh` nesting depth so a misconfigured wrapper cannot loop
+/// forever and legitimate nested `gh` calls (aliases, extensions) do not print
+/// a spurious `GH_TOKEN` warning.
+const SHIM_DEPTH_VAR: &str = "OMNIFOB_GH_SHIM";
+const MAX_SHIM_DEPTH: u32 = 8;
+
 /// Git variables that point git at another repository or configuration;
 /// dropped before git is asked for the account and for gh itself, so both
 /// act on the repository of the current directory.
@@ -60,6 +66,102 @@ fn command_index(args: &[String]) -> Option<usize> {
     args.iter().position(|a| !a.starts_with('-'))
 }
 
+/// Splits a gh alias expansion into words, respecting single quotes, double
+/// quotes and backslash escapes outside single quotes.
+fn split_shell_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                } else {
+                    current.push(c);
+                }
+            }
+            Some('"') => {
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        if matches!(next, '"' | '\\' | '$' | '`') {
+                            current.push(next);
+                        } else {
+                            current.push('\\');
+                            current.push(next);
+                        }
+                    } else {
+                        current.push('\\');
+                    }
+                } else {
+                    current.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    in_word = true;
+                }
+                '\\' => {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                        in_word = true;
+                    }
+                }
+                c if c.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut current));
+                        in_word = false;
+                    }
+                }
+                _ => {
+                    current.push(c);
+                    in_word = true;
+                }
+            },
+            Some(_) => unreachable!(),
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    words
+}
+
+/// Substitutes gh alias placeholders (`$1`..`$9`) inside `words` using
+/// `extra`, returning the expanded words and the count of extra args consumed.
+fn substitute_alias_placeholders(words: Vec<String>, extra: &[String]) -> (Vec<String>, usize) {
+    let mut max_used = 0usize;
+    let replaced = words
+        .into_iter()
+        .map(|word| {
+            let mut out = String::with_capacity(word.len());
+            let mut chars = word.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '$'
+                    && let Some(&d) = chars.peek()
+                    && ('1'..='9').contains(&d)
+                {
+                    chars.next();
+                    let idx = (d as usize) - ('1' as usize);
+                    max_used = max_used.max(idx + 1);
+                    if let Some(val) = extra.get(idx) {
+                        out.push_str(val);
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        })
+        .collect();
+    (replaced, max_used.min(extra.len()))
+}
+
 /// `args` with an ordinary gh alias in the command's place replaced by its
 /// expansion; `expansion` looks an alias up. Shell aliases (`!...`) run
 /// commands no first word can police, and are left as they are.
@@ -77,14 +179,42 @@ pub(crate) fn expand_alias(
     let Some(expanded) = expansion(&args[at]) else {
         return args.to_vec();
     };
-    let words: Vec<String> = expanded.split_whitespace().map(str::to_string).collect();
+    if expanded.trim_start().starts_with('!') {
+        return args.to_vec();
+    }
+    let words = split_shell_words(&expanded);
     if words.is_empty() || words[0].starts_with('!') {
         return args.to_vec();
     }
+    let extra = &args[at + 1..];
+    let (words, consumed) = substitute_alias_placeholders(words, extra);
     let mut out = args[..at].to_vec();
     out.extend(words);
-    out.extend_from_slice(&args[at + 1..]);
+    out.extend_from_slice(&extra[consumed..]);
     out
+}
+
+/// Whether `args` is a local command (`gh`, `--version`, `--help`, `help`,
+/// `version`, `completion`, or `<cmd> --help`) that never talks to GitHub.
+pub(crate) fn is_local_command(args: &[String]) -> bool {
+    if args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--help")
+    {
+        return true;
+    }
+    let Some(at) = command_index(args) else {
+        return true;
+    };
+    match args[at].as_str() {
+        "help" | "version" | "completion" => true,
+        "auth" => matches!(
+            args.get(at + 1).map(String::as_str),
+            Some("help" | "--help" | "-h")
+        ),
+        _ => args.get(at + 1).map(String::as_str) == Some("-h"),
+    }
 }
 
 /// Refuses what would sign gh in or out or print a token: `gh auth` other
@@ -106,14 +236,38 @@ pub(crate) fn check_auth(args: &[String]) -> anyhow::Result<()> {
             other.unwrap_or("<no subcommand>")
         ),
     }
-    for arg in rest {
+    let mut iter = rest.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--hostname" {
+            let _ = iter.next();
+            continue;
+        }
         let flag = arg.split('=').next().unwrap_or_default();
         let shows_token = if flag.starts_with("--") {
             flag == "--show-token"
+        } else if let Some(shorts) = flag.strip_prefix('-') {
+            let mut saw_t = false;
+            let mut chars = shorts.chars();
+            while let Some(c) = chars.next() {
+                if c == 't' {
+                    saw_t = true;
+                    break;
+                }
+                if c == 'h' {
+                    // `-h` takes a hostname: anything left in this word is the
+                    // hostname (`-hgithub.com`), otherwise the next word is.
+                    if chars.next().is_none() && !arg.contains('=') {
+                        let _ = iter.next();
+                    }
+                    break;
+                }
+            }
+            saw_t
         } else {
-            // gh auth status's short flags are -a, -h and -t, so a cluster
-            // with a t carries --show-token.
-            flag.starts_with('-') && flag.contains('t')
+            false
         };
         if shows_token {
             bail!(
@@ -124,82 +278,400 @@ pub(crate) fn check_auth(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The owner in a repository named as gh takes it: `OWNER/REPO`,
-/// `HOST/OWNER/REPO` or a URL. `None` for another host than github.com.
-fn owner_of_repo(spec: &str) -> Option<String> {
-    let (host, path) = match spec.split_once("://") {
-        Some((_, rest)) => rest.split_once('/').unwrap_or((rest, "")),
-        None => {
-            let parts: Vec<&str> = spec.split('/').collect();
-            match parts.as_slice() {
-                [owner, repo] if !repo.is_empty() => ("github.com", *owner),
-                [host, owner, repo] if !repo.is_empty() => (*host, *owner),
-                _ => return None,
-            }
-        }
-    };
-    let host = host.rsplit('@').next().unwrap_or(host);
-    if !host.eq_ignore_ascii_case("github.com") && !host.eq_ignore_ascii_case("www.github.com") {
-        return None;
-    }
-    let owner = path.split('/').next().unwrap_or_default();
-    omnifob_core::config::check_login(owner).ok()?;
-    Some(owner.to_string())
+/// Whether `host` is github.com (ignoring case, optional `www.` and `:port`).
+fn is_github_dot_com(host: &str) -> bool {
+    let host = host.split(':').next().unwrap_or(host);
+    host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com")
 }
 
-/// The owner of the repository or organisation a gh command names, if it
-/// names one: `-R`/`--repo`, `GH_REPO` (`gh_repo`), a github.com URL, the
-/// repository of `gh repo clone|view|fork|...`, or the `repos/OWNER` or
-/// `orgs/OWNER` path of `gh api`.
-pub(crate) fn named_owner(args: &[String], gh_repo: Option<&str>) -> Option<String> {
-    let mut iter = args.iter().peekable();
-    while let Some(arg) = iter.next() {
-        let value = if arg == "-R" || arg == "--repo" {
-            iter.peek().map(|v| v.as_str())
-        } else {
-            arg.strip_prefix("--repo=")
-                .or_else(|| arg.strip_prefix("-R").filter(|v| !v.is_empty()))
-        };
-        if let Some(owner) = value.and_then(owner_of_repo) {
-            return Some(owner);
+/// Parses a standalone URL (`https://...`, `http://...`, `ssh://...`,
+/// `git://...`) or SCP-style SSH repository (`git@host:owner/repo.git`) into
+/// `(host, owner)`. Prose containing `://` is rejected.
+fn parse_url_spec(spec: &str) -> Option<(String, Option<String>)> {
+    let lower = spec.to_ascii_lowercase();
+    for scheme in ["https://", "http://", "ssh://", "git://"] {
+        if lower.starts_with(scheme) {
+            let rest = &spec[scheme.len()..];
+            let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+            let host_port = authority.rsplit('@').next().unwrap_or(authority);
+            let host = host_port.split(':').next().unwrap_or(host_port);
+            if host.is_empty() || host.chars().any(char::is_whitespace) {
+                return None;
+            }
+            if host.eq_ignore_ascii_case("api.github.com") {
+                let mut parts = path.trim_start_matches('/').split('/');
+                let owner = match (parts.next(), parts.next()) {
+                    (Some("repos" | "orgs"), Some(owner)) => {
+                        let owner = owner.split(['?', '#']).next().unwrap_or_default();
+                        omnifob_core::config::check_login(owner)
+                            .ok()
+                            .map(|()| owner.to_string())
+                    }
+                    _ => None,
+                };
+                return Some(("github.com".to_string(), owner));
+            }
+            let owner = path
+                .split('/')
+                .next()
+                .unwrap_or_default()
+                .split(['?', '#'])
+                .next()
+                .unwrap_or_default();
+            let owner = omnifob_core::config::check_login(owner)
+                .ok()
+                .map(|()| owner.to_string());
+            return Some((host.to_string(), owner));
         }
     }
-    if let Some(owner) = gh_repo.and_then(owner_of_repo) {
-        return Some(owner);
-    }
-    let positional: Vec<&str> = args
-        .iter()
-        .map(String::as_str)
-        .filter(|a| !a.starts_with('-'))
-        .collect();
-    if let Some(owner) = positional
-        .iter()
-        .filter(|a| a.contains("://"))
-        .find_map(|a| owner_of_repo(a))
+    // SCP-style SSH URL: `git@github.com:owner/repo.git`
+    if let Some((user_host, path)) = spec.split_once(':')
+        && user_host.contains('@')
+        && !user_host.contains('/')
+        && !user_host.chars().any(char::is_whitespace)
+        && path.contains('/')
     {
-        return Some(owner);
+        let host = user_host.rsplit('@').next().unwrap_or_default();
+        if host.is_empty() {
+            return None;
+        }
+        let owner = path
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or_default();
+        let owner = omnifob_core::config::check_login(owner)
+            .ok()
+            .map(|()| owner.to_string());
+        return Some((host.to_string(), owner));
     }
+    None
+}
+
+/// Parses a repository argument (`OWNER/REPO`, `HOST/OWNER/REPO`, URL, or SCP
+/// SSH spec) into `(explicit_host, owner)`.
+fn parse_repo_spec(spec: &str) -> Option<(Option<String>, Option<String>)> {
+    if let Some((host, owner)) = parse_url_spec(spec) {
+        return Some((Some(host), owner));
+    }
+    let parts: Vec<&str> = spec.split('/').collect();
+    match parts.as_slice() {
+        [owner, repo] if !repo.is_empty() => {
+            omnifob_core::config::check_login(owner).ok()?;
+            Some((None, Some((*owner).to_string())))
+        }
+        [host, owner, repo] if !host.is_empty() && !repo.is_empty() => {
+            let owner = omnifob_core::config::check_login(owner)
+                .ok()
+                .map(|()| (*owner).to_string());
+            Some((Some((*host).to_string()), owner))
+        }
+        _ => None,
+    }
+}
+
+/// Which GitHub host and (for github.com) repository owner a `gh` command
+/// targets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TargetHost {
+    /// A github.com command naming an owner or organisation.
+    GitHubOwner(String),
+    /// A github.com command naming no owner.
+    GitHub,
+    /// A non-github.com GitHub Enterprise host.
+    Enterprise(String),
+}
+
+/// Long flags across `gh` subcommands that consume the following argument when
+/// written without `=`.
+fn takes_value_long(flag: &str) -> bool {
+    matches!(
+        flag,
+        "--repo"
+            | "--hostname"
+            | "--jq"
+            | "--template"
+            | "--json"
+            | "--method"
+            | "--header"
+            | "--field"
+            | "--raw-field"
+            | "--input"
+            | "--cache"
+            | "--preview"
+            | "--body"
+            | "--body-file"
+            | "--title"
+            | "--base"
+            | "--head"
+            | "--label"
+            | "--assignee"
+            | "--reviewer"
+            | "--milestone"
+            | "--project"
+            | "--state"
+            | "--limit"
+            | "--author"
+            | "--search"
+            | "--app"
+            | "--org"
+            | "--owner"
+            | "--visibility"
+            | "--description"
+            | "--homepage"
+            | "--license"
+            | "--gitignore"
+            | "--source"
+            | "--team"
+            | "--remote"
+            | "--remote-name"
+            | "--branch"
+            | "--workflow"
+            | "--event"
+            | "--status"
+            | "--commit"
+            | "--user"
+            | "--comment"
+            | "--reason"
+            | "--format"
+            | "--output"
+            | "--dir"
+            | "--pattern"
+            | "--target"
+            | "--notes"
+            | "--notes-file"
+            | "--discussion-category"
+            | "--tag"
+            | "--file"
+            | "--filename"
+            | "--desc"
+            | "--env"
+            | "--type"
+            | "--sort"
+            | "--order"
+            | "--match"
+            | "--language"
+            | "--topic"
+            | "--updated"
+            | "--created"
+            | "--merged"
+            | "--closed"
+            | "--add-label"
+            | "--remove-label"
+            | "--add-assignee"
+            | "--remove-assignee"
+            | "--add-reviewer"
+            | "--remove-reviewer"
+            | "--add-project"
+            | "--remove-project"
+            | "--merge-method"
+    )
+}
+
+/// Short flags that consume the following argument when written standalone
+/// (never overlapping with bool flags like `-w`, `-i`, `-d`, `-s`, `-p`, `-c`).
+fn takes_value_short(flag: &str, is_auth: bool) -> bool {
+    if is_auth && flag == "-h" {
+        return true;
+    }
+    matches!(
+        flag,
+        "-R" | "-X"
+            | "-H"
+            | "-f"
+            | "-F"
+            | "-q"
+            | "-t"
+            | "-b"
+            | "-B"
+            | "-L"
+            | "-A"
+            | "-S"
+            | "-m"
+            | "-l"
+            | "-r"
+    )
+}
+
+/// Resolves which host and (for github.com) repository owner a `gh` command
+/// targets, inspecting `-R`/`--repo`, `--hostname`, `GH_REPO`, `GH_HOST`,
+/// standalone URL arguments, `gh repo <subcmd> <repo>`, and `gh api` paths.
+pub(crate) fn resolve_target(
+    args: &[String],
+    gh_repo: Option<&str>,
+    gh_host: Option<&str>,
+) -> TargetHost {
+    let default_enterprise = gh_host
+        .map(str::trim)
+        .filter(|h| !h.is_empty() && !is_github_dot_com(h))
+        .map(str::to_string);
+    let is_auth = command_index(args).is_some_and(|i| args[i] == "auth");
+    let mut repo_flag: Option<&str> = None;
+    let mut host_flag: Option<&str> = None;
+    let mut positional: Vec<&str> = Vec::new();
+    let mut i = 0;
+    let mut after_double_dash = false;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if after_double_dash {
+            positional.push(arg);
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-R" || arg == "--repo" {
+            if let Some(v) = args.get(i + 1) {
+                repo_flag = Some(v.as_str());
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(v) = arg
+            .strip_prefix("--repo=")
+            .or_else(|| arg.strip_prefix("-R").filter(|v| !v.is_empty()))
+        {
+            repo_flag = Some(v);
+            i += 1;
+            continue;
+        }
+        if arg == "--hostname" || (is_auth && arg == "-h") {
+            if let Some(v) = args.get(i + 1) {
+                host_flag = Some(v.as_str());
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--hostname=").or_else(|| {
+            if is_auth {
+                arg.strip_prefix("-h").filter(|v| !v.is_empty())
+            } else {
+                None
+            }
+        }) {
+            host_flag = Some(v);
+            i += 1;
+            continue;
+        }
+        if arg.starts_with("--") {
+            if !arg.contains('=') && takes_value_long(arg) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            if takes_value_short(arg, is_auth) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        positional.push(arg);
+        i += 1;
+    }
+
+    if let Some(host) = host_flag.filter(|h| !h.is_empty())
+        && !is_github_dot_com(host)
+    {
+        return TargetHost::Enterprise(host.to_string());
+    }
+
+    // Explicit `-R`/`--repo` takes precedence over `GH_REPO` (even when it
+    // targets a non-github.com host).
+    if let Some(spec) = repo_flag {
+        if let Some((explicit_host, owner)) = parse_repo_spec(spec) {
+            if let Some(host) = explicit_host {
+                if !is_github_dot_com(&host) {
+                    return TargetHost::Enterprise(host);
+                }
+                return owner.map_or(TargetHost::GitHub, TargetHost::GitHubOwner);
+            }
+            if let Some(host) = default_enterprise {
+                return TargetHost::Enterprise(host);
+            }
+            return owner.map_or(TargetHost::GitHub, TargetHost::GitHubOwner);
+        }
+        return default_enterprise.map_or(TargetHost::GitHub, TargetHost::Enterprise);
+    }
+
+    if let Some(spec) = gh_repo
+        && let Some((explicit_host, owner)) = parse_repo_spec(spec)
+    {
+        if let Some(host) = explicit_host {
+            if !is_github_dot_com(&host) {
+                return TargetHost::Enterprise(host);
+            }
+            return owner.map_or(TargetHost::GitHub, TargetHost::GitHubOwner);
+        }
+        if let Some(host) = default_enterprise {
+            return TargetHost::Enterprise(host);
+        }
+        return owner.map_or(TargetHost::GitHub, TargetHost::GitHubOwner);
+    }
+
+    // Standalone URLs or SCP SSH URLs in positional arguments.
+    for arg in &positional {
+        if let Some((host, owner)) = parse_url_spec(arg) {
+            if !is_github_dot_com(&host) {
+                return TargetHost::Enterprise(host);
+            }
+            if let Some(owner) = owner {
+                return TargetHost::GitHubOwner(owner);
+            }
+        }
+    }
+
+    if let Some(host) = default_enterprise {
+        return TargetHost::Enterprise(host);
+    }
+
     match positional.as_slice() {
         [
             "repo",
             "clone" | "view" | "fork" | "edit" | "delete" | "archive" | "unarchive" | "sync",
             repo,
             ..,
-        ] => owner_of_repo(repo),
+        ] => match parse_repo_spec(repo) {
+            Some((Some(host), _)) if !is_github_dot_com(&host) => TargetHost::Enterprise(host),
+            Some((_, Some(owner))) => TargetHost::GitHubOwner(owner),
+            _ => TargetHost::GitHub,
+        },
         ["api", path, ..] => {
             let path = path.trim_start_matches('/');
             let mut parts = path.split('/');
             match (parts.next(), parts.next()) {
                 (Some("repos" | "orgs"), Some(owner)) => {
-                    let owner = owner.split('?').next().unwrap_or_default();
-                    omnifob_core::config::check_login(owner)
-                        .ok()
-                        .map(|()| owner.to_string())
+                    let owner = owner.split(['?', '#']).next().unwrap_or_default();
+                    if omnifob_core::config::check_login(owner).is_ok() {
+                        TargetHost::GitHubOwner(owner.to_string())
+                    } else {
+                        TargetHost::GitHub
+                    }
                 }
-                _ => None,
+                _ => TargetHost::GitHub,
             }
         }
-        _ => None,
+        _ => TargetHost::GitHub,
+    }
+}
+
+/// The owner of the repository or organisation a gh command names, if it
+/// names one on github.com.
+#[cfg(test)]
+pub(crate) fn named_owner(args: &[String], gh_repo: Option<&str>) -> Option<String> {
+    match resolve_target(args, gh_repo, None) {
+        TargetHost::GitHubOwner(owner) => Some(owner),
+        TargetHost::GitHub | TargetHost::Enterprise(_) => None,
     }
 }
 
@@ -294,6 +766,11 @@ pub(crate) const PASS_VAR: &str = "OMNIFOB_GIT_CREDENTIAL_PASS";
 /// `WSLENV`), and the answer refused unless it is for `username`.
 fn borrowed_token(username: &str) -> anyhow::Result<String> {
     use std::io::Write;
+    if username.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
+        bail!(
+            "git returned an invalid username for github.com; refusing to ask credential helpers"
+        );
+    }
     let wslenv = match std::env::var("WSLENV") {
         Ok(v) if !v.is_empty() => format!("{v}:GIT_TERMINAL_PROMPT/w:GCM_INTERACTIVE/w"),
         _ => "GIT_TERMINAL_PROMPT/w:GCM_INTERACTIVE/w".to_string(),
@@ -356,14 +833,38 @@ fn git_output(args: &[&str]) -> Option<String> {
     (out.status.success() && !text.is_empty()).then_some(text)
 }
 
-/// The real gh on `PATH`: the first `gh` that is not a fob shim.
+/// Executable file names `gh` can have on this platform.
+fn gh_names() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["gh.exe", "gh.cmd", "gh.bat"]
+    } else {
+        &["gh"]
+    }
+}
+
+/// Whether `path` is a regular file that can be executed on this platform.
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
+}
+
+/// The real gh on `PATH`: the first executable `gh` that is not a fob shim.
 fn real_gh() -> anyhow::Result<PathBuf> {
-    let names: &[&str] = if cfg!(windows) { &["gh.exe"] } else { &["gh"] };
     let path = std::env::var_os("PATH").unwrap_or_default();
     for dir in std::env::split_paths(&path) {
-        for name in names {
+        for name in gh_names() {
             let candidate = dir.join(name);
-            if candidate.is_file() && !is_shim(&candidate) {
+            if is_executable_file(&candidate) && !is_shim(&candidate) {
                 return Ok(candidate);
             }
         }
@@ -382,19 +883,135 @@ fn is_shim(file: &Path) -> bool {
     String::from_utf8_lossy(&head[..n]).contains(SHIM_MARK)
 }
 
+/// Candidate `config.yml` directories for `gh` on this platform.
+fn gh_config_dirs() -> Vec<PathBuf> {
+    if let Some(dir) = std::env::var_os("GH_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return vec![PathBuf::from(dir)];
+    }
+    let mut dirs = Vec::new();
+    #[cfg(windows)]
+    if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(appdata).join("GitHub CLI"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(xdg).join("gh"));
+    }
+    if let Some(home) = std::env::home_dir() {
+        dirs.push(home.join(".config").join("gh"));
+    }
+    dirs
+}
+
+/// Strips a single layer of YAML single or double quotes around a scalar,
+/// unescaping doubled single quotes (`''`) or basic double-quoted escapes.
+fn unquote_yaml_scalar(value: &str) -> String {
+    if let Some(inner) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        return inner.replace("''", "'");
+    }
+    if let Some(inner) = value.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    value.to_string()
+}
+
+/// Matches a YAML mapping line (`key: rest`, `"key": rest`, `'key': rest`) for
+/// `name` at column 0 and returns the trimmed value after `:`.
+fn strip_yaml_key<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let rest = line
+        .strip_prefix(name)
+        .and_then(|r| r.strip_prefix(':'))
+        .or_else(|| {
+            line.strip_prefix('"')
+                .and_then(|r| r.strip_prefix(name))
+                .and_then(|r| r.strip_prefix("\":"))
+        })
+        .or_else(|| {
+            line.strip_prefix('\'')
+                .and_then(|r| r.strip_prefix(name))
+                .and_then(|r| r.strip_prefix("':"))
+        })?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+/// Extracts alias `name`'s expansion from `gh alias list` YAML output,
+/// supporting inline scalars, quoted keys/values, and YAML block scalars
+/// (`|`, `|-`, `>`, `>-`).
+pub(crate) fn parse_alias_list(list: &str, name: &str) -> Option<String> {
+    let mut lines = list.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(value) = strip_yaml_key(line, name) else {
+            continue;
+        };
+        if matches!(value, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
+            let folded = value.starts_with('>');
+            let mut block = Vec::new();
+            let mut indent: Option<usize> = None;
+            while let Some(&next) = lines.peek() {
+                if next.trim().is_empty() {
+                    block.push("");
+                    lines.next();
+                    continue;
+                }
+                let leading = next.len() - next.trim_start_matches(' ').len();
+                if leading == 0 {
+                    break;
+                }
+                let base = *indent.get_or_insert(leading);
+                let cut = base.min(leading);
+                block.push(&next[cut..]);
+                lines.next();
+            }
+            while block.last() == Some(&"") {
+                block.pop();
+            }
+            let sep = if folded { " " } else { "\n" };
+            return Some(block.join(sep));
+        }
+        return Some(unquote_yaml_scalar(value));
+    }
+    None
+}
+
+/// Whether `config.yml` mentions `name` as a YAML key (plain or quoted).
+fn config_mentions_alias(config: &str, name: &str) -> bool {
+    config
+        .lines()
+        .any(|line| strip_yaml_key(line.trim_start(), name).is_some())
+}
+
 /// The alias `name` stands for in gh's configuration, when it has one.
 /// `gh alias list` costs a gh start-up, so it only runs when the config
 /// file mentions the name.
 fn alias_expansion(gh: &Path, name: &str) -> Option<String> {
-    let dir = std::env::var_os("GH_CONFIG_DIR")
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("XDG_CONFIG_HOME")
-                .map(|d| PathBuf::from(d).join("gh"))
-                .or_else(|| std::env::home_dir().map(|h| h.join(".config").join("gh")))
-        })?;
-    let config = std::fs::read_to_string(dir.join("config.yml")).ok()?;
-    if !config.contains(&format!("{name}:")) {
+    let mentioned = gh_config_dirs()
+        .into_iter()
+        .filter_map(|dir| std::fs::read_to_string(dir.join("config.yml")).ok())
+        .any(|config| config_mentions_alias(&config, name));
+    if !mentioned {
         return None;
     }
     let out = Command::new(gh)
@@ -404,20 +1021,74 @@ fn alias_expansion(gh: &Path, name: &str) -> Option<String> {
         .output()
         .ok()?;
     let list = String::from_utf8_lossy(&out.stdout);
-    let expansion = list
-        .lines()
-        .find_map(|line| line.strip_prefix(&format!("{name}: ")))?
-        .trim();
-    let unquoted = expansion
-        .strip_prefix('\'')
-        .and_then(|e| e.strip_suffix('\''))
-        .or_else(|| {
-            expansion
-                .strip_prefix('"')
-                .and_then(|e| e.strip_suffix('"'))
-        })
-        .unwrap_or(expansion);
-    Some(unquoted.to_string())
+    parse_alias_list(&list, name)
+}
+
+/// Whether `a` and `b` name the same directory, resolving symlinks when
+/// possible and ignoring ASCII case on Windows.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let a = std::fs::canonicalize(a).unwrap_or_else(|_| a.to_path_buf());
+    let b = std::fs::canonicalize(b).unwrap_or_else(|_| b.to_path_buf());
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+/// `fob shim gh`: writes a `gh` into `dir` that runs `fob gh`.
+pub(crate) fn shim(tool: &str, dir: Option<&Path>, force: bool) -> anyhow::Result<()> {
+    if tool != "gh" {
+        bail!("fob writes a shim for gh only");
+    }
+    let dir = match dir {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::home_dir()
+            .context("no home directory; pass --dir")?
+            .join(".local")
+            .join("bin"),
+    };
+    let (name, text) = if cfg!(windows) {
+        (
+            "gh.cmd",
+            format!(
+                "@rem {SHIM_MARK} gh runs as the GitHub account of the repository it acts on (fob help gh)\r\n@fob gh %*\r\n"
+            ),
+        )
+    } else {
+        (
+            "gh",
+            format!(
+                "#!/bin/sh\n# {SHIM_MARK} gh runs as the GitHub account of the repository it acts on (fob help gh)\nexec fob gh \"$@\"\n"
+            ),
+        )
+    };
+    let file = dir.join(name);
+    if file.exists() && !is_shim(&file) && !force {
+        bail!(
+            "{} exists and is not fob's shim; move it away, or pass --force to replace it",
+            file.display()
+        );
+    }
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    std::fs::write(&file, text).with_context(|| format!("writing {}", file.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))?;
+    }
+    eprintln!("fob: wrote {}", file.display());
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let first = std::env::split_paths(&path)
+        .find(|d| gh_names().iter().any(|n| is_executable_file(&d.join(n))));
+    if !first.as_deref().is_some_and(|d| same_dir(d, &dir)) {
+        eprintln!(
+            "fob: put {} before gh's own directory on PATH, or `gh` still runs the real one",
+            dir.display()
+        );
+    }
+    Ok(())
 }
 
 impl App {
@@ -445,8 +1116,7 @@ impl App {
     /// elsewhere, inside a repository or not, the global value applies,
     /// usually your own account. Without one, the only signed-in account.
     fn account_here(&self) -> anyhow::Result<Here> {
-        let in_repo =
-            git_output(&["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true");
+        let in_repo = git_output(&["rev-parse", "--git-dir"]).is_some();
         let username = git_output(&[
             "config",
             "--global",
@@ -478,13 +1148,51 @@ impl App {
     /// `fob gh <args>`: runs the real gh with the token of the account for
     /// the repository the command acts on.
     pub(crate) async fn gh(&mut self, args: &[String]) -> anyhow::Result<ExitCode> {
+        let depth: u32 = std::env::var(SHIM_DEPTH_VAR)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        if depth >= MAX_SHIM_DEPTH {
+            bail!(
+                "fob gh was invoked recursively ({depth} levels deep); check that PATH contains the real gh, not another wrapper pointing back to fob"
+            );
+        }
+        let next_depth = (depth + 1).to_string();
         let gh = real_gh()?;
         let checked = expand_alias(args, |name| alias_expansion(&gh, name));
         check_auth(&checked)?;
+        if is_local_command(&checked) {
+            let mut cmd = Command::new(&gh);
+            cmd.args(args);
+            for var in TOKEN_VARS.iter().chain(GIT_VARS) {
+                cmd.env_remove(var);
+            }
+            cmd.env_remove(omnifob_core::context::VAULT_PASSPHRASE_VAR);
+            cmd.env(SHIM_DEPTH_VAR, &next_depth);
+            return crate::exec::run_replacing(cmd, &gh.display().to_string());
+        }
+        let target = resolve_target(
+            &checked,
+            std::env::var("GH_REPO").ok().as_deref(),
+            std::env::var("GH_HOST").ok().as_deref(),
+        );
+        let owner = match target {
+            TargetHost::Enterprise(host) => {
+                tracing::debug!("gh targets GitHub Enterprise host {host}; passing through");
+                let mut cmd = Command::new(&gh);
+                cmd.args(args);
+                cmd.env_remove(omnifob_core::context::VAULT_PASSPHRASE_VAR);
+                cmd.env(SHIM_DEPTH_VAR, &next_depth);
+                return crate::exec::run_replacing(cmd, &gh.display().to_string());
+            }
+            TargetHost::GitHubOwner(owner) => Some(owner),
+            TargetHost::GitHub => None,
+        };
         if TOKEN_VARS[..2]
             .iter()
             .any(|v| std::env::var_os(v).is_some())
             && std::env::var_os("OMNIFOB_PROFILE").is_none()
+            && depth == 0
         {
             eprintln!(
                 "fob: ignoring GH_TOKEN/GITHUB_TOKEN from the environment; gh gets the token of this repository's account"
@@ -492,8 +1200,6 @@ impl App {
         }
         let accounts = self.github_accounts()?;
         let explicit = std::env::var("OMNIFOB_PROFILE").ok();
-        let owner = named_owner(&checked, std::env::var("GH_REPO").ok().as_deref());
-        let mut here_error = None;
         let picked = pick(
             &accounts,
             explicit.as_deref(),
@@ -501,15 +1207,11 @@ impl App {
             || match self.account_here() {
                 Ok(here) => here,
                 Err(e) => {
-                    let why = format!("{e:#}");
-                    here_error = Some(e);
-                    Here::None(why)
+                    tracing::debug!("finding this repository's account: {e:#}");
+                    Here::None(format!("{e:#}"))
                 }
             },
         )?;
-        if let Some(e) = here_error {
-            tracing::debug!("finding this repository's account: {e:#}");
-        }
         let (token, profile_id) = match picked {
             Picked::Profile(id) => {
                 if crate::agent::active() && !self.config.agent.allows(&id) {
@@ -541,6 +1243,7 @@ impl App {
             cmd.env_remove(var);
         }
         cmd.env("GH_TOKEN", token);
+        cmd.env(SHIM_DEPTH_VAR, &next_depth);
         match profile_id {
             Some(id) => cmd.env("OMNIFOB_PROFILE", id),
             None => cmd.env_remove("OMNIFOB_PROFILE"),
@@ -568,59 +1271,6 @@ impl App {
                 orgs: Vec::new(),
             },
         ))
-    }
-
-    /// `fob shim gh`: writes a `gh` into `dir` that runs `fob gh`.
-    pub(crate) fn shim(&self, tool: &str, dir: Option<&Path>, force: bool) -> anyhow::Result<()> {
-        if tool != "gh" {
-            bail!("fob writes a shim for gh only");
-        }
-        let dir = match dir {
-            Some(dir) => dir.to_path_buf(),
-            None => std::env::home_dir()
-                .context("no home directory; pass --dir")?
-                .join(".local")
-                .join("bin"),
-        };
-        let (name, text) = if cfg!(windows) {
-            (
-                "gh.cmd",
-                format!(
-                    "@rem {SHIM_MARK} gh runs as the GitHub account of the repository it acts on (fob help gh)\r\n@fob gh %*\r\n"
-                ),
-            )
-        } else {
-            (
-                "gh",
-                format!(
-                    "#!/bin/sh\n# {SHIM_MARK} gh runs as the GitHub account of the repository it acts on (fob help gh)\nexec fob gh \"$@\"\n"
-                ),
-            )
-        };
-        let file = dir.join(name);
-        if file.exists() && !is_shim(&file) && !force {
-            bail!(
-                "{} exists and is not fob's shim; move it away, or pass --force to replace it",
-                file.display()
-            );
-        }
-        std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-        std::fs::write(&file, text).with_context(|| format!("writing {}", file.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))?;
-        }
-        eprintln!("fob: wrote {}", file.display());
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let first = std::env::split_paths(&path).find(|d| d.join(name).is_file());
-        if first.as_deref() != Some(dir.as_path()) {
-            eprintln!(
-                "fob: put {} before gh's own directory on PATH, or `gh` still runs the real one",
-                dir.display()
-            );
-        }
-        Ok(())
     }
 }
 
@@ -668,8 +1318,47 @@ mod tests {
             let error = check_auth(&args(bad)).unwrap_err().to_string();
             assert!(error.contains("would print the token"), "{bad}: {error}");
         }
-        // A value with a t is not the flag.
-        assert!(check_auth(&args("auth status --hostname=test.example")).is_ok());
+        // A value with a t is not the flag, including attached `-h<hostname>`.
+        for ok in [
+            "auth status --hostname=test.example",
+            "auth status --hostname test.example",
+            "auth status -hgithub.com",
+            "auth status -ahgithub.com",
+            "auth status -h -t-host",
+            "auth status -- -t",
+        ] {
+            assert!(check_auth(&args(ok)).is_ok(), "{ok}");
+        }
+        assert!(check_auth(&args("auth status -thgithub.com")).is_err());
+    }
+
+    #[test]
+    fn local_commands_skip_account_selection() {
+        for local in [
+            "",
+            "--version",
+            "--help",
+            "-h",
+            "help",
+            "help pr",
+            "version",
+            "completion -s zsh",
+            "pr list --help",
+            "pr -h",
+            "auth help",
+            "auth --help",
+            "auth -h",
+        ] {
+            assert!(is_local_command(&args(local)), "{local}");
+        }
+        for remote in [
+            "pr list",
+            "auth status",
+            "auth status -h github.com",
+            "pr list -- --help",
+        ] {
+            assert!(!is_local_command(&args(remote)), "{remote}");
+        }
     }
 
     #[test]
@@ -678,6 +1367,8 @@ mod tests {
             "li" => Some("auth login".to_string()),
             "co" => Some("pr checkout".to_string()),
             "sh" => Some("!gh auth token".to_string()),
+            "pulls" => Some("api repos/$1/pulls --jq '.[].title'".to_string()),
+            "mine" => Some("pr list --search \"is:open author:@me\"".to_string()),
             _ => None,
         };
         let expanded = expand_alias(&args("li --web"), aliases);
@@ -687,12 +1378,51 @@ mod tests {
             expand_alias(&args("co 12"), aliases),
             args("pr checkout 12")
         );
+        assert_eq!(
+            expand_alias(&args("pulls acme/web"), aliases),
+            vec!["api", "repos/acme/web/pulls", "--jq", ".[].title"]
+        );
+        assert_eq!(
+            expand_alias(&args("mine"), aliases),
+            vec!["pr", "list", "--search", "is:open author:@me"]
+        );
         // Shell aliases and built-ins stay as they are.
         assert_eq!(expand_alias(&args("sh"), aliases), args("sh"));
         assert_eq!(
             expand_alias(&args("auth status"), |_| unreachable!()),
             args("auth status")
         );
+    }
+
+    #[test]
+    fn alias_list_parser_handles_yaml_quotes_and_blocks() {
+        let yaml = "\
+co: pr checkout
+\"li\": 'auth login'
+multi: |-
+    pr list
+    --state open
+quoted: \"pr list --search \\\"is:open\\\"\"
+";
+        assert_eq!(parse_alias_list(yaml, "co").as_deref(), Some("pr checkout"));
+        assert_eq!(parse_alias_list(yaml, "li").as_deref(), Some("auth login"));
+        assert_eq!(
+            parse_alias_list(yaml, "multi").as_deref(),
+            Some("pr list\n--state open")
+        );
+        assert_eq!(
+            parse_alias_list(yaml, "quoted").as_deref(),
+            Some("pr list --search \"is:open\"")
+        );
+        assert!(config_mentions_alias(
+            "aliases:\n  \"li\": auth login\n",
+            "li"
+        ));
+        assert!(config_mentions_alias(
+            "aliases:\n  'co': pr checkout\n",
+            "co"
+        ));
+        assert!(!config_mentions_alias("aliases:\n  col: pr list\n", "co"));
     }
 
     #[test]
@@ -709,9 +1439,43 @@ mod tests {
             owner("pr view https://github.com/Acme/web/pull/3").as_deref(),
             Some("Acme")
         );
+        assert_eq!(
+            owner("pr view -w https://github.com/Acme/web/pull/3").as_deref(),
+            Some("Acme")
+        );
         assert_eq!(owner("repo clone acme/web").as_deref(), Some("acme"));
+        assert_eq!(
+            owner("repo clone git@github.com:acme/web.git").as_deref(),
+            Some("acme")
+        );
         assert_eq!(owner("api repos/acme/web/pulls").as_deref(), Some("acme"));
+        assert_eq!(
+            owner("api -X POST repos/acme/web/issues").as_deref(),
+            Some("acme")
+        );
+        assert_eq!(
+            owner("api https://api.github.com/repos/acme/web/pulls").as_deref(),
+            Some("acme")
+        );
         assert_eq!(owner("api /orgs/acme/teams").as_deref(), Some("acme"));
+        // Flag values and prose URLs are not mistaken for the target repository.
+        let prose_args: Vec<String> = [
+            "pr",
+            "create",
+            "--title",
+            "Fix",
+            "--body",
+            "See https://github.com/other/repo/issues/1",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(named_owner(&prose_args, None), None);
+        assert_eq!(
+            owner("pr create --body https://github.com/other/repo"),
+            None
+        );
+        assert_eq!(owner("pr list -- --repo acme/web"), None);
         // Nothing named, another host, or not a repository.
         for none in [
             "pr list",
@@ -726,6 +1490,39 @@ mod tests {
         assert_eq!(
             named_owner(&args("pr list"), Some("acme/web")).as_deref(),
             Some("acme")
+        );
+        // Explicit -R on an Enterprise host does not fall through to GH_REPO.
+        assert_eq!(
+            resolve_target(
+                &args("pr list -R ghe.example.com/acme/web"),
+                Some("personal/app"),
+                None
+            ),
+            TargetHost::Enterprise("ghe.example.com".to_string())
+        );
+        assert_eq!(
+            resolve_target(&args("auth status --hostname ghe.example.com"), None, None),
+            TargetHost::Enterprise("ghe.example.com".to_string())
+        );
+        assert_eq!(
+            resolve_target(&args("auth status -hghe.example.com"), None, None),
+            TargetHost::Enterprise("ghe.example.com".to_string())
+        );
+        assert_eq!(
+            resolve_target(&args("pr list"), None, Some("ghe.example.com")),
+            TargetHost::Enterprise("ghe.example.com".to_string())
+        );
+        assert_eq!(
+            resolve_target(&args("pr list -R acme/web"), None, Some("ghe.example.com")),
+            TargetHost::Enterprise("ghe.example.com".to_string())
+        );
+        assert_eq!(
+            resolve_target(
+                &args("pr list -R github.com/acme/web"),
+                None,
+                Some("ghe.example.com")
+            ),
+            TargetHost::GitHubOwner("acme".to_string())
         );
     }
 
