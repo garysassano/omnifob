@@ -117,6 +117,7 @@ impl Loopback {
         let (path, state, provider) = (path.to_string(), state.to_string(), provider.to_string());
         let cancel = Cancel(Arc::new(AtomicBool::new(false)));
         let cancelled = cancel.0.clone();
+        let mut start = self.start;
         let result = tokio::task::spawn_blocking(move || {
             wait(
                 &self.listener,
@@ -125,7 +126,7 @@ impl Loopback {
                 CALLBACK_TIMEOUT,
                 &provider,
                 &cancelled,
-                self.start.as_ref(),
+                &mut start,
             )
         })
         .await?;
@@ -201,12 +202,18 @@ struct Pending {
     until: Instant,
 }
 
+/// Parsed request line and `Host` header of one HTTP request.
+struct RequestHead {
+    line: String,
+    host: Option<String>,
+}
+
 /// What reading from a pending connection gave.
 enum Progress {
     /// The request is still arriving.
     Waiting,
-    /// The request's headers are complete; the first line is the request line.
-    Request(String),
+    /// The request's headers are complete.
+    Request(RequestHead),
     /// The connection closed, failed or sent more than a request: drop it.
     Gone,
 }
@@ -236,7 +243,7 @@ pub fn wait_for_code(
         timeout,
         provider,
         &AtomicBool::new(false),
-        None,
+        &mut None,
     )
 }
 
@@ -248,7 +255,7 @@ fn wait(
     timeout: Duration,
     provider: &str,
     cancelled: &AtomicBool,
-    start: Option<&(String, String)>,
+    start: &mut Option<(String, String)>,
 ) -> anyhow::Result<String> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + timeout;
@@ -310,10 +317,10 @@ fn wait(
                 Progress::Waiting | Progress::Gone => {
                     pending.swap_remove(i);
                 }
-                Progress::Request(line) => {
+                Progress::Request(head) => {
                     busy = true;
                     let conn = pending.swap_remove(i);
-                    if let Some(result) = answer(conn.stream, &line, path, state, provider, start) {
+                    if let Some(result) = answer(conn.stream, &head, path, state, provider, start) {
                         return result;
                     }
                 }
@@ -363,8 +370,8 @@ fn read_request(conn: &mut Pending) -> Progress {
         match conn.stream.read(&mut buf) {
             Ok(0) => {
                 // A client may close its side right after the request line.
-                return match request_line(&conn.request) {
-                    Some(line) => Progress::Request(line),
+                return match parse_head(&conn.request) {
+                    Some(head) => Progress::Request(head),
                     None => Progress::Gone,
                 };
             }
@@ -379,7 +386,7 @@ fn read_request(conn: &mut Pending) -> Progress {
                 if request.windows(4).any(|w| w == b"\r\n\r\n")
                     || request.windows(2).any(|w| w == b"\n\n")
                 {
-                    return request_line(request).map_or(Progress::Gone, Progress::Request);
+                    return parse_head(request).map_or(Progress::Gone, Progress::Request);
                 }
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => return Progress::Waiting,
@@ -389,31 +396,68 @@ fn read_request(conn: &mut Pending) -> Progress {
     }
 }
 
-/// The first line of a request, once it is complete.
-fn request_line(request: &[u8]) -> Option<String> {
+/// The request line and `Host` header of a request, once the first line is
+/// complete.
+fn parse_head(request: &[u8]) -> Option<RequestHead> {
     let end = request.iter().position(|&b| b == b'\n')?;
-    Some(String::from_utf8_lossy(&request[..end]).into_owned())
+    let line = String::from_utf8_lossy(&request[..end]).into_owned();
+    let rest = String::from_utf8_lossy(&request[end + 1..]);
+    let host = rest.lines().find_map(|header| {
+        let (name, value) = header.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("host")
+            .then(|| value.trim().to_string())
+    });
+    Some(RequestHead { line, host })
+}
+
+/// Whether a `Host` header names loopback (`127.0.0.1`, `localhost`, or
+/// `[::1]`, with an optional port), blocking DNS rebinding from another
+/// origin.
+fn is_loopback_host(host: &str) -> bool {
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        host.split(':').next().unwrap_or_default()
+    };
+    name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "::1"
 }
 
 /// Answers one request, and returns the outcome of the sign-in when the
 /// request is this sign-in's callback.
 fn answer(
     mut stream: TcpStream,
-    request_line: &str,
+    head: &RequestHead,
     path: &str,
     state: &str,
     provider: &str,
-    start: Option<&(String, String)>,
+    start: &mut Option<(String, String)>,
 ) -> Option<anyhow::Result<String>> {
+    if head.host.as_deref().is_some_and(|h| !is_loopback_host(h)) {
+        if stream.set_nonblocking(false).is_ok() {
+            let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT));
+            let _ = write!(
+                stream,
+                "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.flush();
+        }
+        return None;
+    }
+    let request_line = &head.line;
     let target = request_line
         .strip_prefix("GET ")
         .and_then(|r| r.split(' ').next());
-    let start_page = start.filter(|(page, _)| target == Some(page.as_str()));
+    let is_start = start
+        .as_ref()
+        .is_some_and(|(page, _)| target == Some(page.as_str()));
     let (status, content_type, body, result) = match callback_query(request_line, path) {
-        None if start_page.is_some() => (
+        // Consume the start page on first fetch so nothing else can read its
+        // embedded `state` later.
+        None if is_start => (
             "200 OK",
             "text/html",
-            start_page.map(|(_, html)| html.clone()).unwrap_or_default(),
+            start.take().map(|(_, html)| html).unwrap_or_default(),
             None,
         ),
         None => ("404 Not Found", "text/plain", String::new(), None),
@@ -557,7 +601,11 @@ fn parse_callback(query: &str, state: &str, provider: &str) -> Option<anyhow::Re
             "{provider} refused the sign-in: {error} {detail}"
         )));
     }
-    Some(param("code").context("the callback carries no code"))
+    Some(
+        param("code")
+            .filter(|c| !c.is_empty())
+            .context("the callback carries no code"),
+    )
 }
 
 /// Percent-encodes everything but RFC 3986's unreserved characters.
@@ -696,11 +744,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let browser = std::thread::spawn(move || {
             // A stray request first, as browsers ask for a favicon.
-            let reply = request(addr, "GET /favicon.ico HTTP/1.1\r\nHost: x\r\n\r\n");
+            let reply = request(addr, "GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
             assert!(reply.starts_with("HTTP/1.1 404"), "{reply}");
             request(
                 addr,
-                "GET /oauth/callback?code=c1&state=s HTTP/1.1\r\nHost: x\r\n\r\n",
+                "GET /oauth/callback?code=c1&state=s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             )
         });
         let code = wait_for_code(
@@ -737,7 +785,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(100));
             let reply = request(
                 addr,
-                "GET /callback?code=c1&state=s HTTP/1.1\r\nHost: x\r\n\r\n",
+                "GET /callback?code=c1&state=s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             );
             drop((silent, partial));
             reply
@@ -773,7 +821,7 @@ mod tests {
             assert!(held < REQUEST_TIMEOUT * 4, "held for {held:?}");
             request(
                 addr,
-                "GET /callback?code=c1&state=s HTTP/1.1\r\nHost: x\r\n\r\n",
+                "GET /callback?code=c1&state=s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             )
         });
         let code = wait_for_code(&listener, "/callback", "s", Duration::from_secs(30), "X");
@@ -793,7 +841,7 @@ mod tests {
                 .collect();
             let reply = request(
                 addr,
-                "GET /callback?code=c1&state=s HTTP/1.1\r\nHost: x\r\n\r\n",
+                "GET /callback?code=c1&state=s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             );
             drop(silent);
             reply
@@ -811,17 +859,20 @@ mod tests {
         let browser = std::thread::spawn(move || {
             let replies = [
                 // An old tab of an earlier sign-in, or any local page.
-                "GET /?code=old&state=other HTTP/1.1\r\nHost: x\r\n\r\n",
+                "GET /?code=old&state=other HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
                 // A refusal is only this sign-in's when its state matches.
-                "GET /?error=access_denied&state=other HTTP/1.1\r\nHost: x\r\n\r\n",
-                "GET /?code=nostate HTTP/1.1\r\nHost: x\r\n\r\n",
+                "GET /?error=access_denied&state=other HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                "GET /?code=nostate HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             ]
             .map(|r| request(addr, r));
             for reply in &replies {
                 assert!(reply.starts_with("HTTP/1.1 400"), "{reply}");
                 assert!(reply.contains("still waiting"), "{reply}");
             }
-            request(addr, "GET /?state=s&code=c1 HTTP/1.1\r\nHost: x\r\n\r\n")
+            request(
+                addr,
+                "GET /?state=s&code=c1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            )
         });
         let code = wait_for_code(&listener, "/", "s", Duration::from_secs(30), "X");
         // Checked before joining, so a sign-in that ended early fails here.
@@ -837,7 +888,7 @@ mod tests {
         let browser = std::thread::spawn(move || {
             request(
                 addr,
-                "GET /callback?error=access_denied&error_description=no&state=s HTTP/1.1\r\nHost: x\r\n\r\n",
+                "GET /callback?error=access_denied&error_description=no&state=s HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
             )
         });
         let err = wait_for_code(
@@ -898,6 +949,11 @@ mod tests {
         assert!(parse_callback("code=abc&state=other", "s1", "X").is_none());
         assert!(parse_callback("error=access_denied&state=other", "s1", "X").is_none());
         assert!(parse_callback("state=s1", "s1", "X").unwrap().is_err());
+        assert!(
+            parse_callback("code=&state=s1", "s1", "X")
+                .unwrap()
+                .is_err()
+        );
         let err = parse_callback(
             "error=access_denied&error_description=no&state=s1",
             "s1",
@@ -908,5 +964,59 @@ mod tests {
         .to_string();
         assert!(err.contains("Cloudflare refused"), "{err}");
         assert!(err.contains("access_denied"), "{err}");
+    }
+
+    #[test]
+    fn start_page_is_served_once_and_non_loopback_hosts_are_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = std::thread::spawn(move || {
+            let send = |req: &str| {
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                stream.write_all(req.as_bytes()).unwrap();
+                let mut reply = String::new();
+                stream.read_to_string(&mut reply).unwrap();
+                reply
+            };
+            // DNS-rebinding Host header is refused on both start and callback.
+            let reb = send("GET /start-abc HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+            assert!(reb.starts_with("HTTP/1.1 403"), "{reb}");
+            // First loopback GET receives the start page.
+            let first = send(&format!(
+                "GET /start-abc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ));
+            assert!(
+                first.starts_with("HTTP/1.1 200") && first.contains("hello-once"),
+                "{first}"
+            );
+            // Second GET to the same path gets 404 (consumed).
+            let second = send(&format!(
+                "GET /start-abc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ));
+            assert!(second.starts_with("HTTP/1.1 404"), "{second}");
+            // Non-loopback callback is also refused.
+            let reb_cb =
+                send("GET /created?code=c1&state=s1 HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+            assert!(reb_cb.starts_with("HTTP/1.1 403"), "{reb_cb}");
+            // Real callback succeeds.
+            let ok = send(&format!(
+                "GET /created?code=c1&state=s1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+            ));
+            assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        });
+        let mut start = Some(("/start-abc".to_string(), "<p>hello-once</p>".to_string()));
+        let code = wait(
+            &listener,
+            "/created",
+            "s1",
+            Duration::from_secs(5),
+            "GitHub",
+            &AtomicBool::new(false),
+            &mut start,
+        )
+        .unwrap();
+        client.join().unwrap();
+        assert_eq!(code, "c1");
+        assert!(start.is_none());
     }
 }

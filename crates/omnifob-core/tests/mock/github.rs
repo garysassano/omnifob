@@ -632,7 +632,9 @@ async fn app_login(name: &str, gh: &GitHubConfig) -> (github::Account, Vec<Strin
                 let state = action.rsplit("state=").next().unwrap().to_string();
                 let port = url
                     .trim_start_matches("http://127.0.0.1:")
-                    .trim_end_matches('/');
+                    .split('/')
+                    .next()
+                    .unwrap();
                 browse(&format!(
                     "http://127.0.0.1:{port}/created?code=manifest-code&state={state}"
                 ))
@@ -770,4 +772,65 @@ async fn a_deleted_app_is_forgotten_and_asks_for_a_new_sign_in() {
     assert!(matches!(error, Error::NeedsLogin { .. }), "{error}");
     assert!(error.to_string().contains("to create a new one"), "{error}");
     assert!(!github::app::has_app("me").unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn app_manifest_conversion_requires_matching_owner() {
+    let (_scratch, server) = setup_web().await;
+    let config =
+        config("[integrations.me]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"app\"\n");
+    let gh = github(&config, "me");
+
+    for body in [
+        // Missing `owner` must fail closed.
+        serde_json::json!({
+            "id": 42, "slug": "fob-me-abc123", "client_id": "Iv23app",
+            "client_secret": "app-secret"
+        }),
+        // Mismatched `owner` must be refused.
+        serde_json::json!({
+            "id": 42, "slug": "fob-me-abc123", "client_id": "Iv23app",
+            "client_secret": "app-secret", "owner": { "login": "someone-else" }
+        }),
+    ] {
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/app-manifests/manifest-code/conversions"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(body))
+            .mount(&server)
+            .await;
+        let mut browsers = Vec::new();
+        let err = github::app::login("me", &gh, |step| {
+            if let github::app::Step::Create(url) = step {
+                let url = url.to_string();
+                assert!(
+                    url.contains("/start-"),
+                    "start page should use a random path: {url}"
+                );
+                browsers.push(std::thread::spawn(move || {
+                    let page = browse(&url).join().unwrap();
+                    let action = page
+                        .split("action=\"")
+                        .nth(1)
+                        .unwrap()
+                        .split('"')
+                        .next()
+                        .unwrap();
+                    let state = url_param(action, "state");
+                    let origin = url.split("/start-").next().unwrap();
+                    browse(&format!(
+                        "{origin}/created?code=manifest-code&state={state}"
+                    ))
+                    .join()
+                    .unwrap();
+                }));
+            }
+        })
+        .await
+        .unwrap_err();
+        for b in browsers {
+            b.join().unwrap();
+        }
+        assert!(!github::app::has_app("me").unwrap(), "{err:#}");
+    }
 }

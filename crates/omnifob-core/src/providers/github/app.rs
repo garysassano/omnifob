@@ -148,14 +148,17 @@ async fn create(
     let loopback = Loopback::bind(0)?;
     let port = loopback.port();
     let state = crate::oauth::random_string(16)?;
+    let start_path = format!("/start-{}", crate::oauth::random_string(16)?);
     let name = app_name(&config.username)?;
     let action = format!("{}/settings/apps/new?state={state}", web_base());
     let page = manifest_page(
         &action,
         &manifest(&name, &config.username, port).to_string(),
     );
-    let loopback = loopback.serve_page("/", page);
-    open(Step::Create(&format!("http://127.0.0.1:{port}/")));
+    let loopback = loopback.serve_page(&start_path, page);
+    open(Step::Create(&format!(
+        "http://127.0.0.1:{port}{start_path}"
+    )));
     let code = loopback.code("/created", &state, "GitHub").await?;
 
     #[derive(Deserialize)]
@@ -164,8 +167,7 @@ async fn create(
         slug: String,
         client_id: String,
         client_secret: String,
-        #[serde(default)]
-        owner: Option<Owner>,
+        owner: Owner,
     }
     #[derive(Deserialize)]
     struct Owner {
@@ -192,12 +194,10 @@ async fn create(
         .await
         .context("reading the new app's credentials")?;
     let expected = &config.username;
-    if let Some(owner) = &created.owner
-        && !expected.eq_ignore_ascii_case(&owner.login)
-    {
+    if !expected.eq_ignore_ascii_case(&created.owner.login) {
         bail!(
             "the app was created on {}'s account, but '{integration}' signs in as {expected}; delete it in that account's settings (Developer settings > GitHub Apps), sign in to GitHub as {expected}, and run `fob login {integration}` again",
-            owner.login
+            created.owner.login
         );
     }
     let app = App {

@@ -110,7 +110,7 @@ async fn browser_login(
                     std::net::TcpStream::connect(("127.0.0.1", redirect.port().unwrap())).unwrap();
                 write!(
                     s,
-                    "GET /?state={state}&code=code-1&scope=x HTTP/1.1\r\nHost: x\r\n\r\n"
+                    "GET /?state={state}&code=code-1&scope=x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
                 )
                 .unwrap();
                 let mut reply = String::new();
