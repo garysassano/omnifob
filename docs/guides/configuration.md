@@ -229,9 +229,12 @@ type = "github"                # profile id me/<login>/github
 [integrations.client]
 type = "github"
 login = "jdoe-client"          # optional: refuse a token for any other account
+client_id = "Ov23li..."        # optional: sign in through this OAuth app (device flow)
 ```
 
-`fob login <name>` opens GitHub's page for a new classic personal access token with the scopes gh and git need ticked (`repo`, `read:org`, `gist`, `workflow`), and asks for the token; `--from-clipboard` and `--token-stdin` take it without asking. omnifob asks GitHub which account the token belongs to, refuses it when `login` names another, and shows the token's scopes. A fine-grained token works too, for what its permissions allow. Each sync records the account's organisations; without `read:org` GitHub lists only those whose membership is public.
+With a `client_id`, `fob login <name>` signs in with GitHub's device flow, as `gh auth login` does: it shows a code, opens `https://github.com/login/device` (in the integration's `browser`, so each account can keep its own GitHub session), and stores the token GitHub issues once you approve, asking for `repo`, `read:org`, `gist` and `workflow`. `--start` and `--wait` split it in two for agents and scripts. The OAuth app is one you register once (GitHub > Settings > Developer settings > OAuth Apps, with "Enable Device Flow" ticked; no client secret is needed).
+
+Without one, `fob login <name>` opens GitHub's page for a new classic personal access token with the scopes gh and git need ticked (`repo`, `read:org`, `gist`, `workflow`), and asks for the token; `--from-clipboard` and `--token-stdin` take it without asking. omnifob asks GitHub which account the token belongs to, refuses it when `login` names another, and shows the token's scopes. A fine-grained token works too, for what its permissions allow. Each sync records the account's organisations; without `read:org` GitHub lists only those whose membership is public.
 
 `fob check` asks GitHub again and reports a revoked token as needing a new sign-in.
 

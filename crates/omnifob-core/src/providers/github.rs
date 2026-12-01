@@ -8,6 +8,7 @@
 //! repository a command names.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,16 @@ use crate::config::{Config, GitHubConfig, Integration};
 use crate::{Credentials, Error, Profile, Result, Target, store};
 
 const API: &str = "https://api.github.com";
+const WEB: &str = "https://github.com";
+
+/// The client ID of omnifob's own OAuth app, which `fob login` signs in
+/// through when the integration names none. None until the app is
+/// registered; until then a `client_id` turns the device flow on.
+const CLIENT_ID: Option<&str> = None;
+
+/// What the device flow asks for: gh's minimum (`repo`, `read:org`,
+/// `gist`) and `workflow`, which pushing a change to a workflow file needs.
+const SCOPES: &str = "repo read:org gist workflow";
 
 /// The hosts whose git credentials are a github.com account's: gists are
 /// git repositories too.
@@ -43,13 +54,247 @@ fn api_base() -> String {
         .unwrap_or_else(|| API.to_string())
 }
 
+/// github.com's base URL for OAuth; the context's `github_web` replaces it.
+fn web_base() -> String {
+    crate::Context::current()
+        .endpoints()
+        .github_web
+        .clone()
+        .unwrap_or_else(|| WEB.to_string())
+}
+
 fn token_key(integration: &str) -> String {
     format!("github/{integration}/token")
 }
 
+fn pending_key(integration: &str) -> String {
+    format!("github/{integration}/pending")
+}
+
 /// The keychain keys of an integration's sign-in, the sign-in first.
 pub fn keys(integration: &str) -> Vec<String> {
-    vec![token_key(integration)]
+    vec![token_key(integration), pending_key(integration)]
+}
+
+/// The OAuth app `fob login` signs in through: the integration's
+/// `client_id`, else omnifob's own, else none (a pasted token).
+pub fn client_id(config: &GitHubConfig) -> Option<&str> {
+    config.client_id.as_deref().or(CLIENT_ID)
+}
+
+/// A device sign-in waiting to be approved. Not `Debug`: the device code
+/// lets whoever holds it collect the token once approved.
+#[derive(Serialize, Deserialize)]
+struct PendingDevice {
+    client_id: String,
+    device_code: String,
+    interval_secs: u64,
+    expires_at: jiff::Timestamp,
+}
+
+/// Where to approve a device sign-in.
+#[derive(Debug, Clone)]
+pub struct DeviceStart {
+    pub url: String,
+    pub user_code: String,
+    pub expires_at: jiff::Timestamp,
+}
+
+/// Asks GitHub for a device code for `client_id`.
+async fn start_device(client_id: &str) -> anyhow::Result<(PendingDevice, DeviceStart)> {
+    #[derive(Deserialize)]
+    struct DeviceCode {
+        device_code: String,
+        user_code: String,
+        verification_uri: String,
+        expires_in: u64,
+        #[serde(default)]
+        interval: Option<u64>,
+    }
+    let response = crate::http::client()
+        .post(format!("{}/login/device/code", web_base()))
+        .header("Accept", "application/json")
+        .form(&[("client_id", client_id), ("scope", SCOPES)])
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("could not reach GitHub: {}", e.without_url()))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        bail!("GitHub knows no OAuth app with client ID {client_id}");
+    }
+    if !status.is_success() {
+        bail!("GitHub answered {status} when starting the sign-in");
+    }
+    let text = response.text().await?;
+    let device: DeviceCode = serde_json::from_str(&text).map_err(|_| {
+        // GitHub answers 200 with an error object, as for a device flow
+        // that is not enabled on the app.
+        let detail = serde_json::from_str::<OAuthError>(&text)
+            .map(|e| e.describe())
+            .unwrap_or_else(|_| "an answer omnifob does not understand".to_string());
+        anyhow::anyhow!("GitHub refused to start the sign-in: {detail}")
+    })?;
+    let expires_at = jiff::Timestamp::now()
+        .saturating_add(jiff::SignedDuration::from_secs(device.expires_in as i64))
+        .unwrap_or(jiff::Timestamp::MAX);
+    Ok((
+        PendingDevice {
+            client_id: client_id.to_string(),
+            device_code: device.device_code,
+            // At least a second, so a `0` cannot make polling spin.
+            interval_secs: device.interval.unwrap_or(5).max(1),
+            expires_at,
+        },
+        DeviceStart {
+            url: device.verification_uri,
+            user_code: device.user_code,
+            expires_at,
+        },
+    ))
+}
+
+#[derive(Deserialize)]
+struct OAuthError {
+    error: String,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+impl OAuthError {
+    fn describe(&self) -> String {
+        match &self.error_description {
+            Some(d) => format!("{d} ({})", self.error),
+            None => self.error.clone(),
+        }
+    }
+}
+
+/// Polls until the device sign-in is approved; returns the token.
+async fn poll_device(pending: &PendingDevice) -> anyhow::Result<String> {
+    #[derive(Deserialize)]
+    struct Reply {
+        #[serde(default)]
+        access_token: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        error_description: Option<String>,
+        #[serde(default)]
+        interval: Option<u64>,
+    }
+    let mut interval = Duration::from_secs(pending.interval_secs);
+    loop {
+        tokio::time::sleep(interval).await;
+        let reply: Reply = crate::http::client()
+            .post(format!("{}/login/oauth/access_token", web_base()))
+            .header("Accept", "application/json")
+            .form(&[
+                ("client_id", pending.client_id.as_str()),
+                ("device_code", pending.device_code.as_str()),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ])
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("could not reach GitHub: {}", e.without_url()))?
+            .error_for_status()
+            .map_err(|e| anyhow::anyhow!("waiting for the sign-in: {}", e.without_url()))?
+            .json()
+            .await
+            .context("reading GitHub's answer to the sign-in")?;
+        match reply.error.as_deref() {
+            None => {
+                return reply
+                    .access_token
+                    .filter(|t| !t.is_empty())
+                    .context("GitHub approved the sign-in without a token");
+            }
+            Some("authorization_pending") => {}
+            // GitHub says how long to wait from now on.
+            Some("slow_down") => {
+                interval = reply
+                    .interval
+                    .map(Duration::from_secs)
+                    .unwrap_or(interval + Duration::from_secs(5));
+            }
+            Some("expired_token") => bail!("the sign-in code expired before it was approved"),
+            Some("access_denied") => bail!("the sign-in was cancelled on GitHub"),
+            Some(error) => bail!(
+                "GitHub refused the sign-in: {}",
+                OAuthError {
+                    error: error.to_string(),
+                    error_description: reply.error_description,
+                }
+                .describe()
+            ),
+        }
+        if jiff::Timestamp::now() >= pending.expires_at {
+            bail!("the sign-in was not approved in time");
+        }
+    }
+}
+
+/// Signs in with the device flow in one go: `prompt` shows where to approve
+/// it, then the approved token is checked and stored as [`login`] does.
+pub async fn device_login(
+    integration: &str,
+    config: &GitHubConfig,
+    prompt: impl FnOnce(&DeviceStart),
+) -> anyhow::Result<Account> {
+    let client_id = client_id(config).context("no OAuth app to sign in through; set client_id")?;
+    let (pending, start) = start_device(client_id).await?;
+    prompt(&start);
+    let token = poll_device(&pending).await?;
+    login(integration, config, &token).await
+}
+
+/// Starts a device sign-in and keeps it for [`finish_device_login`], so the
+/// code can be shown and the process end while the person approves it.
+pub async fn start_device_login(
+    integration: &str,
+    config: &GitHubConfig,
+) -> anyhow::Result<DeviceStart> {
+    let client_id = client_id(config).context(
+        "no OAuth app to sign in through; set client_id, or paste a token with `fob login --token-stdin`",
+    )?;
+    let (pending, start) = start_device(client_id).await?;
+    store::set(&pending_key(integration), &pending)?;
+    Ok(start)
+}
+
+/// Whether a device sign-in [`start_device_login`] started is waiting.
+pub fn has_pending_login(integration: &str) -> anyhow::Result<bool> {
+    Ok(store::get::<PendingDevice>(&pending_key(integration))?.is_some())
+}
+
+/// Waits for the sign-in [`start_device_login`] started, then checks and
+/// stores the token as [`login`] does. The started sign-in is forgotten
+/// once it ends either way.
+pub async fn finish_device_login(
+    integration: &str,
+    config: &GitHubConfig,
+) -> anyhow::Result<Account> {
+    let key = pending_key(integration);
+    let Some(pending) = store::get::<PendingDevice>(&key)? else {
+        bail!(
+            "no device sign-in was started for '{integration}'; run `fob login {integration} --start` first"
+        );
+    };
+    if Some(pending.client_id.as_str()) != client_id(config) {
+        store::delete(&key)?;
+        bail!(
+            "the sign-in started for '{integration}' was through another OAuth app; run `fob login {integration} --start` again"
+        );
+    }
+    if pending.expires_at <= jiff::Timestamp::now() {
+        store::delete(&key)?;
+        bail!(
+            "the code of the sign-in started for '{integration}' expired; run `fob login {integration} --start` again"
+        );
+    }
+    let polled = poll_device(&pending).await;
+    // Approved, refused or expired, the device code is spent.
+    store::delete(&key)?;
+    login(integration, config, &polled?).await
 }
 
 /// Not `Debug`: it holds the token.
@@ -208,6 +453,7 @@ pub async fn login(
 }
 
 pub fn logout(integration: &str) -> anyhow::Result<bool> {
+    store::delete(&pending_key(integration))?;
     store::delete(&token_key(integration))
 }
 

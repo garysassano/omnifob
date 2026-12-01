@@ -1161,6 +1161,10 @@
               "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
               "type": "string"
             },
+            "client_id": {
+              "description": "The client ID of the OAuth app `fob login` signs in through, with\nGitHub's device flow. Without it, `fob login` takes a pasted token.",
+              "type": "string"
+            },
             "login": {
               "description": "The account this integration signs in as. A token for another\naccount is refused at sign-in. Without it, the account is whichever\nthe token belongs to.",
               "type": "string"

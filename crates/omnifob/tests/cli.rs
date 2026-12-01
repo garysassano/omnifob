@@ -4016,3 +4016,53 @@ async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
     let stderr = fob.fails(&["shim", "gh", "--dir", bin.to_str().unwrap()]);
     assert!(stderr.contains("is not fob's shim"), "{stderr}");
 }
+
+/// A GitHub integration with an OAuth app signs in with the device flow,
+/// in two steps for an agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn github_signs_in_with_the_device_flow_in_two_steps() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "dev-1", "user_code": "WXYZ-9876",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900, "interval": 1
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "access_token": "gho-9" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "login": "octocat" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/user/orgs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    let fob = Fob::new("github-device")
+        .with_var("OMNIFOB_GITHUB_API", &server.uri())
+        .with_var("OMNIFOB_GITHUB_WEB", &server.uri());
+    fob.write_config("[integrations.gh]\ntype = \"github\"\nclient_id = \"app-1\"\n");
+
+    let output = fob.run_as_agent(&["login", "gh", "--start", "--no-browser"]);
+    let (_, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("https://github.com/login/device"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("code: WXYZ-9876"), "{stderr}");
+    let output = fob.run_as_agent(&["login", "gh", "--wait"]);
+    let (_, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("the token acts as octocat"), "{stderr}");
+    let (stdout, _) = fob.ok(&["list"]);
+    assert!(stdout.contains("gh/octocat/github"), "{stdout}");
+}

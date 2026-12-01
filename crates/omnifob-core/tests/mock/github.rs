@@ -300,3 +300,192 @@ async fn git_gets_the_account_it_names() {
         "tok-client"
     );
 }
+
+/// github.com's device flow, answering `device/code` with a one-second
+/// interval and the token request first with "pending", then `token`.
+async fn device_flow(server: &MockServer, token: &str) {
+    use wiremock::matchers::body_string_contains;
+    Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .and(body_string_contains("client_id=app-1"))
+        .and(body_string_contains("scope=repo+read%3Aorg+gist+workflow"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "device_code": "dev-1",
+            "user_code": "ABCD-1234",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("device_code=dev-1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "error": "authorization_pending" })),
+        )
+        .up_to_n_times(1)
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("device_code=dev-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": token,
+            "token_type": "bearer",
+            "scope": "gist,read:org,repo,workflow"
+        })))
+        .mount(server)
+        .await;
+}
+
+async fn setup_web() -> (Scratch, MockServer) {
+    let server = MockServer::start().await;
+    let endpoints = Endpoints {
+        github_api: Some(server.uri()),
+        github_web: Some(server.uri()),
+        ..Default::default()
+    };
+    (
+        Scratch::new("omnifob-github-device-test", endpoints),
+        server,
+    )
+}
+
+#[tokio::test]
+async fn the_device_flow_signs_in_through_the_oauth_app() {
+    let (_scratch, server) = setup_web().await;
+    device_flow(&server, "gho-1").await;
+    user(
+        &server,
+        "gho-1",
+        "octocat",
+        Some("gist, read:org, repo, workflow"),
+    )
+    .await;
+    let config = config("[integrations.gh]\ntype = \"github\"\nclient_id = \"app-1\"\n");
+    let gh = github(&config, "gh");
+    assert_eq!(github::client_id(&gh), Some("app-1"));
+
+    let mut shown = None;
+    let account = github::device_login("gh", &gh, |start| {
+        shown = Some((start.url.clone(), start.user_code.clone()));
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        shown,
+        Some(("https://github.com/login/device".into(), "ABCD-1234".into()))
+    );
+    assert_eq!(account.login, "octocat");
+    assert_eq!(
+        github::credentials("gh", &gh).unwrap().env["GH_TOKEN"],
+        "gho-1"
+    );
+}
+
+#[tokio::test]
+async fn the_device_flow_runs_in_two_steps() {
+    let (_scratch, server) = setup_web().await;
+    device_flow(&server, "gho-2").await;
+    user(&server, "gho-2", "octocat", None).await;
+    let config = config("[integrations.gh]\ntype = \"github\"\nclient_id = \"app-1\"\n");
+    let gh = github(&config, "gh");
+
+    let error = github::finish_device_login("gh", &gh).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("run `fob login gh --start` first"),
+        "{error}"
+    );
+
+    let start = github::start_device_login("gh", &gh).await.unwrap();
+    assert_eq!(start.user_code, "ABCD-1234");
+    assert!(github::has_pending_login("gh").unwrap());
+    // Another OAuth app in the config meanwhile: start again.
+    let other = config_with_app("app-2");
+    let error = github::finish_device_login("gh", &other).await.unwrap_err();
+    assert!(
+        error.to_string().contains("through another OAuth app"),
+        "{error}"
+    );
+    assert!(!github::has_pending_login("gh").unwrap());
+
+    github::start_device_login("gh", &gh).await.unwrap();
+    let account = github::finish_device_login("gh", &gh).await.unwrap();
+    assert_eq!(account.login, "octocat");
+    assert!(!github::has_pending_login("gh").unwrap());
+    assert!(github::is_signed_in("gh").unwrap());
+}
+
+fn config_with_app(id: &str) -> GitHubConfig {
+    let config = config(&format!(
+        "[integrations.gh]\ntype = \"github\"\nclient_id = \"{id}\"\n"
+    ));
+    github(&config, "gh")
+}
+
+#[tokio::test]
+async fn a_device_flow_github_refuses_says_why() {
+    let (_scratch, server) = setup_web().await;
+    Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .and(wiremock::matchers::body_string_contains(
+            "client_id=unknown",
+        ))
+        .respond_with(ResponseTemplate::new(404))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .and(wiremock::matchers::body_string_contains(
+            "client_id=no-device",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "error": "device_flow_disabled",
+            "error_description": "Device Flow must be explicitly enabled for this App"
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .and(wiremock::matchers::body_string_contains("client_id=denied"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "device_code": "dev-x", "user_code": "X", "verification_uri": "https://github.com/login/device",
+            "expires_in": 900, "interval": 1
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "error": "access_denied" })),
+        )
+        .mount(&server)
+        .await;
+
+    for (id, expected) in [
+        (
+            "unknown",
+            "GitHub knows no OAuth app with client ID unknown",
+        ),
+        (
+            "no-device",
+            "Device Flow must be explicitly enabled for this App (device_flow_disabled)",
+        ),
+        ("denied", "the sign-in was cancelled on GitHub"),
+    ] {
+        let error = github::device_login("gh", &config_with_app(id), |_| {})
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{id}: {error:#}");
+    }
+    let none = config("[integrations.gh]\ntype = \"github\"\n");
+    let error = github::start_device_login("gh", &github(&none, "gh"))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("set client_id"), "{error}");
+}

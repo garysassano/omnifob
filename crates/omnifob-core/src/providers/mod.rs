@@ -1233,7 +1233,12 @@ pub fn rename_sign_in(old: &str, new: &str, integration: &Integration) -> anyhow
             &format!("token/{old}/secrets"),
             &format!("token/{new}/secrets"),
         ),
-        Integration::GitHub(_) => store::rename(&github::keys(old)[0], &github::keys(new)[0]),
+        Integration::GitHub(_) => {
+            let pending = store::rename(&github::keys(old)[1], &github::keys(new)[1]);
+            let moved = store::rename(&github::keys(old)[0], &github::keys(new)[0])?;
+            pending?;
+            Ok(moved)
+        }
         Integration::Command(_) => Ok(false),
     }
 }
