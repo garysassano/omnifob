@@ -79,21 +79,26 @@ pub async fn login(
     Ok(account)
 }
 
-/// The app's name: unique on GitHub, which every app name must be, and at
-/// most 34 characters.
-fn app_name(integration: &str) -> anyhow::Result<String> {
+/// The app's name, which must be unique across GitHub and at most 34
+/// characters: `fob-<login>-<6 random characters>` when the integration
+/// names its account (shortened to fit), else `fob-<6 random characters>`,
+/// since the account is not known before the app exists. The random part
+/// keeps a name someone else took first from blocking the creation.
+fn app_name(login: Option<&str>) -> anyhow::Result<String> {
     let suffix: String = crate::oauth::random_string(12)?
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .take(6)
         .collect();
-    let middle: String = integration
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .take(34 - "fob--".len() - suffix.len())
-        .collect();
-    Ok(format!("fob-{middle}-{suffix}"))
+    Ok(match login {
+        Some(login) => {
+            let room = 34 - "fob--".len() - suffix.len();
+            let login: String = login.to_ascii_lowercase().chars().take(room).collect();
+            format!("fob-{}-{suffix}", login.trim_end_matches('-'))
+        }
+        None => format!("fob-{suffix}"),
+    })
 }
 
 /// The manifest of the app fob creates: private, no webhook, and the
@@ -147,7 +152,7 @@ async fn create(
     let loopback = Loopback::bind(0)?;
     let port = loopback.port();
     let state = crate::oauth::random_string(16)?;
-    let name = app_name(integration)?;
+    let name = app_name(config.login.as_deref())?;
     let action = format!("{}/settings/apps/new?state={state}", web_base());
     let page = manifest_page(&action, &manifest(&name, port).to_string());
     let loopback = loopback.serve_page("/", page);
@@ -440,14 +445,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn app_names_are_short_and_unique() {
-        let name = app_name("client").unwrap();
-        assert!(name.starts_with("fob-client-"), "{name}");
-        assert_eq!(name.len(), "fob-client-".len() + 6, "{name}");
-        assert_ne!(name, app_name("client").unwrap());
-        let long = app_name(&"a.b".repeat(30)).unwrap();
-        assert!(long.len() <= 34, "{long}");
-        assert!(long.starts_with("fob-a-b"), "{long}");
+    fn apps_are_named_after_their_account() {
+        let named = app_name(Some("Octo-Cat")).unwrap();
+        assert!(named.starts_with("fob-octo-cat-"), "{named}");
+        assert_eq!(named.len(), "fob-octo-cat-".len() + 6, "{named}");
+        assert_ne!(named, app_name(Some("Octo-Cat")).unwrap());
+        let long = app_name(Some(&"a".repeat(39))).unwrap();
+        assert_eq!(long.len(), 34, "{long}");
+        let unknown = app_name(None).unwrap();
+        assert_eq!(unknown.len(), "fob-".len() + 6, "{unknown}");
     }
 
     #[test]

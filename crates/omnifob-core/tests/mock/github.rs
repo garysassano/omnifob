@@ -591,10 +591,13 @@ async fn mount_app(server: &MockServer, first_lifetime: i64) {
         })))
         .mount(server)
         .await;
+    // GitHub sends app tokens an empty scopes header.
     Mock::given(method("GET"))
         .and(path("/user"))
         .respond_with(
-            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "login": "octocat" })),
+            ResponseTemplate::new(200)
+                .insert_header("X-OAuth-Scopes", "")
+                .set_body_json(serde_json::json!({ "login": "octocat" })),
         )
         .mount(server)
         .await;

@@ -445,12 +445,17 @@ async fn whoami(token: &str) -> anyhow::Result<Answer> {
         .headers()
         .get("x-oauth-scopes")
         .and_then(|v| v.to_str().ok())
-        .map(|v| {
+        .map(|v| -> Vec<String> {
             v.split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect()
+        })
+        // GitHub App and fine-grained tokens send the header empty: they
+        // have permissions, not scopes.
+        .filter(|scopes| {
+            !scopes.is_empty() || matches!(token_kind(token), "classic token" | "OAuth token")
         });
     let expires_at = response
         .headers()
