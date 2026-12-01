@@ -45,10 +45,6 @@ fn token_name(template: &str) -> String {
     }
 }
 
-/// Prefix of the names used before 0.3 (`omnifob:<profile>@<time>`); such
-/// tokens are still cleaned up and revoked.
-const LEGACY_NAME_PREFIX: &str = "omnifob:";
-
 const SCOPE_ACCOUNT: &str = "com.cloudflare.api.account";
 const SCOPE_ZONE: &str = "com.cloudflare.api.account.zone";
 const SCOPE_USER: &str = "com.cloudflare.api.user";
@@ -297,7 +293,7 @@ pub async fn start_session(
 /// user's own and are left alone. Returns whether one was deleted.
 pub async fn end_session(integration: &str, config: &CloudflareConfig) -> Result<bool> {
     if config.uses_oauth() {
-        return Ok(oauth::revoke(integration, config).await?);
+        return Ok(oauth::revoke(integration).await?);
     }
     let Some(Bootstrap {
         id,
@@ -807,9 +803,9 @@ const D1_ACCEPTANCES_NEEDED: u32 = 3;
 const D1_WAIT_ATTEMPTS: u32 = 60;
 const D1_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Deletes tokens omnifob minted that have expired, so they do not pile up
-/// in the dashboard: tracked ones, and legacy-named ones. Returns how many,
-/// and the IDs of every token listed, for [`Catalog::forget_missing`].
+/// Deletes tracked tokens omnifob minted that have expired, so they do not
+/// pile up in the dashboard. Returns how many, and the IDs of every token
+/// listed, for [`Catalog::forget_missing`].
 pub async fn prune_expired(
     client: &Client,
     tokens: &str,
@@ -821,7 +817,7 @@ pub async fn prune_expired(
     // One token that cannot be deleted (gone already, or refused) does not
     // keep the others; it stays tracked for the next cleanup.
     for token in &all {
-        let ours = catalog.is_tracked(&token.id) || token.name.starts_with(LEGACY_NAME_PREFIX);
+        let ours = catalog.is_tracked(&token.id);
         let expired = token.status == "expired" || token.expires_on.is_some_and(|at| at <= now);
         if ours && expired {
             match delete_token(client, tokens, &token.id).await {
@@ -854,9 +850,6 @@ pub async fn revoke_minted(
     catalog: &mut Catalog,
 ) -> anyhow::Result<usize> {
     let all: Vec<Token> = client.get_all(tokens).await?;
-    let legacy = profile_id.map_or(LEGACY_NAME_PREFIX.to_string(), |p| {
-        format!("{LEGACY_NAME_PREFIX}{p}@")
-    });
     let tracked: Vec<String> = match profile_id {
         Some(p) => catalog.minted.get(p).cloned().unwrap_or_default(),
         None => catalog.minted.values().flatten().cloned().collect(),
@@ -865,7 +858,7 @@ pub async fn revoke_minted(
     let mut failed = Vec::new();
     let mut result = Ok(());
     for token in &all {
-        if tracked.contains(&token.id) || token.name.starts_with(&legacy) {
+        if tracked.contains(&token.id) {
             match delete_token(client, tokens, &token.id).await {
                 Ok(()) => deleted.push(token.id.clone()),
                 Err(e) => {

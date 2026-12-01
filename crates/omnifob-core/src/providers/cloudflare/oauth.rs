@@ -113,12 +113,9 @@ struct Stored {
     #[serde(default)]
     session_ends: Option<Timestamp>,
     /// The scopes the consent granted.
-    #[serde(default)]
     scopes: Vec<String>,
-    /// The OAuth client signed in through, which the refresh token belongs
-    /// to; none in sign-ins stored before it was kept.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    client_id: Option<String>,
+    /// The OAuth client signed in through, which the refresh token belongs to.
+    client_id: String,
 }
 
 #[derive(Deserialize)]
@@ -178,13 +175,9 @@ pub fn session_matches(integration: &str, config: &CloudflareConfig) -> anyhow::
     Ok(same_client(&stored, config) && scopes(config).iter().all(|s| stored.scopes.contains(s)))
 }
 
-/// Whether `stored` went through the configured client. A sign-in stored
-/// before the client was kept is taken to have.
+/// Whether `stored` went through the configured client.
 fn same_client(stored: &Stored, config: &CloudflareConfig) -> bool {
-    stored
-        .client_id
-        .as_deref()
-        .is_none_or(|id| config.client_id.as_deref() == Some(id))
+    config.client_id.as_deref() == Some(stored.client_id.as_str())
 }
 
 /// The consent page URL.
@@ -246,8 +239,7 @@ pub async fn login(
     }
     let session_ends = config.session.map(|s| now.checked_add(s)).transpose()?;
     let requested = scopes(config);
-    let mut stored = stored(response, now, None, session_ends, &requested)?;
-    stored.client_id = Some(client_id);
+    let stored = stored(response, now, None, session_ends, &requested, client_id)?;
     // Not while a renewal is under way, which would write back the sign-in
     // it read.
     let _lock = store::lock(&lock_name(integration), RENEW_LOCK_TIMEOUT).await?;
@@ -318,6 +310,7 @@ fn stored(
     previous_refresh: Option<String>,
     session_ends: Option<Timestamp>,
     previous_scopes: &[String],
+    client_id: String,
 ) -> anyhow::Result<Stored> {
     let lifetime = SignedDuration::from_secs(response.expires_in.unwrap_or(3600));
     let scopes = match &response.scope {
@@ -332,7 +325,7 @@ fn stored(
         // new one came back.
         refresh_token: response.refresh_token.or(previous_refresh),
         session_ends,
-        client_id: None,
+        client_id,
     })
 }
 
@@ -449,9 +442,14 @@ async fn current(
     .await
     {
         Ok(response) => {
-            let mut renewed =
-                stored_capped(response, now, refresh, stored.session_ends, &stored.scopes)?;
-            renewed.client_id = Some(client_id);
+            let renewed = stored_capped(
+                response,
+                now,
+                refresh,
+                stored.session_ends,
+                &stored.scopes,
+                client_id,
+            )?;
             store::set(&token_key(integration), &renewed)?;
             Ok(renewed.access_token)
         }
@@ -485,6 +483,7 @@ fn stored_capped(
     previous_refresh: String,
     session_ends: Option<Timestamp>,
     previous_scopes: &[String],
+    client_id: String,
 ) -> anyhow::Result<Stored> {
     let mut renewed = stored(
         response,
@@ -492,6 +491,7 @@ fn stored_capped(
         Some(previous_refresh),
         session_ends,
         previous_scopes,
+        client_id,
     )?;
     if let Some(end) = session_ends {
         renewed.expires_at = renewed.expires_at.min(end);
@@ -516,16 +516,13 @@ pub fn sign_in_ends(integration: &str) -> anyhow::Result<Option<(Timestamp, bool
 
 /// Revokes the sign-in on Cloudflare, so the consent ends there too.
 /// Returns whether there was one to revoke.
-pub async fn revoke(integration: &str, config: &CloudflareConfig) -> anyhow::Result<bool> {
+pub async fn revoke(integration: &str) -> anyhow::Result<bool> {
     let Some(stored) = store::get::<Stored>(&token_key(integration))? else {
         return Ok(false);
     };
     // Tokens are revoked with the client they were issued to, even after
     // the config moved to another one.
-    let client_id = match stored.client_id {
-        Some(id) => id,
-        None => client_id(integration, config)?,
-    };
+    let client_id = stored.client_id;
     let mut tokens = vec![("access_token", stored.access_token)];
     if let Some(refresh) = stored.refresh_token {
         tokens.insert(0, ("refresh_token", refresh));
@@ -588,7 +585,7 @@ mod tests {
             session_ends: session_ends
                 .map(|s| now.checked_add(SignedDuration::from_secs(s)).unwrap()),
             scopes: Vec::new(),
-            client_id: None,
+            client_id: "client".into(),
         };
         assert!(lasts(&stored(3600, None), now));
         assert!(!lasts(&stored(30, None), now));
@@ -641,8 +638,15 @@ mod tests {
             refresh_token: None,
             scope: None,
         };
-        let renewed =
-            stored_capped(response, now, "r".into(), Some(end), &["a.read".into()]).unwrap();
+        let renewed = stored_capped(
+            response,
+            now,
+            "r".into(),
+            Some(end),
+            &["a.read".into()],
+            "client".into(),
+        )
+        .unwrap();
         assert_eq!(renewed.refresh_token.as_deref(), Some("r"));
         assert_eq!(renewed.scopes, ["a.read"]);
         assert_eq!(renewed.expires_at, end);

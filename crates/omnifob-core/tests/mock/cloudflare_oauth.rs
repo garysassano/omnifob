@@ -73,6 +73,7 @@ fn signed_in(access: &str, refresh: &str, expires_in: SignedDuration) {
             "expires_at": Timestamp::now() + expires_in,
             "refresh_token": refresh,
             "scopes": ["account-api-tokens.write"],
+            "client_id": "client-1",
         }),
     )
     .unwrap();
@@ -290,7 +291,7 @@ async fn an_api_call_renews_a_rejected_access_token_once() {
 #[tokio::test]
 async fn revoking_ends_both_tokens_at_cloudflare() {
     let (_scratch, _serial, server) = setup().await;
-    assert!(!cloudflare_oauth::revoke("cf", &config()).await.unwrap());
+    assert!(!cloudflare_oauth::revoke("cf").await.unwrap());
     signed_in("access-1", "refresh-1", SignedDuration::from_hours(1));
     Mock::given(method("POST"))
         .and(path("/oauth2/revoke"))
@@ -298,7 +299,7 @@ async fn revoking_ends_both_tokens_at_cloudflare() {
         .expect(2)
         .mount(&server)
         .await;
-    assert!(cloudflare_oauth::revoke("cf", &config()).await.unwrap());
+    assert!(cloudflare_oauth::revoke("cf").await.unwrap());
     let requests = server.received_requests().await.unwrap();
     let revoked: Vec<_> = requests
         .iter()
@@ -352,10 +353,5 @@ async fn a_sign_in_belongs_to_the_client_it_went_through() {
         .expect(2)
         .mount(&server)
         .await;
-    assert!(cloudflare_oauth::revoke("cf", &other).await.unwrap());
-
-    // A sign-in stored before the client was kept fits any client.
-    signed_in("access-1", "refresh-1", SignedDuration::from_hours(1));
-    let token = cloudflare_oauth::access_token("cf", &other).await.unwrap();
-    assert_eq!(token, "access-1");
+    assert!(cloudflare_oauth::revoke("cf").await.unwrap());
 }
