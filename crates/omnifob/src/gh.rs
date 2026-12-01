@@ -480,8 +480,7 @@ impl App {
         let Integration::GitHub(c) = self.config.integration(integration)? else {
             bail!("{id} is not a GitHub account");
         };
-        let login = github::login_of(integration, c)?
-            .context("the account is not known; run `fob login`")?;
+        let login = c.username.clone();
         Ok(Profile::new(
             integration,
             &login,

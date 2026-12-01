@@ -65,7 +65,7 @@ async fn a_sign_in_stores_the_token_with_its_account() {
         Some("repo, read:org, gist, workflow"),
     )
     .await;
-    let config = config("[integrations.gh]\ntype = \"github\"\n");
+    let config = config("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n");
     let gh = github(&config, "gh");
 
     assert!(!github::is_signed_in("gh").unwrap());
@@ -76,10 +76,6 @@ async fn a_sign_in_stores_the_token_with_its_account() {
         "Octocat with scopes repo, read:org, gist, workflow"
     );
     assert!(github::is_signed_in("gh").unwrap());
-    assert_eq!(
-        github::login_of("gh", &gh).unwrap().as_deref(),
-        Some("Octocat")
-    );
 
     let creds = github::credentials("gh", &gh).await.unwrap();
     assert_eq!(creds.env["GH_TOKEN"], "tok-1");
@@ -98,16 +94,16 @@ async fn a_sign_in_stores_the_token_with_its_account() {
 }
 
 #[tokio::test]
-async fn a_token_for_another_account_than_login_is_refused() {
+async fn a_token_for_another_account_than_username_is_refused() {
     let (_scratch, server) = setup().await;
     user(&server, "tok-2", "someone-else", None).await;
-    let config = config("[integrations.gh]\ntype = \"github\"\nlogin = \"octocat\"\n");
+    let config = config("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n");
     let gh = github(&config, "gh");
 
     let error = github::login("gh", &gh, "tok-2").await.unwrap_err();
     assert!(
         format!("{error:#}").contains(
-            "the token belongs to someone-else, but 'gh' signs in as octocat; sign in as octocat, or change `login`"
+            "the token belongs to someone-else, but 'gh' signs in as octocat; sign in as octocat, or change `username`"
         ),
         "{error:#}"
     );
@@ -115,15 +111,15 @@ async fn a_token_for_another_account_than_login_is_refused() {
 }
 
 #[tokio::test]
-async fn a_changed_login_asks_for_a_new_sign_in() {
+async fn a_changed_username_asks_for_a_new_sign_in() {
     let (_scratch, server) = setup().await;
     user(&server, "tok-3", "octocat", None).await;
-    let before = config("[integrations.gh]\ntype = \"github\"\n");
+    let before = config("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n");
     github::login("gh", &github(&before, "gh"), "tok-3")
         .await
         .unwrap();
 
-    let after = config("[integrations.gh]\ntype = \"github\"\nlogin = \"monalisa\"\n");
+    let after = config("[integrations.gh]\ntype = \"github\"\nusername = \"monalisa\"\n");
     let error = github::credentials("gh", &github(&after, "gh"))
         .await
         .unwrap_err();
@@ -141,7 +137,7 @@ async fn refused_tokens_say_why() {
     status(&server, "revoked", 401).await;
     status(&server, "app-token", 403).await;
     status(&server, "busy", 503).await;
-    let config = config("[integrations.gh]\ntype = \"github\"\n");
+    let config = config("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n");
     let gh = github(&config, "gh");
 
     for (token, expected) in [
@@ -175,7 +171,7 @@ async fn a_revoked_token_fails_the_check_with_a_login_hint() {
         .mount(&server)
         .await;
     status(&server, "tok-4", 401).await;
-    let config = config("[integrations.gh]\ntype = \"github\"\n");
+    let config = config("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n");
     let gh = github(&config, "gh");
     github::login("gh", &gh, "tok-4").await.unwrap();
 
@@ -211,11 +207,12 @@ async fn a_sync_records_the_account_and_its_organisations() {
         .respond_with(ResponseTemplate::new(200).set_body_json(page(2, 100)))
         .mount(&server)
         .await;
-    let config = config("[integrations.gh]\ntype = \"github\"\n");
+    let config = config("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n");
     let gh = github(&config, "gh");
 
-    // Before a sign-in the account is not known yet.
-    assert!(github::discover("gh", &gh).await.unwrap().is_empty());
+    // Before a sign-in: the profile, without organisations.
+    let before = github::discover("gh", &gh).await.unwrap();
+    assert!(matches!(&before[0].target, Target::GitHub { orgs, .. } if orgs.is_empty()));
 
     github::login("gh", &gh, "tok-5").await.unwrap();
     let profiles = github::discover("gh", &gh).await.unwrap();
@@ -230,9 +227,9 @@ async fn a_sync_records_the_account_and_its_organisations() {
 }
 
 #[tokio::test]
-async fn a_configured_login_gives_a_profile_before_the_sign_in() {
+async fn the_profile_exists_before_the_sign_in() {
     let (_scratch, _server) = setup().await;
-    let config = config("[integrations.work]\ntype = \"github\"\nlogin = \"Mona-Lisa\"\n");
+    let config = config("[integrations.work]\ntype = \"github\"\nusername = \"Mona-Lisa\"\n");
     let profiles = github::discover("work", &github(&config, "work"))
         .await
         .unwrap();
@@ -246,9 +243,9 @@ async fn git_gets_the_account_it_names() {
     user(&server, "tok-me", "octocat", None).await;
     user(&server, "tok-client", "jdoe-client", None).await;
     let config = config(
-        "[integrations.me]\ntype = \"github\"\n\
-         [integrations.client]\ntype = \"github\"\n\
-         [integrations.later]\ntype = \"github\"\nlogin = \"monalisa\"\n",
+        "[integrations.me]\ntype = \"github\"\nusername = \"octocat\"\n\
+         [integrations.client]\ntype = \"github\"\nusername = \"jdoe-client\"\n\
+         [integrations.later]\ntype = \"github\"\nusername = \"monalisa\"\n",
     );
 
     // Nothing signed in: other helpers answer.
@@ -368,7 +365,9 @@ async fn the_device_flow_signs_in_through_the_oauth_app() {
         Some("gist, read:org, repo, workflow"),
     )
     .await;
-    let config = config("[integrations.gh]\ntype = \"github\"\nclient_id = \"app-1\"\n");
+    let config = config(
+        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\nclient_id = \"app-1\"\n",
+    );
     let gh = github(&config, "gh");
     assert_eq!(github::client_id(&gh), Some("app-1"));
 
@@ -394,7 +393,9 @@ async fn the_device_flow_runs_in_two_steps() {
     let (_scratch, server) = setup_web().await;
     device_flow(&server, "gho-2").await;
     user(&server, "gho-2", "octocat", None).await;
-    let config = config("[integrations.gh]\ntype = \"github\"\nclient_id = \"app-1\"\n");
+    let config = config(
+        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\nclient_id = \"app-1\"\n",
+    );
     let gh = github(&config, "gh");
 
     let error = github::finish_device_login("gh", &gh).await.unwrap_err();
@@ -426,7 +427,7 @@ async fn the_device_flow_runs_in_two_steps() {
 
 fn config_with_app(id: &str) -> GitHubConfig {
     let config = config(&format!(
-        "[integrations.gh]\ntype = \"github\"\nclient_id = \"{id}\"\n"
+        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\nclient_id = \"{id}\"\n"
     ));
     github(&config, "gh")
 }
@@ -487,7 +488,7 @@ async fn a_device_flow_github_refuses_says_why() {
             .unwrap_err();
         assert!(format!("{error:#}").contains(expected), "{id}: {error:#}");
     }
-    let none = config("[integrations.gh]\ntype = \"github\"\n");
+    let none = config("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n");
     let error = github::start_device_login("gh", &github(&none, "gh"))
         .await
         .unwrap_err();
@@ -509,7 +510,9 @@ async fn an_expiring_token_shows_when_it_ends() {
         )
         .mount(&server)
         .await;
-    let config = config("[integrations.client]\ntype = \"github\"\nowner = \"acme\"\n");
+    let config = config(
+        "[integrations.client]\ntype = \"github\"\nusername = \"jdoe-client\"\nowner = \"acme\"\n",
+    );
     let gh = github(&config, "client");
     let account = github::login("client", &gh, "github_pat_1").await.unwrap();
     assert_eq!(
@@ -678,7 +681,7 @@ async fn an_own_app_is_created_installed_and_signed_in_through() {
         .mount(&server)
         .await;
     let config =
-        config("[integrations.me]\ntype = \"github\"\nsign_in = \"app\"\nlogin = \"octocat\"\n");
+        config("[integrations.me]\ntype = \"github\"\nsign_in = \"app\"\nusername = \"octocat\"\n");
     let gh = github(&config, "me");
 
     let (account, steps) = app_login("me", &gh).await;
@@ -722,7 +725,8 @@ async fn an_app_token_renews_itself_when_due() {
         })))
         .mount(&server)
         .await;
-    let config = config("[integrations.me]\ntype = \"github\"\nsign_in = \"app\"\n");
+    let config =
+        config("[integrations.me]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"app\"\n");
     let gh = github(&config, "me");
     app_login("me", &gh).await;
 
@@ -745,7 +749,8 @@ async fn a_deleted_app_is_forgotten_and_asks_for_a_new_sign_in() {
         })))
         .mount(&server)
         .await;
-    let config = config("[integrations.me]\ntype = \"github\"\nsign_in = \"app\"\n");
+    let config =
+        config("[integrations.me]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"app\"\n");
     let gh = github(&config, "me");
     app_login("me", &gh).await;
     server.reset().await;

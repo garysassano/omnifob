@@ -108,6 +108,10 @@ pub(crate) enum Command {
         /// azure: the tenant (ID or domain); by default every tenant
         #[arg(long)]
         tenant: Option<String>,
+        /// github: the account's username; suggested from git's
+        /// credential.https://github.com.username here
+        #[arg(long)]
+        username: Option<String>,
         /// gcp: offer only this project; repeat for more
         #[arg(long = "project", value_name = "PROJECT")]
         projects: Vec<String>,

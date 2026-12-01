@@ -220,16 +220,17 @@ If you know IAM Identity Center through granted, the Cloudflare integrations wor
 
 ## GitHub (`github`)
 
-Each GitHub account is a `github` integration. Its token goes to gh and other tools as `GH_TOKEN` and `GITHUB_TOKEN`, and to git through `fob git-credential`.
+Each GitHub account is a `github` integration, named by its `username`, as git's `credential.https://github.com.username` names it. Its token goes to gh and other tools as `GH_TOKEN` and `GITHUB_TOKEN`, and to git through `fob git-credential`. A token for another account is refused, so a browser signed in to GitHub as someone else cannot slip one in; `fob add github` suggests the username git uses in the current directory.
 
 ```toml
 [integrations.me]
-type = "github"                # profile id me/<login>/github
+type = "github"
+username = "octocat"           # the account; profile id me/octocat/github
 sign_in = "app"                # optional: through a private GitHub App of your own (8-hour tokens)
 
 [integrations.client]
 type = "github"
-login = "jdoe-client"          # optional: refuse a token for any other account
+username = "jdoe-client"
 owner = "acme"                 # optional: the organisation a fine-grained token is for
 # token = "classic"            # optional: a classic token instead (outside collaborators)
 # client_id = "Ov23li..."      # optional: sign in through this OAuth app (device flow)
@@ -241,13 +242,13 @@ With `sign_in = "app"`, `fob login <name>` signs in through a private GitHub App
 2. You approve the sign-in through the app (GitHub's web flow with PKCE, back to a port on 127.0.0.1 fixed when the app was created).
 3. Unless the app is installed already, fob opens its installation page and waits while you install it on your account and choose its repositories.
 
-Set `login`: the app is created on whichever account your browser is signed in to GitHub as, and with `login` fob names it `fob-<login>-<6 random characters>` and refuses another account. Later sign-ins reuse the app and need only the approval. The app reaches your own account's repositories and nothing else, since a private app can be installed only on the account that owns it; use a fine-grained token for an organisation's. It appears under Settings > Applications as an authorized and an installed GitHub App, where you can change its repositories, and under Developer settings > GitHub Apps, where deleting it ends the sign-in (fob then offers to create a new one).
+The app is named `fob-<username>-<6 random characters>`, since app names are unique across GitHub. GitHub creates it on whichever account your browser is signed in as, so fob refuses it when that is not `username`. Later sign-ins reuse the app and need only the approval. The app reaches your own account's repositories and nothing else, since a private app can be installed only on the account that owns it; use a fine-grained token for an organisation's. It appears under Settings > Applications as an authorized and an installed GitHub App, where you can change its repositories, and under Developer settings > GitHub Apps, where deleting it ends the sign-in (fob then offers to create a new one).
 
 With a `client_id`, `fob login <name>` signs in with GitHub's device flow, as `gh auth login` does: it shows a code, opens `https://github.com/login/device` (in the integration's `browser`, so each account can keep its own GitHub session), and stores the token GitHub issues once you approve, asking for `repo`, `read:org`, `gist` and `workflow`. `--start` and `--wait` split it in two for agents and scripts. The OAuth app is one you register once (GitHub > Settings > Developer settings > OAuth Apps, with "Enable Device Flow" ticked; no client secret is needed).
 
 Without one, `fob login <name>` opens GitHub's page for a new fine-grained personal access token, filled in: named after the integration, for `owner` (your own account by default), expiring in 30 days, with the permissions gh and git need day to day (`contents`, `pull_requests` and `issues` to write; `metadata`, `actions`, `checks` and `statuses` to read). Choose its repositories there, change anything else you like (tick `workflows` to edit workflow files), generate it, and paste it; `--from-clipboard` and `--token-stdin` take it without asking. A fine-grained token covers one owner, so a client account usually needs only its organisation's. With `token = "classic"` the page is the classic token's instead, with `repo`, `read:org`, `gist` and `workflow` ticked: it reaches every repository the account can, including those where it is an outside collaborator, and never expires unless you set an expiry.
 
-omnifob asks GitHub which account the token belongs to, refuses it when `login` names another, and shows the token's scopes and expiry; `fob status` shows when it ends. Each sync records the account's organisations; without `read:org` GitHub lists only those whose membership is public.
+omnifob asks GitHub which account the token belongs to, refuses it when it belongs to another account than `username`, and shows the token's scopes and expiry; `fob status` shows when it ends. Each sync records the account's organisations; without `read:org` GitHub lists only those whose membership is public.
 
 `fob check` asks GitHub again and reports a revoked token as needing a new sign-in.
 

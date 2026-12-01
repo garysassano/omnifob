@@ -3805,8 +3805,8 @@ async fn git_gets_each_github_accounts_token_from_fob() {
     let fob = Fob::new("github-git").with_var("OMNIFOB_GITHUB_API", &server.uri());
     fob.write_config(
         "[agent]\nprofiles = [\"me/*/*\"]\n\n\
-         [integrations.me]\ntype = \"github\"\n\n\
-         [integrations.client]\ntype = \"github\"\nlogin = \"jdoe-client\"\n",
+         [integrations.me]\ntype = \"github\"\nusername = \"octocat\"\n\n\
+         [integrations.client]\ntype = \"github\"\nusername = \"jdoe-client\"\n",
     );
     for (name, token) in [("me", "tok-me"), ("client", "tok-client")] {
         let output = fob.run_with_stdin(&["login", name, "--token-stdin"], token);
@@ -3912,7 +3912,7 @@ async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
     }
     let fob = Fob::new("github-gh").with_var("OMNIFOB_GITHUB_API", &server.uri());
     fob.write_config(
-        "[integrations.me]\ntype = \"github\"\n\n[integrations.client]\ntype = \"github\"\n",
+        "[integrations.me]\ntype = \"github\"\nusername = \"octocat\"\n\n[integrations.client]\ntype = \"github\"\nusername = \"jdoe-client\"\n",
     );
     for (name, token) in [("me", "tok-me"), ("client", "tok-client")] {
         let output = fob.run_with_stdin(&["login", name, "--token-stdin"], token);
@@ -4049,7 +4049,9 @@ async fn github_signs_in_with_the_device_flow_in_two_steps() {
     let fob = Fob::new("github-device")
         .with_var("OMNIFOB_GITHUB_API", &server.uri())
         .with_var("OMNIFOB_GITHUB_WEB", &server.uri());
-    fob.write_config("[integrations.gh]\ntype = \"github\"\nclient_id = \"app-1\"\n");
+    fob.write_config(
+        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\nclient_id = \"app-1\"\n",
+    );
 
     let output = fob.run_as_agent(&["login", "gh", "--start", "--no-browser"]);
     let (_, stderr) = texts(&output);

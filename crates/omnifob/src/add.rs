@@ -35,6 +35,7 @@ pub(crate) struct AddArgs {
     pub(crate) region: Option<String>,
     pub(crate) mfa_serial: Option<String>,
     pub(crate) tenant: Option<String>,
+    pub(crate) username: Option<String>,
     pub(crate) projects: Vec<String>,
     pub(crate) client_id: Option<String>,
     pub(crate) token_type: Option<AddTokenType>,
@@ -129,6 +130,7 @@ fn check_options(kind: Kind, args: &AddArgs) -> anyhow::Result<()> {
         ),
         ("--mfa-serial", args.mfa_serial.is_some(), &["aws-iam"]),
         ("--tenant", args.tenant.is_some(), &["azure"]),
+        ("--username", args.username.is_some(), &["github"]),
         ("--project", !args.projects.is_empty(), &["gcp"]),
         (
             "--client-id",
@@ -229,6 +231,10 @@ fn start_url(value: &str) -> Result<(), String> {
     }
 }
 
+fn github_username(value: &str) -> Result<(), String> {
+    omnifob_core::config::check_login(value)
+}
+
 fn not_blank(value: &str) -> Result<(), String> {
     if value.is_empty() {
         Err("must not be empty".into())
@@ -307,8 +313,34 @@ fn keys(
             }
         }
         Kind::Type("azure") => push("tenant", args.tenant.take()),
-        // The account comes from the token at sign-in.
-        Kind::Type("github") => {}
+        Kind::Type("github") => {
+            // The account git names here, through `includeIf`, is the
+            // likely one.
+            let from_git = std::process::Command::new("git")
+                .args([
+                    "config",
+                    "--includes",
+                    "--get",
+                    "credential.https://github.com.username",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|u| !u.is_empty());
+            push(
+                "username",
+                Some(ask.required(
+                    args.username.take(),
+                    "--username",
+                    "GitHub username",
+                    from_git,
+                    github_username,
+                )?),
+            );
+        }
         Kind::Type("cloudflare-oauth") => {
             if args.client_id.is_none() && ask.interactive {
                 eprintln!(

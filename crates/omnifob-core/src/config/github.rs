@@ -7,11 +7,10 @@ use serde::Deserialize;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct GitHubConfig {
-    /// The account this integration signs in as. A token for another
-    /// account is refused at sign-in. Without it, the account is whichever
-    /// the token belongs to.
-    #[serde(default)]
-    pub login: Option<String>,
+    /// The GitHub account this integration signs in as: its username, as
+    /// git's `credential.https://github.com.username` names it. A token for
+    /// another account is refused, and git and gh pick the integration by it.
+    pub username: String,
     /// How `fob login` signs in: with a pasted token (the default), or
     /// through a private GitHub App of your own, which `fob login` creates
     /// on your account the first time, with tokens that last eight hours
@@ -67,9 +66,7 @@ pub enum GitHubTokenKind {
 
 impl GitHubConfig {
     pub(super) fn validate(&self) -> Result<(), String> {
-        if let Some(login) = &self.login {
-            check_login(login).map_err(|e| format!("login: {e}"))?;
-        }
+        check_login(&self.username).map_err(|e| format!("username: {e}"))?;
         if let Some(owner) = &self.owner {
             check_login(owner).map_err(|e| format!("owner: {e}"))?;
             if self.token == GitHubTokenKind::Classic {
@@ -134,16 +131,28 @@ mod tests {
     #[test]
     fn github_keys_are_checked() {
         let github = |extra: &str| {
-            Config::parse(&format!("[integrations.g]\ntype = \"github\"\n{extra}\n"))
-                .map_err(|e| format!("{e:#}"))
+            Config::parse(&format!(
+                "[integrations.g]\ntype = \"github\"\nusername = \"octocat\"\n{extra}\n"
+            ))
+            .map_err(|e| format!("{e:#}"))
         };
-        assert!(github("").is_ok());
-        assert!(github("login = \"octo-cat\"").is_ok());
-        assert!(github("login = \"jdoe_acme\"").is_ok());
+        let named = |username: &str, extra: &str| {
+            Config::parse(&format!(
+                "[integrations.g]\ntype = \"github\"\nusername = \"{username}\"\n{extra}\n"
+            ))
+            .map_err(|e| format!("{e:#}"))
+        };
+        assert!(named("octo-cat", "").is_ok());
+        assert!(named("jdoe_acme", "").is_ok());
         for bad in ["", "-x", "a b", "a/b", "x_", "_x"] {
-            let error = github(&format!("login = \"{bad}\"")).unwrap_err();
-            assert!(error.contains("is not a GitHub login"), "{bad}: {error}");
+            let error = named(bad, "").unwrap_err();
+            assert!(error.contains("username: '"), "{bad}: {error}");
         }
+        let error = format!(
+            "{:#}",
+            Config::parse("[integrations.g]\ntype = \"github\"\n").unwrap_err()
+        );
+        assert!(error.contains("missing field `username`"), "{error}");
         assert!(github("client_id = \"Ov23liAbC.d_e-1\"").is_ok());
         assert!(github("owner = \"acme\"\ntoken = \"fine-grained\"").is_ok());
         assert!(github("token = \"classic\"").is_ok());
