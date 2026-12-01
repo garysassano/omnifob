@@ -70,9 +70,9 @@ const fn bearer(url: &'static str, secret: &'static str) -> Option<Verify> {
 }
 
 /// [`bearer`] for a provider whose narrowly scoped tokens get 403 from the
-/// endpoint while an invalid one gets 401: a GitHub Actions or app token on
-/// `/user`, a Neon organization or project key on `/users/me`, a
-/// DigitalOcean token without `account:read` on `/v2/account`.
+/// endpoint while an invalid one gets 401: a Neon organization or project
+/// key on `/users/me`, a DigitalOcean token without `account:read` on
+/// `/v2/account`.
 const fn bearer_scoped(url: &'static str, secret: &'static str) -> Option<Verify> {
     Some(Verify {
         url,
@@ -237,18 +237,14 @@ pub const PRESETS: &[Preset] = &[
         verify: bearer("https://api.supabase.com/v1/projects", "token"),
         console: Some("https://supabase.com/dashboard"),
     },
-    Preset {
-        name: "github",
-        title: "GitHub",
-        // gh prefers GH_TOKEN; most other tools read GITHUB_TOKEN.
-        secrets: &[("token", &["GH_TOKEN", "GITHUB_TOKEN"])],
-        vars: &[],
-        verify: bearer_scoped("https://api.github.com/user", "token"),
-        console: Some("https://github.com"),
-    },
 ];
 
 pub fn preset(name: &str) -> anyhow::Result<&'static Preset> {
+    if name == "github" {
+        bail!(
+            "GitHub has its own type now: write type = \"github\" instead of type = \"token\" with preset = \"github\""
+        );
+    }
     PRESETS.iter().find(|p| p.name == name).with_context(|| {
         let names: Vec<_> = PRESETS.iter().map(|p| p.name).collect();
         format!(
@@ -648,7 +644,7 @@ mod tests {
         assert_eq!(scaleway.secret, "secret_key");
         assert!(scaleway.forbidden_is_valid);
         // Narrowly scoped tokens get 403 there; invalid ones get 401.
-        for scoped in ["github", "neon", "digitalocean"] {
+        for scoped in ["neon", "digitalocean"] {
             let check = verification(&config(&format!("preset = \"{scoped}\"")))
                 .unwrap()
                 .unwrap();

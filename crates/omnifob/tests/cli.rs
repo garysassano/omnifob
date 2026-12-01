@@ -476,7 +476,7 @@ async fn a_device_sign_in_starts_and_finishes_in_two_steps() {
     let server = MockServer::start().await;
     let fob = Fob::new("login-two-step").with_server(&server);
     fob.write_config(&format!(
-        "{}\n[integrations.tok]\ntype = \"token\"\npreset = \"github\"\n",
+        "{}\n[integrations.tok]\ntype = \"token\"\npreset = \"hetzner\"\n",
         portal_config("acme")
     ));
     mount_device_sign_in(&server).await;
@@ -3772,5 +3772,112 @@ fn add_writes_integrations_from_options() {
         std::fs::read_to_string(&other)
             .unwrap()
             .contains("[integrations.fly]")
+    );
+}
+
+/// Two GitHub accounts: `fob login` takes each token from stdin and syncs
+/// its profile, and `fob git-credential get` answers git for the account
+/// git names, passes other hosts on, and refuses an agent the account the
+/// config keeps from agents.
+#[tokio::test(flavor = "multi_thread")]
+async fn git_gets_each_github_accounts_token_from_fob() {
+    let server = MockServer::start().await;
+    for (token, login) in [("tok-me", "octocat"), ("tok-client", "jdoe-client")] {
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .and(wiremock::matchers::header(
+                "Authorization",
+                format!("Bearer {token}").as_str(),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("X-OAuth-Scopes", "repo, read:org")
+                    .set_body_json(json!({ "login": login })),
+            )
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/user/orgs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{ "login": "acme" }])))
+        .mount(&server)
+        .await;
+    let fob = Fob::new("github-git").with_var("OMNIFOB_GITHUB_API", &server.uri());
+    fob.write_config(
+        "[agent]\nprofiles = [\"me/*/*\"]\n\n\
+         [integrations.me]\ntype = \"github\"\n\n\
+         [integrations.client]\ntype = \"github\"\nlogin = \"jdoe-client\"\n",
+    );
+    for (name, token) in [("me", "tok-me"), ("client", "tok-client")] {
+        let output = fob.run_with_stdin(&["login", name, "--token-stdin"], token);
+        let (_, stderr) = texts(&output);
+        assert!(output.status.success(), "{stderr}");
+        assert!(stderr.contains("with scopes repo, read:org"), "{stderr}");
+    }
+    let (stdout, _) = fob.ok(&["list"]);
+    assert!(stdout.contains("me/octocat/github"), "{stdout}");
+    assert!(stdout.contains("client/jdoe-client/github"), "{stdout}");
+
+    let ask = |request: &str| {
+        let output = fob.run_with_stdin(&["git-credential", "get"], request);
+        assert!(output.status.success(), "{}", texts(&output).1);
+        texts(&output)
+    };
+    let (stdout, _) = ask("protocol=https\nhost=github.com\nusername=jdoe-client\n\n");
+    assert_eq!(stdout, "username=jdoe-client\npassword=tok-client\n");
+    let (stdout, _) = ask("protocol=https\nhost=gist.github.com\nusername=octocat\n\n");
+    assert_eq!(stdout, "username=octocat\npassword=tok-me\n");
+    // Another host, or an account fob does not hold: the next helper answers.
+    let (stdout, _) = ask("protocol=https\nhost=gitlab.com\nusername=octocat\n\n");
+    assert_eq!(stdout, "");
+    let (stdout, _) = ask("protocol=https\nhost=github.com\nusername=stranger\n\n");
+    assert_eq!(stdout, "");
+    // Two accounts and no username: refused, with what to set.
+    let (stdout, stderr) = ask("protocol=https\nhost=github.com\n\n");
+    assert_eq!(stdout, "quit=1\n");
+    assert!(
+        stderr.contains("credential.https://github.com.username"),
+        "{stderr}"
+    );
+    // store and erase change nothing.
+    for operation in ["store", "erase"] {
+        let output = fob.run_with_stdin(
+            &["git-credential", operation],
+            "protocol=https\nhost=github.com\nusername=octocat\npassword=x\n\n",
+        );
+        assert!(output.status.success());
+        assert_eq!(texts(&output).0, "");
+    }
+    let (stdout, _) = ask("protocol=https\nhost=github.com\nusername=octocat\n\n");
+    assert_eq!(stdout, "username=octocat\npassword=tok-me\n");
+
+    // Under an agent, only the accounts [agent] profiles allows.
+    let as_agent = |request: &str| {
+        use std::io::Write;
+        let mut child = fob
+            .command(&["git-credential", "get"])
+            .env("CLAUDECODE", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let (stdout, stderr) = texts(&output);
+        (stdout.to_string(), stderr.to_string())
+    };
+    let (stdout, _) = as_agent("protocol=https\nhost=github.com\nusername=octocat\n\n");
+    assert_eq!(stdout, "username=octocat\npassword=tok-me\n");
+    let (stdout, stderr) = as_agent("protocol=https\nhost=github.com\nusername=jdoe-client\n\n");
+    assert_eq!(stdout, "quit=1\n");
+    assert!(
+        stderr.contains("client/jdoe-client/github is not open to agents"),
+        "{stderr}"
     );
 }

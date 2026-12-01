@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use anyhow::bail;
 use jiff::Timestamp;
-use omnifob_core::providers::{self, SignIn, azure, gcp};
+use omnifob_core::providers::{self, SignIn, azure, gcp, github};
 use omnifob_core::{Integration, paths};
 use serde_json::json;
 
@@ -128,6 +128,7 @@ impl App {
             let account = match (sign_in, integration) {
                 (SignIn::Token, Integration::Gcp(_)) => gcp::account(name)?,
                 (SignIn::Token, Integration::Azure(_)) => azure::account(name)?,
+                (SignIn::Token, Integration::GitHub(c)) => github::login_of(name, c)?,
                 _ => None,
             };
             let synced = self.cache.integrations.get(name);
@@ -340,6 +341,10 @@ fn describe(
             Integration::Cloudflare(_) => "signed in (bootstrap token)".to_string(),
             Integration::AwsIam(_) => "signed in (access key)".to_string(),
             Integration::Command(_) => "runs a program; nothing stored".to_string(),
+            Integration::GitHub(_) => match account {
+                Some(login) => format!("signed in as {login} (stored token)"),
+                None => "signed in (stored token)".to_string(),
+            },
             Integration::Gcp(_) | Integration::Azure(_) => match account {
                 Some(email) => format!("signed in as {email}, renews automatically"),
                 None => "signed in".to_string(),

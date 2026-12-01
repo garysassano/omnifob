@@ -82,7 +82,7 @@ pub(crate) enum Command {
         see docs/guides/configuration.md")]
     Add {
         /// The type (aws-sso, aws-login, aws-iam, gcp, azure, cloudflare-token,
-        /// cloudflare-oauth) or a token preset (hetzner, vercel, github, ...);
+        /// cloudflare-oauth, github) or a token preset (hetzner, vercel, ...);
         /// without it, pick one from a list
         #[arg(add = ArgValueCandidates::new(add_kind_candidates))]
         kind: Option<String>,
@@ -356,6 +356,12 @@ pub(crate) enum Command {
     /// Cloudflare helpers
     #[command(subcommand, visible_alias = "cf")]
     Cloudflare(CloudflareCommand),
+    /// Answer git's credential requests for github.com with the token of the
+    /// account git names (git config: credential.helper = !fob git-credential)
+    GitCredential {
+        /// What git asks: get, store or erase (store and erase do nothing)
+        operation: String,
+    },
     /// Get replacement credentials for a profile (started by fob in the background)
     #[command(hide = true)]
     Renew { profile: String },
@@ -623,6 +629,7 @@ fn profiles_where(keep: impl Fn(&Profile) -> bool) -> Vec<CompletionCandidate> {
                 omnifob_core::Target::GcpServiceAccount { .. } => "gcp (service account)",
                 omnifob_core::Target::Cloudflare { .. } => "cloudflare",
                 omnifob_core::Target::Token {} => "token",
+                omnifob_core::Target::GitHub { .. } => "github",
             };
             CompletionCandidate::new(&p.id).help(Some(kind.into()))
         })

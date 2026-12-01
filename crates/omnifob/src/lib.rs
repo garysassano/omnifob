@@ -12,6 +12,7 @@ mod clipboard;
 mod console;
 mod exec;
 mod files;
+mod git_credential;
 mod import_export;
 mod logging;
 mod login;
@@ -351,6 +352,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             app.logout(&integration).await?;
         }
         Command::Status { json, check } => return app.status(json, check).await,
+        Command::GitCredential { operation } => return app.git_credential(&operation),
         Command::Check {
             profile,
             integration,
@@ -665,6 +667,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
 fn load_profiles(command: &Command) -> anyhow::Result<ProfileCache> {
     let tolerant = match command {
         Command::Import(_)
+        | Command::GitCredential { .. }
         | Command::Cloudflare(CloudflareCommand::Permissions { .. })
         | Command::Cloudflare(CloudflareCommand::Templates { .. }) => {
             return Ok(ProfileCache::default());
