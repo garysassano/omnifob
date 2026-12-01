@@ -573,7 +573,7 @@ async fn a_device_sign_in_starts_and_finishes_in_two_steps() {
     // already signed in.
     fob.put_secret(
         "github/gh-pat/token",
-        &json!({ "token": "ghp_test", "login": "octocat" }),
+        &json!({ "token": "ghp_test", "login": "octocat", "sign_in": "token" }),
     );
     for args in [
         &["login", "gh-pat", "--start"][..],

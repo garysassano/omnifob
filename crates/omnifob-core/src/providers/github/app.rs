@@ -43,9 +43,8 @@ struct App {
     client_secret: String,
     /// The port of the callback URL registered with the app.
     port: u16,
-    /// The GitHub account that owns the private app, if recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    owner: Option<String>,
+    /// The GitHub account that owns the private app.
+    owner: String,
 }
 
 /// What the person does in the browser, in order; each comes with the URL
@@ -80,14 +79,7 @@ pub async fn login(
     mut open: impl FnMut(Step<'_>),
 ) -> anyhow::Result<Account> {
     let app = match store::get::<App>(&app_key(integration))? {
-        Some(app)
-            if app
-                .owner
-                .as_deref()
-                .is_none_or(|owner| owner.eq_ignore_ascii_case(&config.username)) =>
-        {
-            app
-        }
+        Some(app) if app.owner.eq_ignore_ascii_case(&config.username) => app,
         Some(_) => {
             store::delete(&app_key(integration))?;
             create(integration, config, &mut open).await?
@@ -226,7 +218,7 @@ async fn create(
         client_id: created.client_id,
         client_secret: created.client_secret,
         port,
-        owner: Some(created.owner.login),
+        owner: created.owner.login,
     };
     store::set(&app_key(integration), &app)?;
     Ok(app)
@@ -499,7 +491,7 @@ pub(super) async fn renew(integration: &str, config: &GitHubConfig) -> Result<St
                 expires_at: expires_at.or(current.expires_at),
                 refresh_token,
                 refresh_expires_at,
-                sign_in: current.sign_in.or_else(|| Some("app".to_string())),
+                sign_in: crate::config::GitHubSignIn::App,
                 client_id: None,
             };
             store::set(&token_key(integration), &updated)?;
