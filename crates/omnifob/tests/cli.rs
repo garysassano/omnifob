@@ -4183,6 +4183,86 @@ async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
     // A gh that is not fob's shim is kept unless --force.
     let stderr = fob.fails(&["shim", "gh", "--dir", bin.to_str().unwrap()]);
     assert!(stderr.contains("is not fob's shim"), "{stderr}");
+
+    // OMNIFOB_VAULT_PASSPHRASE and GIT_CONFIG_* never reach gh or third-party
+    // git credential helpers, `[agent] profiles` blocks borrowed accounts,
+    // and `[audit] enabled = true` logs both `gh` and `git-credential`.
+    let env_gh = bin.join("gh");
+    std::fs::write(
+        &env_gh,
+        "#!/bin/sh\necho \"pass=${OMNIFOB_VAULT_PASSPHRASE:-} cfg=${GIT_CONFIG_COUNT:-}\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&env_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        &other_helper,
+        "#!/bin/sh\n[ \"$1\" = get ] || exit 0\n[ -z \"${OMNIFOB_VAULT_PASSPHRASE:-}\" ] || exit 9\ngrep -q '^username=mona-client$' && printf 'username=mona-client\\npassword=tok-other\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&other_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fob.write_config(
+        "[audit]\nenabled = true\n\n[agent]\nprofiles = [\"me/*/*\"]\n\n[integrations.me]\ntype = \"github\"\nusername = \"octocat\"\n\n[integrations.client]\ntype = \"github\"\nusername = \"jdoe-client\"\n",
+    );
+    let output = fob
+        .command(&["gh", "pr", "list"])
+        .current_dir(&repo)
+        .env("PATH", path(&bin))
+        .env("OMNIFOB_VAULT_PASSPHRASE", "top-secret-vault-pass")
+        .env("GIT_CONFIG_COUNT", "1")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stdout, "pass= cfg=\n");
+
+    // Borrowed account succeeds for a person (and doesn't leak passphrase to the helper),
+    // but is refused under an agent restricted by `[agent] profiles`.
+    std::fs::write(
+        fob.home().join(".gitconfig"),
+        format!(
+            "[credential \"https://github.com\"]\n\tusername = mona-client\n\thelper =\n\thelper = !fob git-credential\n\thelper = {}\n",
+            other_helper.display()
+        ),
+    )
+    .unwrap();
+    let output = fob
+        .command(&["gh", "pr", "list"])
+        .current_dir(&repo)
+        .env("PATH", path(&bin))
+        .env("OMNIFOB_VAULT_PASSPHRASE", "top-secret-vault-pass")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", texts(&output).1);
+    let output = fob
+        .command(&["gh", "pr", "list"])
+        .current_dir(&repo)
+        .env("PATH", path(&bin))
+        .env("CLAUDECODE", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (_, stderr) = texts(&output);
+    assert!(
+        stderr.contains("\"code\":\"not_open_to_agents\""),
+        "{stderr}"
+    );
+
+    // `fob git-credential` records an audit entry too.
+    let output = fob.run_with_stdin(
+        &["git-credential", "get"],
+        "protocol=https\nhost=github.com\nusername=octocat\n\n",
+    );
+    assert!(output.status.success(), "{}", texts(&output).1);
+    let audit = std::fs::read_to_string(fob.root.join("state/omnifob/audit.jsonl")).unwrap();
+    assert!(
+        audit.contains("\"command\":\"gh\"") && audit.contains("\"profile\":\"me/octocat/github\""),
+        "{audit}"
+    );
+    assert!(
+        audit.contains("\"command\":\"git-credential\"")
+            && audit.contains("\"via\":\"git-credential\""),
+        "{audit}"
+    );
 }
 
 /// A GitHub integration with an OAuth app signs in with the device flow,

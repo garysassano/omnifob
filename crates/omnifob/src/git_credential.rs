@@ -52,7 +52,11 @@ pub(crate) enum Reply {
     /// Nothing: another helper may answer.
     Pass,
     /// The account's login and token.
-    Credential { username: String, password: String },
+    Credential {
+        integration: String,
+        username: String,
+        password: String,
+    },
     /// `quit=1`, with the reason for stderr.
     Refuse(String),
 }
@@ -88,6 +92,7 @@ pub(crate) async fn answer(
     };
     Ok(match github::git_token(&integration, c).await {
         Ok(password) => Reply::Credential {
+            integration,
             username: login,
             password,
         },
@@ -113,7 +118,22 @@ impl App {
         let mut out = std::io::stdout().lock();
         match reply {
             Reply::Pass => {}
-            Reply::Credential { username, password } => {
+            Reply::Credential {
+                integration,
+                username,
+                password,
+            } => {
+                let profile = omnifob_core::Profile::new(
+                    &integration,
+                    &username,
+                    "github",
+                    omnifob_core::Target::GitHub {
+                        login: username.clone(),
+                        orgs: Vec::new(),
+                    },
+                );
+                crate::record_use(&profile.id);
+                self.audit(&profile, "git-credential", None, None);
                 writeln!(out, "username={username}")?;
                 writeln!(out, "password={password}")?;
             }

@@ -817,6 +817,7 @@ fn git() -> Command {
     for var in GIT_VARS {
         git.env_remove(var);
     }
+    git.env_remove(omnifob_core::context::VAULT_PASSPHRASE_VAR);
     for (name, _) in std::env::vars_os() {
         if name.to_str().is_some_and(|n| n.starts_with("GIT_CONFIG_")) {
             git.env_remove(name);
@@ -1227,10 +1228,22 @@ impl App {
                     bail!("{id} is not a GitHub account; run `fob sync`");
                 };
                 let creds = github::credentials(&profile.integration, c).await?;
+                crate::record_use(&profile.id);
+                self.audit(&profile, "env", creds.expires_at, None);
                 tracing::debug!("gh runs as {id}");
                 (creds.env["GH_TOKEN"].clone(), Some(id))
             }
             Picked::Borrowed(username) => {
+                if crate::agent::active() && self.config.agent.profiles.is_some() {
+                    return Err(Coded::new(
+                        Code::NotOpenToAgents,
+                        format!(
+                            "GitHub account '{username}' is outside fob ([agent] profiles restricts agents); ask the user to run the gh command"
+                        ),
+                    )
+                    .with("account", username.as_str())
+                    .into());
+                }
                 tracing::debug!(
                     "gh runs as {username}, with a token from git's other credential helpers"
                 );
@@ -1241,6 +1254,12 @@ impl App {
         cmd.args(args);
         for var in TOKEN_VARS.iter().chain(GIT_VARS) {
             cmd.env_remove(var);
+        }
+        cmd.env_remove(omnifob_core::context::VAULT_PASSPHRASE_VAR);
+        for (name, _) in std::env::vars_os() {
+            if name.to_str().is_some_and(|n| n.starts_with("GIT_CONFIG_")) {
+                cmd.env_remove(name);
+            }
         }
         cmd.env("GH_TOKEN", token);
         cmd.env(SHIM_DEPTH_VAR, &next_depth);
