@@ -9,6 +9,7 @@ fob replaces the sign-in part of other tools, not the tools themselves: you keep
 - [az](#az)
 - [wrangler](#wrangler)
 - [Token-only CLIs: hcloud, doctl, vercel, fly and the rest](#token-only-clis-hcloud-doctl-vercel-fly-and-the-rest)
+- [gh and Git Credential Manager](#gh-and-git-credential-manager)
 - [direnv and per-project `AWS_PROFILE`](#direnv-and-per-project-aws_profile)
 
 ## granted, aws-vault and the AWS CLI

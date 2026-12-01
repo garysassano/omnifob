@@ -214,96 +214,6 @@
         }
       ]
     },
-    "BrowserType": {
-      "description": "The browsers fob knows, and `command` for any other.",
-      "oneOf": [
-        {
-          "const": "chrome",
-          "description": "Google Chrome (Chromium).",
-          "type": "string"
-        },
-        {
-          "const": "edge",
-          "description": "Microsoft Edge (Chromium).",
-          "type": "string"
-        },
-        {
-          "const": "brave",
-          "description": "Brave (Chromium).",
-          "type": "string"
-        },
-        {
-          "const": "vivaldi",
-          "description": "Vivaldi (Chromium).",
-          "type": "string"
-        },
-        {
-          "const": "chromium",
-          "description": "Chromium, and ungoogled-chromium.",
-          "type": "string"
-        },
-        {
-          "const": "helium",
-          "description": "Helium (Chromium).",
-          "type": "string"
-        },
-        {
-          "const": "thorium",
-          "description": "Thorium (Chromium).",
-          "type": "string"
-        },
-        {
-          "const": "opera",
-          "description": "Opera (Chromium); its consoles are not kept apart.",
-          "type": "string"
-        },
-        {
-          "const": "arc",
-          "description": "Arc (Chromium); its consoles are not kept apart.",
-          "type": "string"
-        },
-        {
-          "const": "firefox",
-          "description": "Firefox, with its Developer Edition, Nightly and ESR (Gecko).",
-          "type": "string"
-        },
-        {
-          "const": "zen",
-          "description": "Zen (Gecko).",
-          "type": "string"
-        },
-        {
-          "const": "librewolf",
-          "description": "LibreWolf (Gecko).",
-          "type": "string"
-        },
-        {
-          "const": "waterfox",
-          "description": "Waterfox (Gecko).",
-          "type": "string"
-        },
-        {
-          "const": "floorp",
-          "description": "Floorp (Gecko).",
-          "type": "string"
-        },
-        {
-          "const": "safari",
-          "description": "Safari (WebKit, macOS); its consoles are not kept apart.",
-          "type": "string"
-        },
-        {
-          "const": "orion",
-          "description": "Orion (WebKit, macOS); its consoles are not kept apart.",
-          "type": "string"
-        },
-        {
-          "const": "command",
-          "description": "Any other program, given as `command`.",
-          "type": "string"
-        }
-      ]
-    },
     "ChainedRole": {
       "additionalProperties": false,
       "description": "A role assumed with the credentials of an Identity Center role.",
@@ -651,26 +561,6 @@
         "email"
       ],
       "type": "object"
-    },
-    "GitHubSignIn": {
-      "description": "How a `github` integration signs in.",
-      "oneOf": [
-        {
-          "const": "oauth",
-          "description": "GitHub's device flow through an OAuth app you registered once\n(`client_id`); its tokens reach every repository the account can.",
-          "type": "string"
-        },
-        {
-          "const": "token",
-          "description": "A personal access token you create on GitHub and paste: classic by\ndefault (`token`).",
-          "type": "string"
-        },
-        {
-          "const": "app",
-          "description": "A private GitHub App created on your account, whose user tokens\nlast eight hours and renew; it reaches only your account's\nrepositories, so it cannot contribute to other people's.",
-          "type": "string"
-        }
-      ]
     },
     "GitHubTokenKind": {
       "description": "The personal access token `fob login` asks for.",
@@ -1147,10 +1037,11 @@
               "items": {
                 "type": "string"
               },
+              "minItems": 1,
               "type": "array"
             },
             "console": {
-              "description": "URL `fob console` opens. Unset, an `aws` command's profiles open the\nAWS console signed in with their credentials, and other commands\nhave no console.",
+              "description": "URL `fob console` opens. Unset, a `credential-process` command's\nprofiles open the AWS console signed in with their credentials, and\nother commands have no console.",
               "type": "string"
             },
             "format": {
@@ -1197,7 +1088,35 @@
               "type": "string"
             },
             "client_id": {
-              "description": "The client ID of the OAuth app `fob login` signs in through, with\nGitHub's device flow (`sign_in = \"oauth\"`). One app serves every\naccount you have.",
+              "description": "The client ID of the OAuth app `fob login` signs in through, with\nGitHub's device flow (`sign_in = \"oauth\"`), registered on this account.",
+              "type": "string"
+            },
+            "sign_in": {
+              "const": "oauth",
+              "description": "GitHub's device flow through an OAuth app you registered once\n(`client_id`); its tokens reach every repository the account can.",
+              "type": "string"
+            },
+            "type": {
+              "const": "github",
+              "type": "string"
+            },
+            "username": {
+              "description": "The GitHub account this integration signs in as: its username, as\ngit's `credential.https://github.com.username` names it. A token for\nanother account is refused, and git and gh pick the integration by it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "username"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One GitHub account, whose token gh, git and other tools get.",
+          "properties": {
+            "browser": {
+              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
               "type": "string"
             },
             "owner": {
@@ -1205,12 +1124,9 @@
               "type": "string"
             },
             "sign_in": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/GitHubSignIn"
-                }
-              ],
-              "description": "How `fob login` signs in: through an OAuth app you registered (the\ndefault; `client_id`), with a pasted personal access token, or\nthrough a private GitHub App of your own that `fob login` creates."
+              "const": "token",
+              "description": "A personal access token you create on GitHub and paste: classic by\ndefault (`token`).",
+              "type": "string"
             },
             "token": {
               "allOf": [
@@ -1231,7 +1147,37 @@
           },
           "required": [
             "type",
-            "username"
+            "username",
+            "sign_in"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One GitHub account, whose token gh, git and other tools get.",
+          "properties": {
+            "browser": {
+              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
+              "type": "string"
+            },
+            "sign_in": {
+              "const": "app",
+              "description": "A private GitHub App created on your account, whose user tokens\nlast eight hours and renew; it reaches only your account's\nrepositories, so it cannot contribute to other people's.",
+              "type": "string"
+            },
+            "type": {
+              "const": "github",
+              "type": "string"
+            },
+            "username": {
+              "description": "The GitHub account this integration signs in as: its username, as\ngit's `credential.https://github.com.username` names it. A token for\nanother account is refused, and git and gh pick the integration by it.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "username",
+            "sign_in"
           ],
           "type": "object"
         }

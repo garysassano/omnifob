@@ -146,7 +146,7 @@ pub struct Endpoints {
     pub cloudflare_dash: Option<String>,
     /// The GitHub REST API. `OMNIFOB_GITHUB_API`.
     pub github_api: Option<String>,
-    /// github.com's OAuth endpoints (the device flow). `OMNIFOB_GITHUB_WEB`.
+    /// github.com's web and OAuth endpoints (device flow and GitHub App). `OMNIFOB_GITHUB_WEB`.
     pub github_web: Option<String>,
     /// AWS calls go to dual-stack (IPv6) endpoints, where no URL above
     /// replaces them. `AWS_USE_DUALSTACK_ENDPOINT=true`, as the SDKs read it.

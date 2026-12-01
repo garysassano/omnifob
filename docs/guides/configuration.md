@@ -1,11 +1,11 @@
 # Configuration
 
-Everything fob needs is in one TOML file: `~/.config/omnifob/config.toml`, or `$OMNIFOB_CONFIG`, or `--config <path>` on any command (which has to name an existing file, except for `fob import aws --write`).
+Everything fob needs is in one TOML file: `~/.config/omnifob/config.toml`, or `$OMNIFOB_CONFIG`, or `--config <path>` on any command (which has to name an existing file, except for `fob import aws --write` and `fob add`).
 
 Most setups need only a few lines per sign-in: the [quick start](../../README.md#quick-start) shows the smallest working entry for each provider. This page is the full reference; every key beyond the first lines of each example is optional.
 
 - [The file](#the-file): names, checks and the JSON Schema
-- Integrations: [AWS IAM Identity Center](#aws-iam-identity-center-aws-sso), [IAM user](#aws-iam-user-aws-iam), [console sign-in](#aws-console-sign-in-aws-login), [Google Cloud](#google-cloud-gcp), [Azure](#azure-azure), [Cloudflare](#cloudflare), [token-only providers](#token-only-providers-token), [any program](#any-program-command)
+- Integrations: [AWS IAM Identity Center](#aws-iam-identity-center-aws-sso), [IAM user](#aws-iam-user-aws-iam), [console sign-in](#aws-console-sign-in-aws-login), [Google Cloud](#google-cloud-gcp), [Azure](#azure-azure), [Cloudflare](#cloudflare), [GitHub](#github-github), [token-only providers](#token-only-providers-token), [any program](#any-program-command)
 - [Default profiles per directory](#default-profiles-per-directory)
 - [Environments and access levels](#environments-and-access-levels)
 - Elsewhere: [`[browsers]`](browsers.md), [`[agent]` and `[audit]`](agents.md)
