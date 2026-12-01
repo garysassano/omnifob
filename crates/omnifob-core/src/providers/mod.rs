@@ -190,13 +190,14 @@ pub fn sign_in(name: &str, integration: &Integration) -> anyhow::Result<SignIn> 
                 SignIn::SignedOut
             }
         }
-        Integration::GitHub(_) => {
-            if github::is_signed_in(name)? {
-                SignIn::Token
-            } else {
-                SignIn::SignedOut
-            }
-        }
+        Integration::GitHub(_) => match (github::is_signed_in(name)?, github::expires_at(name)?) {
+            (false, _) => SignIn::SignedOut,
+            (true, Some(expires_at)) => SignIn::Session {
+                expires_at,
+                refreshable: false,
+            },
+            (true, None) => SignIn::Token,
+        },
         Integration::Cloudflare(c) if c.uses_oauth() => {
             match cloudflare::oauth::sign_in_ends(name)? {
                 None => SignIn::SignedOut,

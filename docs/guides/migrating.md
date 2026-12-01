@@ -153,7 +153,7 @@ Each GitHub account becomes a `github` integration, and git asks fob for its tok
 
 ```sh
 fob add github client            # one per account; `login = "..."` pins the account
-fob login client                 # paste a classic token; the page opens with the scopes ticked
+fob login client                 # paste a fine-grained token; the page opens filled in
 git config --global --add credential.https://github.com.helper ''
 git config --global --add credential.https://github.com.helper '!fob git-credential'
 ```
