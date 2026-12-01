@@ -395,6 +395,8 @@ async fn start_device(tenant: &str) -> anyhow::Result<(PendingDevice, String, St
         );
     }
     let device: DeviceCode = response.json().await?;
+    crate::config::check_web_url(&device.verification_uri)
+        .context("invalid verification URL from Entra ID")?;
     let expires_at = jiff::Timestamp::now()
         .saturating_add(jiff::SignedDuration::from_secs(device.expires_in as i64))
         .unwrap_or(jiff::Timestamp::MAX);
