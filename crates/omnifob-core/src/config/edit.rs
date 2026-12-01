@@ -11,18 +11,32 @@ pub fn rename_integration(text: &str, old: &str, new: &str) -> anyhow::Result<Re
     let mut doc: toml_edit::DocumentMut = text.parse().context("parsing the config")?;
     let integrations = doc
         .get_mut("integrations")
-        .and_then(|i| i.as_table_mut())
+        .and_then(|i| i.as_table_like_mut())
         .context("the config has no [integrations] table")?;
     if integrations.contains_key(new) {
         bail!("an integration named '{new}' already exists");
     }
-    let (key, item) = integrations
-        .remove_entry(old)
-        .with_context(|| format!("no integration named '{old}'"))?;
-    let renamed = toml_edit::Key::new(new)
-        .with_leaf_decor(key.leaf_decor().clone())
-        .with_dotted_decor(key.dotted_decor().clone());
-    integrations.insert_formatted(&renamed, item);
+    if !integrations.contains_key(old) {
+        bail!("no integration named '{old}'");
+    }
+    // Every entry is taken out and put back in order, so the renamed one
+    // keeps its place in an inline table and among dotted keys too, where
+    // order is the order written rather than a table header's position.
+    let entries: Vec<(toml_edit::Key, toml_edit::Item)> = integrations
+        .iter()
+        .filter_map(|(name, item)| Some((integrations.key(name)?.clone(), item.clone())))
+        .collect();
+    integrations.clear();
+    for (key, item) in entries {
+        let key = if key.get() == old {
+            toml_edit::Key::new(new)
+                .with_leaf_decor(key.leaf_decor().clone())
+                .with_dotted_decor(key.dotted_decor().clone())
+        } else {
+            key
+        };
+        integrations.entry_format(&key).or_insert(item);
+    }
     let references = rename_references(&mut doc, old, new);
     let text = doc.to_string();
     // Other integrations may still have names to fix, one rename at a time.
@@ -124,11 +138,15 @@ pub fn add_cloudflare_template(
 ) -> anyhow::Result<String> {
     check_name("template name", name)?;
     let mut doc: toml_edit::DocumentMut = text.parse().context("parsing the config")?;
-    let table = doc
+    let item = doc
         .get_mut("integrations")
         .and_then(|i| i.get_mut(integration))
-        .and_then(|i| i.as_table_mut())
+        .filter(|i| i.is_table_like())
         .with_context(|| format!("no integration named '{integration}'"))?;
+    let inline = item.is_inline_table();
+    let table = item
+        .as_table_like_mut()
+        .context("an integration is a table")?;
     if table
         .get("type")
         .and_then(|t| t.as_str())
@@ -136,15 +154,24 @@ pub fn add_cloudflare_template(
     {
         bail!("'{integration}' is not a cloudflare integration");
     }
-    let templates = table
-        .entry("templates")
-        .or_insert_with(|| {
+    if !table.contains_key("templates") {
+        let templates = if inline {
+            toml_edit::Item::Value(toml_edit::InlineTable::new().into())
+        } else {
             let mut t = toml_edit::Table::new();
             t.set_implicit(true);
             toml_edit::Item::Table(t)
-        })
-        .as_table_mut()
+        };
+        table.insert("templates", templates);
+    }
+    let templates = table
+        .get_mut("templates")
+        .filter(|t| t.is_table_like())
         .context("`templates` must be a table")?;
+    let inline = templates.is_inline_table();
+    let templates = templates
+        .as_table_like_mut()
+        .context("`templates` is a table")?;
     if templates.contains_key(name) && !replace {
         bail!("integration '{integration}' already has a template named '{name}'");
     }
@@ -170,10 +197,57 @@ pub fn add_cloudflare_template(
     if let Some(ips) = &template.ips {
         new["ips"] = toml_edit::value(ips.iter().collect::<toml_edit::Array>());
     }
-    templates.insert(name, toml_edit::Item::Table(new));
+    let mut new = if inline {
+        toml_edit::Item::Value(new.into_inline_table().into())
+    } else {
+        toml_edit::Item::Table(new)
+    };
+    match templates.get_mut(name) {
+        // A replaced template keeps its place in the file and the comments
+        // on its header and on the keys it still has.
+        Some(old) => {
+            keep_layout(old, &mut new);
+            *old = new;
+        }
+        None => {
+            templates.insert(name, new);
+        }
+    }
     let text = doc.to_string();
     Config::parse(&text).context("the new template does not make a valid config")?;
     Ok(text)
+}
+
+/// Gives `new` the place and comments of the item it replaces: a table's
+/// header comments and position in the file, an inline table's spacing, and
+/// the comments on each key both have.
+fn keep_layout(old: &toml_edit::Item, new: &mut toml_edit::Item) {
+    match (old, &mut *new) {
+        (toml_edit::Item::Table(old), toml_edit::Item::Table(new)) => {
+            new.set_position(old.position());
+            *new.decor_mut() = old.decor().clone();
+        }
+        (toml_edit::Item::Value(old), toml_edit::Item::Value(new)) => {
+            *new.decor_mut() = old.decor().clone();
+        }
+        _ => return,
+    }
+    let (Some(old), Some(new)) = (old.as_table_like(), new.as_table_like_mut()) else {
+        return;
+    };
+    let keys: Vec<String> = new.iter().map(|(key, _)| key.to_string()).collect();
+    for key in keys {
+        if let (Some(old_key), Some(mut new_key)) = (old.key(&key), new.key_mut(&key)) {
+            *new_key.leaf_decor_mut() = old_key.leaf_decor().clone();
+            *new_key.dotted_decor_mut() = old_key.dotted_decor().clone();
+        }
+        if let (Some(old_value), Some(new_value)) = (
+            old.get(&key).and_then(|i| i.as_value()),
+            new.get_mut(&key).and_then(|i| i.as_value_mut()),
+        ) {
+            *new_value.decor_mut() = old_value.decor().clone();
+        }
+    }
 }
 
 /// The first line of a config file `fob add` creates: editors and taplo
@@ -429,6 +503,48 @@ color = "red"
                 "{bad:?} is refused"
             );
         }
+    }
+
+    #[test]
+    fn replaced_templates_keep_their_place_and_comments() {
+        let text = "[integrations.cf]\ntype = \"cloudflare-token\"\n\n# Pages deploys\n[integrations.cf.templates.pages] # CI\n# what CI needs\npermissions = [\"Pages Write\"] # deploy\nttl = \"1h\"\n\n[integrations.mine]\ntype = \"aws-sso\"\nstart_url = \"https://a.awsapps.com/start\"\nsso_region = \"eu-west-1\"\n";
+        let template = CloudflareTemplate {
+            permissions: vec!["Pages Write".into(), "Zone Read".into()],
+            ..Default::default()
+        };
+        let replaced = add_cloudflare_template(text, "cf", "pages", &template, true).unwrap();
+        assert_eq!(
+            replaced,
+            text.replace(
+                "permissions = [\"Pages Write\"] # deploy\nttl = \"1h\"\n",
+                "permissions = [\"Pages Write\", \"Zone Read\"] # deploy\n"
+            )
+        );
+    }
+
+    #[test]
+    fn inline_tables_are_edited_in_place() {
+        let text = "[integrations]\ncf = { type = \"cloudflare-token\", templates = { dns = { permissions = [\"DNS Write\"] } } }\nmine = { type = \"aws-sso\", start_url = \"https://a.awsapps.com/start\", sso_region = \"eu-west-1\" }\n";
+        let template = CloudflareTemplate {
+            permissions: vec!["Pages Write".into()],
+            ..Default::default()
+        };
+        let added = add_cloudflare_template(text, "cf", "pages", &template, false).unwrap();
+        let config = Config::parse(&added).unwrap();
+        let Integration::Cloudflare(cf) = config.integration("cf").unwrap() else {
+            panic!("not cloudflare");
+        };
+        assert_eq!(cf.templates["pages"], template);
+        assert!(cf.templates.contains_key("dns"));
+
+        let renamed = rename_integration(text, "mine", "aws").unwrap();
+        assert_eq!(renamed.text, text.replace("\nmine = ", "\naws = "));
+
+        let whole = "integrations = { cf = { type = \"cloudflare-token\" } }\n";
+        let added = add_cloudflare_template(whole, "cf", "pages", &template, false).unwrap();
+        assert!(Config::parse(&added).is_ok(), "{added}");
+        let renamed = rename_integration(whole, "cf", "c").unwrap();
+        assert_eq!(renamed.text, whole.replace("{ cf =", "{ c ="));
     }
 
     #[test]
