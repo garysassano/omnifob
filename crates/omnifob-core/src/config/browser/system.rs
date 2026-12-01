@@ -247,14 +247,25 @@ fn from_bundle_id(id: &str) -> Option<BrowserType> {
 /// default has the Granted Containers add-on, active. A profile folder fob
 /// does not know counts as none, so the console opens as before.
 fn has_granted_containers(kind: BrowserType) -> bool {
+    // A profile outside the root is named by its absolute path, a Windows
+    // one on WSL.
+    let absolute = |path: &str| {
+        if crate::platform::is_wsl() {
+            super::wsl_linux_path(path)
+        } else {
+            Some(PathBuf::from(path))
+        }
+    };
     profile_roots(kind).iter().any(|root| {
         let Ok(ini) = std::fs::read_to_string(root.join("profiles.ini")) else {
             return false;
         };
-        default_profiles(&ini, root).iter().any(|profile| {
-            std::fs::read_to_string(profile.join("extensions.json"))
-                .is_ok_and(|json| add_on_active(&json))
-        })
+        default_profiles(&ini, root, absolute)
+            .iter()
+            .any(|profile| {
+                std::fs::read_to_string(profile.join("extensions.json"))
+                    .is_ok_and(|json| add_on_active(&json))
+            })
     })
 }
 
@@ -311,8 +322,15 @@ fn profile_roots(kind: BrowserType) -> Vec<PathBuf> {
 
 /// The profile folders a `profiles.ini` in `root` says the browser starts
 /// with: each install's `Default` (newer Firefox keeps one per install),
-/// else the profile marked `Default=1`, else every profile.
-fn default_profiles(ini: &str, root: &Path) -> Vec<PathBuf> {
+/// else the profile marked `Default=1`, else every profile. A profile's
+/// `Path` is relative to `root` unless `IsRelative=0`, when `absolute`
+/// turns it into a path fob can read; an install's `Default` repeats the
+/// `Path` of the profile it names.
+fn default_profiles(
+    ini: &str,
+    root: &Path,
+    absolute: impl Fn(&str) -> Option<PathBuf>,
+) -> Vec<PathBuf> {
     struct Section {
         install: bool,
         path: Option<String>,
@@ -345,35 +363,55 @@ fn default_profiles(ini: &str, root: &Path) -> Vec<PathBuf> {
     }
     let resolve = |path: &str, relative: bool| {
         if relative {
-            path.split(['/', '\\'])
-                .fold(root.to_path_buf(), |dir, part| dir.join(part))
+            Some(
+                path.split(['/', '\\'])
+                    .fold(root.to_path_buf(), |dir, part| dir.join(part)),
+            )
         } else {
-            PathBuf::from(path)
+            absolute(path)
         }
     };
-    let installs: Vec<PathBuf> = sections
-        .iter()
-        .filter(|s| s.install)
-        .filter_map(|s| s.path.as_deref().map(|p| resolve(p, true)))
-        .collect();
-    if !installs.is_empty() {
-        return installs;
-    }
     let profiles = sections
         .iter()
         .filter(|s| !s.install)
         .filter_map(|s| Some((s.path.as_deref()?, s.relative, s.default)));
+    let installs: Vec<PathBuf> = sections
+        .iter()
+        .filter(|s| s.install)
+        .filter_map(|s| {
+            let path = s.path.as_deref()?;
+            let relative = profiles
+                .clone()
+                .find(|(p, _, _)| *p == path)
+                .map_or_else(|| !looks_absolute(path), |(_, relative, _)| relative);
+            resolve(path, relative)
+        })
+        .collect();
+    if !installs.is_empty() {
+        return installs;
+    }
     let marked: Vec<PathBuf> = profiles
         .clone()
         .filter(|(_, _, default)| *default)
-        .map(|(path, relative, _)| resolve(path, relative))
+        .filter_map(|(path, relative, _)| resolve(path, relative))
         .collect();
     if !marked.is_empty() {
         return marked;
     }
     profiles
-        .map(|(path, relative, _)| resolve(path, relative))
+        .filter_map(|(path, relative, _)| resolve(path, relative))
         .collect()
+}
+
+/// Whether a path in `profiles.ini` is absolute: `/...`, `\\...` or a
+/// Windows drive's `C:\...`.
+fn looks_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    path.starts_with(['/', '\\'])
+        || (bytes.len() > 2
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
 }
 
 /// Whether a profile's `extensions.json` lists Granted Containers as active.
@@ -490,18 +528,45 @@ mod tests {
     fn firefox_profiles_started_by_default_are_the_ones_checked() {
         let root = Path::new("/r");
         let ini = "[Install308046B0AF4A39CB]\nDefault=Profiles/b.default-release\nLocked=1\n\n[Profile1]\nName=default\nIsRelative=1\nPath=Profiles/a.default\nDefault=1\n\n[Profile0]\nName=default-release\nIsRelative=1\nPath=Profiles/b.default-release\n";
+        let absolute = |path: &str| Some(PathBuf::from(path));
         assert_eq!(
-            default_profiles(ini, root),
+            default_profiles(ini, root, absolute),
             [root.join("Profiles").join("b.default-release")]
         );
         let marked = "[Profile0]\nPath=x\n[Profile1]\nPath=/abs/y\nIsRelative=0\nDefault=1\n";
-        assert_eq!(default_profiles(marked, root), [PathBuf::from("/abs/y")]);
+        assert_eq!(
+            default_profiles(marked, root, absolute),
+            [PathBuf::from("/abs/y")]
+        );
         let none_marked = "[General]\nVersion=2\n[Profile0]\nPath=x\n[Profile1]\nPath=y\n";
         assert_eq!(
-            default_profiles(none_marked, root),
+            default_profiles(none_marked, root, absolute),
             [root.join("x"), root.join("y")]
         );
-        assert!(default_profiles("", root).is_empty());
+        assert!(default_profiles("", root, absolute).is_empty());
+
+        // An install's default outside the root keeps its absolute path,
+        // converted as `absolute` says (a Windows path on WSL).
+        let elsewhere = r"[InstallABC]
+Default=D:\Firefox\work
+[Profile0]
+Name=work
+IsRelative=0
+Path=D:\Firefox\work
+";
+        let wsl =
+            |path: &str| (path == r"D:\Firefox\work").then(|| PathBuf::from("/mnt/d/Firefox/work"));
+        assert_eq!(
+            default_profiles(elsewhere, root, wsl),
+            [PathBuf::from("/mnt/d/Firefox/work")]
+        );
+        let unlisted = "[InstallABC]\nDefault=/home/me/ff\n";
+        assert_eq!(
+            default_profiles(unlisted, root, absolute),
+            [PathBuf::from("/home/me/ff")]
+        );
+        // A path that cannot be converted is skipped, not read as relative.
+        assert!(default_profiles(elsewhere, root, |_| None).is_empty());
     }
 
     #[test]
