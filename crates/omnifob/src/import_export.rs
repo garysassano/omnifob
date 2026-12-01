@@ -802,6 +802,26 @@ fn discovery_json(
     })
 }
 
+/// The integration an earlier import made for `base`: `base` itself, else
+/// `base-2`, `base-3`... where the import stepped past names that other
+/// integrations already held. Without this, an `aws-iam` or `aws-login`
+/// profile named like an integration of another type came in again as a
+/// new integration on every import.
+fn imported_as<'a>(
+    config: &'a Config,
+    base: &str,
+    is: impl Fn(&Integration) -> bool,
+) -> Option<(&'a str, &'a Integration)> {
+    (1..)
+        .map(|n| match n {
+            1 => base.to_string(),
+            n => format!("{base}-{n}"),
+        })
+        .map_while(|name| config.integrations.get_key_value(&name))
+        .find(|(_, integration)| is(integration))
+        .map(|(name, integration)| (name.as_str(), integration))
+}
+
 pub(crate) fn import_aws(
     config: &Config,
     file: Option<std::path::PathBuf>,
@@ -885,7 +905,10 @@ pub(crate) fn import_aws(
     for mut user in import.iam_users {
         // An aws-iam integration named after the profile is taken to be the
         // same user, so importing again adds only new roles.
-        if let Some(Integration::AwsIam(existing)) = config.integrations.get(&user.name) {
+        if let Some((name, Integration::AwsIam(existing))) =
+            imported_as(config, &user.name, |i| matches!(i, Integration::AwsIam(_)))
+        {
+            user.name = name.to_string();
             let labels: Vec<String> = existing.roles.keys().map(|l| slug(l)).collect();
             user.roles.retain(|label, _| !labels.contains(label));
             if user.roles.is_empty() {
@@ -924,7 +947,10 @@ pub(crate) fn import_aws(
     for mut login in import.logins {
         // An aws-login integration named after the profile is taken to be
         // the same sign-in.
-        if let Some(Integration::AwsLogin(_)) = config.integrations.get(&login.name) {
+        if let Some((name, _)) = imported_as(config, &login.name, |i| {
+            matches!(i, Integration::AwsLogin(_))
+        }) {
+            login.name = name.to_string();
             eprintln!(
                 "fob: profile '{}' (an `aws login` sign-in) is already configured as '{}'",
                 login.profile, login.name
