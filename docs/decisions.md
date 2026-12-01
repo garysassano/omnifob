@@ -72,6 +72,8 @@ A sign-in can only mint permissions whose scope the consent granted; Cloudflare 
 
 ## 2026-10-09: GitHub accounts stay with git and Git Credential Manager
 
+> Superseded on 2026-12-01: [GitHub sign-ins move into omnifob](#2026-12-01-github-sign-ins-move-into-omnifob).
+
 omnifob briefly gained per-directory profiles, a git credential helper and a GitHub sign-in, meant to replace a hand-written gh wrapper that picks a GitHub account per directory. All three were reverted before any release.
 
 git's `includeIf` already maps each directory to an account (`credential.https://github.com.username`, next to `user.name` and `user.email`), and Git Credential Manager already keeps one token per account and picks it by that username. omnifob's versions repeated the mapping in a second place, chose by directory while ignoring the username git sends, and needed an OAuth app registered and a sign-in per account. The wrapper could not go away either, since a shell function is invisible to non-interactive shells such as coding agents. The only gain was the `read:org` scope Git Credential Manager does not request, which a classic token stored in it also provides. omnifob keeps the `github` token preset for handing a token to a command; [providers/github.md](providers/github.md) has what was learned.
@@ -533,3 +535,24 @@ A Firefox-based default uses containers only when the Granted Containers add-on 
 `$BROWSER` that names a program other than a system opener (`xdg-open`, `wslview`, `sensible-browser`, `x-www-browser`, `www-browser`, `gio`, `open`) is a choice the opener honours, and fob leaves consoles to it; the end-to-end tests rely on that with `BROWSER=true`. A generic opener in `$BROWSER` is common (WSL setups set `BROWSER=xdg-open`) and says nothing about which browser, so detection still runs. Sign-ins and other providers' consoles keep using the opener: they rely on the session already in the default profile.
 
 Tried live from WSL with Windows Firefox as the default and the add-on active: the console opened in a container named after the profile, beside another account's console. Not tried live: macOS, a Linux desktop, and Windows 11's `UserChoiceLatest`, which only unit tests cover.
+
+## 2026-12-01: GitHub sign-ins move into omnifob
+
+omnifob is meant to hold every credential a developer needs, the way mise holds every tool, and GitHub was the one left with Git Credential Manager and a hand-written gh wrapper. This reverses the 2026-10-09 decision, whose objections are answered by a different design rather than dismissed:
+
+- **One mapping, git's.** The account for a repository is still the username git's `includeIf` sets (`credential.https://github.com.username`). `fob git-credential` answers git for the account git asks about, and the `gh` shim reads the same setting, so git, gh and omnifob cannot disagree. `[directories]` is not used for GitHub. October's helper chose by directory and ignored the username, which was the flaw.
+- **A shim replaces the wrapper.** Non-interactive shells such as coding agents need a `gh` file on `PATH`, so `fob shim gh` writes one, as mise writes shims. The wrapper's guards move into it: only `gh auth status` and help, no `--show-token` in any spelling, aliases expanded before the check, ambient `GH_TOKEN` and `GITHUB_TOKEN` discarded, refusing outside a worktree, and git settings from the environment or the repository ignored when choosing the account.
+- **omnifob's own OAuth app.** `fob login` signs each account in with GitHub's device flow, through an OAuth app registered for omnifob; borrowing Git Credential Manager's or gh's client ID would make omnifob pass for another program. The token asks for `repo`, `read:org`, `gist` and `workflow`, which is gh's minimum plus what pushing workflow files needs, so `read:org` stops failing. Device flow needs no client secret.
+- **Tokens in omnifob's store**, the OS keychain (on WSL backed by the DPAPI vault), one `github` integration per account. GitHub's OAuth tokens do not expire, as Git Credential Manager's do not; the only expiring user tokens are a GitHub App's, which must be installed in every organisation the user works in.
+
+What it gains over the wrapper: one tool for every sign-in, so `fob status` and `fob check` cover GitHub; a token per account for other tools through `fob exec` (Terraform's GitHub provider, scripts reading `GITHUB_TOKEN`); Windows and macOS, where the bash wrapper does not run; and the agent rules, so `[agent] profiles` can keep an account away from agents. Git on the Windows side cannot reach omnifob in WSL and would keep needing Git Credential Manager; the maintainer uses git only inside WSL.
+
+How the helper behaves, set against Git Credential Manager 3.1.0 ([providers/github.md](providers/github.md)):
+
+- With a username, it answers with that account's token, or with nothing when no integration signs that account in, so git fails rather than acting as someone else. Without one, it answers when exactly one integration signs in to the host and refuses otherwise, naming `credential.https://github.com.username`; Git Credential Manager shows an account picker there, which agents cannot answer.
+- `store` is ignored: tokens come only from `fob login`. `erase` is ignored too. git sends it after a refused request, and a refused request does not prove a bad token: a valid one is refused for an organisation whose SAML single sign-on has not authorised it, which Git Credential Manager works around by storing a token before it is known to work. `fob check` says whether a token works.
+- `gist.github.com` uses the github.com accounts. GitHub Enterprise Server and GitHub Enterprise Cloud with data residency (`*.ghe.com`) are left for a `host` key when someone needs them. An Enterprise Managed User (`name_shortcode`) is one more account, picked by username like any other, so the domain hint Git Credential Manager filters accounts by is not needed.
+
+Azure Repos and GitLab come later, through the same helper chosen by host, when a client needs them. Git Credential Manager signs in to Azure Repos through Microsoft Entra ID with the Azure DevOps resource (`499b84ac-1321-427f-aa17-267ca6975798`), finding the tenant from the organisation's `X-VSS-ResourceTenant` header, which omnifob's `azure` sign-in can do with hour-long tokens. It signs in to gitlab.com with its own OAuth app and needs an app per self-hosted instance, or a personal access token; omnifob would register its own app or take a token.
+
+The order: this record, then the `github` integration with `fob git-credential`, then `fob shim gh`, after which the maintainer's machine drops the wrapper and Git Credential Manager.
