@@ -307,6 +307,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Creds { .. } => "creds",
         Command::Env { .. } => "env",
         Command::Console { .. } => "console",
+        Command::Gh { .. } => "gh",
+        Command::GitCredential { .. } => "git-credential",
         _ => "other",
     };
     let mut app = App {
@@ -708,7 +710,7 @@ fn query(words: &[String]) -> Option<String> {
 }
 
 /// Remembers that a profile was used, for the picker's ordering.
-fn record_use(profile_id: &str) {
+pub(crate) fn record_use(profile_id: &str) {
     let Ok(path) = history::file() else {
         return;
     };
