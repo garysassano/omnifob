@@ -810,8 +810,10 @@ pub async fn check(integration: &str, config: &GitHubConfig) -> Result<String> {
     }
 }
 
-/// Whether git's credentials for `host` are a github.com account's.
+/// Whether git's credentials for `host` are a github.com account's,
+/// allowing an explicit default HTTPS port (`github.com:443`).
 pub fn serves_git_host(host: &str) -> bool {
+    let host = host.strip_suffix(":443").unwrap_or(host);
     GIT_HOSTS.iter().any(|h| h.eq_ignore_ascii_case(host))
 }
 
@@ -830,45 +832,46 @@ pub enum GitChoice {
 /// Picks the account for a git request: the one whose login is `username`
 /// (git sends what `credential.https://github.com.username` says, which
 /// `includeIf` sets per directory), else the only signed-in account. A
-/// username no integration signs in as is left to other helpers.
+/// username no integration signs in as is left to other helpers without
+/// touching the keychain or vault.
 pub fn choose_for_git(config: &Config, username: Option<&str>) -> anyhow::Result<GitChoice> {
-    struct Candidate {
-        integration: String,
-        login: String,
-        signed_in: bool,
+    let github_integrations: Vec<(&str, &str)> = config
+        .integrations
+        .iter()
+        .filter_map(|(name, integration)| match integration {
+            Integration::GitHub(c) => Some((name.as_str(), c.username.as_str())),
+            _ => None,
+        })
+        .collect();
+    if github_integrations.is_empty() {
+        return Ok(GitChoice::NotOurs);
     }
-    let mut candidates = Vec::new();
-    for (name, integration) in &config.integrations {
-        if let Integration::GitHub(c) = integration {
-            candidates.push(Candidate {
-                integration: name.clone(),
-                login: c.username.clone(),
-                signed_in: is_signed_in(name)?,
-            });
-        }
-    }
-    let names = |cs: &[&Candidate]| {
+    let names = |cs: &[(&str, &str)]| {
         cs.iter()
-            .map(|c| format!("'{}'", c.integration))
+            .map(|(name, _)| format!("'{name}'"))
             .collect::<Vec<_>>()
             .join(", ")
     };
     match username {
         Some(username) => {
-            let matching: Vec<&Candidate> = candidates
-                .iter()
-                .filter(|c| c.login.eq_ignore_ascii_case(username))
+            let matching: Vec<(&str, &str)> = github_integrations
+                .into_iter()
+                .filter(|(_, login)| login.eq_ignore_ascii_case(username))
                 .collect();
             Ok(match matching.as_slice() {
                 [] => GitChoice::NotOurs,
-                [one] if one.signed_in => GitChoice::Use {
-                    integration: one.integration.clone(),
-                    login: one.login.clone(),
-                },
-                [one] => GitChoice::Refuse(format!(
-                    "'{}' signs in as {username} but is signed out; run `fob login {}`",
-                    one.integration, one.integration
-                )),
+                [(integration, login)] => {
+                    if is_signed_in(integration)? {
+                        GitChoice::Use {
+                            integration: (*integration).to_string(),
+                            login: (*login).to_string(),
+                        }
+                    } else {
+                        GitChoice::Refuse(format!(
+                            "'{integration}' signs in as {username} but is signed out; run `fob login {integration}`"
+                        ))
+                    }
+                }
                 several => GitChoice::Refuse(format!(
                     "several integrations sign in as {username}: {}; keep one",
                     names(several)
@@ -876,12 +879,17 @@ pub fn choose_for_git(config: &Config, username: Option<&str>) -> anyhow::Result
             })
         }
         None => {
-            let signed_in: Vec<&Candidate> = candidates.iter().filter(|c| c.signed_in).collect();
+            let mut signed_in = Vec::new();
+            for (integration, login) in github_integrations {
+                if is_signed_in(integration)? {
+                    signed_in.push((integration, login));
+                }
+            }
             Ok(match signed_in.as_slice() {
                 [] => GitChoice::NotOurs,
-                [one] => GitChoice::Use {
-                    integration: one.integration.clone(),
-                    login: one.login.clone(),
+                [(integration, login)] => GitChoice::Use {
+                    integration: (*integration).to_string(),
+                    login: (*login).to_string(),
                 },
                 several => GitChoice::Refuse(format!(
                     "several GitHub accounts are signed in ({}) and git named none; set `credential.https://github.com.username` for this repository, as an `includeIf` section of your git config can per directory",
@@ -892,9 +900,18 @@ pub fn choose_for_git(config: &Config, username: Option<&str>) -> anyhow::Result
     }
 }
 
+/// The token and optional expiry of `integration`, for answering git.
+pub async fn git_credential(
+    integration: &str,
+    config: &GitHubConfig,
+) -> Result<(String, Option<jiff::Timestamp>)> {
+    let stored = fresh(integration, config).await?;
+    Ok((stored.token, stored.expires_at))
+}
+
 /// The token of `integration`, for answering git.
 pub async fn git_token(integration: &str, config: &GitHubConfig) -> Result<String> {
-    Ok(fresh(integration, config).await?.token)
+    Ok(git_credential(integration, config).await?.0)
 }
 
 #[cfg(test)]
