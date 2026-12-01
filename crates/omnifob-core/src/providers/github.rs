@@ -97,8 +97,10 @@ pub(super) fn api_base() -> String {
     crate::Context::current()
         .endpoints()
         .github_api
-        .clone()
-        .unwrap_or_else(|| API.to_string())
+        .as_deref()
+        .unwrap_or(API)
+        .trim_end_matches('/')
+        .to_string()
 }
 
 /// github.com's base URL for OAuth; the context's `github_web` replaces it.
@@ -106,12 +108,28 @@ pub(super) fn web_base() -> String {
     crate::Context::current()
         .endpoints()
         .github_web
-        .clone()
-        .unwrap_or_else(|| WEB.to_string())
+        .as_deref()
+        .unwrap_or(WEB)
+        .trim_end_matches('/')
+        .to_string()
 }
 
-fn token_key(integration: &str) -> String {
+pub(super) fn token_key(integration: &str) -> String {
     format!("github/{integration}/token")
+}
+
+pub(super) fn lock_name(integration: &str) -> String {
+    format!("github-{integration}")
+}
+
+pub(super) const RENEW_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn sign_in_name(sign_in: GitHubSignIn) -> &'static str {
+    match sign_in {
+        GitHubSignIn::Oauth => "oauth",
+        GitHubSignIn::Token => "token",
+        GitHubSignIn::App => "app",
+    }
 }
 
 fn pending_key(integration: &str) -> String {
@@ -311,12 +329,32 @@ impl OAuthError {
     }
 }
 
-/// Polls until the device sign-in is approved; returns the token.
-async fn poll_device(pending: &PendingDevice) -> anyhow::Result<String> {
+enum DevicePollError {
+    /// Terminal refusal or expiry: the pending device code is spent.
+    Final(anyhow::Error),
+    /// Transient network/server failure: the pending code may still be valid.
+    Transient(anyhow::Error),
+}
+
+impl From<DevicePollError> for anyhow::Error {
+    fn from(e: DevicePollError) -> Self {
+        match e {
+            DevicePollError::Final(e) | DevicePollError::Transient(e) => e,
+        }
+    }
+}
+
+/// Polls until the device sign-in is approved; returns the token and optional
+/// expiry (if the OAuth app had expiring user tokens turned on).
+async fn poll_device(
+    pending: &PendingDevice,
+) -> std::result::Result<(String, Option<jiff::Timestamp>), DevicePollError> {
     #[derive(Deserialize)]
     struct Reply {
         #[serde(default)]
         access_token: Option<String>,
+        #[serde(default)]
+        expires_in: Option<i64>,
         #[serde(default)]
         error: Option<String>,
         #[serde(default)]
@@ -324,7 +362,7 @@ async fn poll_device(pending: &PendingDevice) -> anyhow::Result<String> {
         #[serde(default)]
         interval: Option<u64>,
     }
-    let mut interval = Duration::from_secs(pending.interval_secs);
+    let mut interval = Duration::from_secs(pending.interval_secs.max(1));
     loop {
         tokio::time::sleep(interval).await;
         let reply: Reply = crate::http::client()
@@ -337,40 +375,82 @@ async fn poll_device(pending: &PendingDevice) -> anyhow::Result<String> {
             ])
             .send()
             .await
-            .map_err(|e| anyhow::anyhow!("could not reach GitHub: {}", e.without_url()))?
+            .map_err(|e| {
+                DevicePollError::Transient(anyhow::anyhow!(
+                    "could not reach GitHub: {}",
+                    e.without_url()
+                ))
+            })?
             .error_for_status()
-            .map_err(|e| anyhow::anyhow!("waiting for the sign-in: {}", e.without_url()))?
+            .map_err(|e| {
+                DevicePollError::Transient(anyhow::anyhow!(
+                    "waiting for the sign-in: {}",
+                    e.without_url()
+                ))
+            })?
             .json()
             .await
-            .context("reading GitHub's answer to the sign-in")?;
+            .map_err(|e| {
+                DevicePollError::Transient(
+                    anyhow::Error::from(e).context("reading GitHub's answer to the sign-in"),
+                )
+            })?;
         match reply.error.as_deref() {
             None => {
-                return reply
+                let token = reply
                     .access_token
                     .filter(|t| !t.is_empty())
-                    .context("GitHub approved the sign-in without a token");
+                    .ok_or_else(|| {
+                        DevicePollError::Final(anyhow::anyhow!(
+                            "GitHub approved the sign-in without a token"
+                        ))
+                    })?;
+                let expires_at = reply.expires_in.and_then(|secs| {
+                    jiff::Timestamp::now()
+                        .saturating_add(jiff::SignedDuration::from_secs(secs))
+                        .ok()
+                });
+                if expires_at.is_some() {
+                    tracing::warn!(
+                        "GitHub returned an expiring OAuth user token; untick \"Expire user access tokens\" in the OAuth app settings if you want non-expiring device sign-ins"
+                    );
+                }
+                return Ok((token, expires_at));
             }
             Some("authorization_pending") => {}
-            // GitHub says how long to wait from now on.
+            // GitHub says how long to wait from now on; clamp to >= 1s so `0`
+            // cannot busy-loop.
             Some("slow_down") => {
                 interval = reply
                     .interval
-                    .map(Duration::from_secs)
+                    .map(|s| Duration::from_secs(s.max(1)))
                     .unwrap_or(interval + Duration::from_secs(5));
             }
-            Some("expired_token") => bail!("the sign-in code expired before it was approved"),
-            Some("access_denied") => bail!("the sign-in was cancelled on GitHub"),
-            Some(error) => bail!(
-                "GitHub refused the sign-in: {}",
-                OAuthError {
-                    error: error.to_string(),
-                    error_description: reply.error_description,
-                }
-                .describe()
-            ),
+            Some("expired_token") => {
+                return Err(DevicePollError::Final(anyhow::anyhow!(
+                    "the sign-in code expired before it was approved"
+                )));
+            }
+            Some("access_denied") => {
+                return Err(DevicePollError::Final(anyhow::anyhow!(
+                    "the sign-in was cancelled on GitHub"
+                )));
+            }
+            Some(error) => {
+                return Err(DevicePollError::Final(anyhow::anyhow!(
+                    "GitHub refused the sign-in: {}",
+                    OAuthError {
+                        error: error.to_string(),
+                        error_description: reply.error_description,
+                    }
+                    .describe()
+                )));
+            }
         }
         if jiff::Timestamp::now() >= pending.expires_at {
-            bail!("the sign-in was not approved in time");
+            return Err(DevicePollError::Final(anyhow::anyhow!(
+                "the sign-in was not approved in time"
+            )));
         }
     }
 }
@@ -385,8 +465,8 @@ pub async fn device_login(
     let client_id = require_client_id(integration, config)?;
     let (pending, start) = start_device(client_id).await?;
     prompt(&start);
-    let token = poll_device(&pending).await?;
-    login(integration, config, &token).await
+    let (token, expires_at) = poll_device(&pending).await?;
+    keep_token(integration, config, &token, expires_at, None).await
 }
 
 /// Starts a device sign-in and keeps it for [`finish_device_login`], so the
@@ -417,7 +497,8 @@ pub fn forget_pending_login(integration: &str) -> anyhow::Result<()> {
 
 /// Waits for the sign-in [`start_device_login`] started, then checks and
 /// stores the token as [`login`] does. The started sign-in is forgotten
-/// once it ends either way.
+/// once it ends (approved, refused, or expired), but kept on transient
+/// network failures while the code is still valid.
 pub async fn finish_device_login(
     integration: &str,
     config: &GitHubConfig,
@@ -440,31 +521,44 @@ pub async fn finish_device_login(
             "the code of the sign-in started for '{integration}' expired; run `fob login {integration} --start` again"
         );
     }
-    let polled = poll_device(&pending).await;
-    // Approved, refused or expired, the device code is spent.
-    store::delete(&key)?;
-    login(integration, config, &polled?).await
+    match poll_device(&pending).await {
+        Ok((token, expires_at)) => {
+            store::delete(&key)?;
+            keep_token(integration, config, &token, expires_at, None).await
+        }
+        Err(DevicePollError::Final(e)) => {
+            store::delete(&key)?;
+            Err(e)
+        }
+        Err(DevicePollError::Transient(e)) => Err(e),
+    }
 }
 
 /// Not `Debug`: it holds the token.
 #[derive(Serialize, Deserialize)]
 pub(super) struct Stored {
-    token: String,
-    login: String,
+    pub(super) token: String,
+    pub(super) login: String,
     /// The OAuth scopes GitHub reported for the token; none for a
     /// fine-grained token, which has permissions instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    scopes: Option<Vec<String>>,
+    pub(super) scopes: Option<Vec<String>>,
     /// When the token expires, as GitHub reported it; none for a token
     /// without an expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    expires_at: Option<jiff::Timestamp>,
+    pub(super) expires_at: Option<jiff::Timestamp>,
     /// A GitHub App sign-in's refresh token, which renews the token and is
     /// replaced each time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    refresh_token: Option<String>,
+    pub(super) refresh_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    refresh_expires_at: Option<jiff::Timestamp>,
+    pub(super) refresh_expires_at: Option<jiff::Timestamp>,
+    /// How this token was obtained (`oauth`, `token`, `app`), if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) sign_in: Option<String>,
+    /// The OAuth app `client_id` used for `sign_in = "oauth"`, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) client_id: Option<String>,
 }
 
 /// Who a token acts as.
@@ -532,9 +626,20 @@ async fn whoami(token: &str) -> anyhow::Result<Answer> {
     match status.as_u16() {
         _ if status.is_success() => {}
         401 => return Ok(Answer::Rejected),
-        403 => bail!(
-            "the token may not read its own account (403 from GitHub): it is not a user's token, such as a GitHub App's installation token; sign in with a user's token"
-        ),
+        403 => {
+            let rate_limited = response
+                .headers()
+                .get("x-ratelimit-remaining")
+                .and_then(|v| v.to_str().ok())
+                == Some("0")
+                || response.headers().contains_key("retry-after");
+            if rate_limited {
+                bail!("GitHub rate-limited the request (403); try again later");
+            }
+            bail!(
+                "the token may not read its own account (403 from GitHub): it is not a user's token, such as a GitHub App's installation token; sign in with a user's token"
+            );
+        }
         500.. => bail!("could not check the token: GitHub answered {status}; try again later"),
         _ => bail!("could not check the token: GitHub answered {status}"),
     }
@@ -594,12 +699,17 @@ fn parse_expiration(value: &str) -> Option<jiff::Timestamp> {
 }
 
 /// When `integration`'s sign-in ends, if it does, and whether it renews
-/// until then: a GitHub App sign-in lasts as long as its refresh token, a
-/// token with an expiry until that.
+/// until then: while a GitHub App's refresh token is still valid, it renews
+/// automatically; once the refresh token itself has expired, it cannot renew
+/// and reports as expired.
 pub fn sign_in_ends(integration: &str) -> anyhow::Result<Option<(jiff::Timestamp, bool)>> {
+    let now = jiff::Timestamp::now();
     Ok(
         store::get::<Stored>(&token_key(integration))?.and_then(|s| match s.refresh_token {
-            Some(_) => s.refresh_expires_at.map(|at| (at, true)),
+            Some(_) => s
+                .refresh_expires_at
+                .map(|at| (at, at > now))
+                .or_else(|| s.expires_at.map(|at| (at, true))),
             None => s.expires_at.map(|at| (at, false)),
         }),
     )
@@ -646,7 +756,7 @@ pub async fn login(
     config: &GitHubConfig,
     token: &str,
 ) -> anyhow::Result<Account> {
-    keep_token(integration, config, token, None).await
+    keep_token(integration, config, token, None, None).await
 }
 
 /// A GitHub App sign-in's refresh token and when it expires.
@@ -655,14 +765,14 @@ pub(crate) struct Refresh {
     pub(crate) expires_at: Option<jiff::Timestamp>,
 }
 
-/// Checks `token` and stores it as [`login`] does, with the expiry and
-/// refresh token a GitHub App sign-in gave (`app`), which win over what
-/// `GET /user` reports.
+/// Checks `token` and stores it as [`login`] does, under the renewal lock so
+/// a concurrent renewal cannot overwrite a new sign-in.
 pub(crate) async fn keep_token(
     integration: &str,
     config: &GitHubConfig,
     token: &str,
-    app: Option<(Option<jiff::Timestamp>, Refresh)>,
+    expires_at: Option<jiff::Timestamp>,
+    refresh: Option<Refresh>,
 ) -> anyhow::Result<Account> {
     let token = token.trim();
     if token.is_empty() {
@@ -679,13 +789,12 @@ pub(crate) async fn keep_token(
             account.login
         );
     }
-    let (refresh_token, refresh_expires_at) = match app {
-        Some((expires_at, refresh)) => {
-            account.expires_at = expires_at.or(account.expires_at);
-            (Some(refresh.token), refresh.expires_at)
-        }
+    account.expires_at = expires_at.or(account.expires_at);
+    let (refresh_token, refresh_expires_at) = match refresh {
+        Some(refresh) => (Some(refresh.token), refresh.expires_at),
         None => (None, None),
     };
+    let _lock = store::lock(&lock_name(integration), RENEW_LOCK_TIMEOUT).await?;
     store::set(
         &token_key(integration),
         &Stored {
@@ -695,6 +804,10 @@ pub(crate) async fn keep_token(
             expires_at: account.expires_at,
             refresh_token,
             refresh_expires_at,
+            sign_in: Some(sign_in_name(config.sign_in).to_string()),
+            client_id: (config.sign_in == GitHubSignIn::Oauth)
+                .then(|| config.client_id.clone())
+                .flatten(),
         },
     )?;
     Ok(account)
@@ -705,8 +818,42 @@ pub fn logout(integration: &str) -> anyhow::Result<bool> {
     store::delete(&token_key(integration))
 }
 
+/// Whether `stored` is still usable (a refreshable sign-in whose refresh
+/// token has not expired, or a non-refreshable token that has not expired).
+fn usable_stored(stored: &Stored) -> bool {
+    let now = jiff::Timestamp::now();
+    match &stored.refresh_token {
+        Some(_) => stored.refresh_expires_at.is_none_or(|at| at > now),
+        None => stored.expires_at.is_none_or(|at| at > now),
+    }
+}
+
 pub fn is_signed_in(integration: &str) -> anyhow::Result<bool> {
-    Ok(store::get::<Stored>(&token_key(integration))?.is_some())
+    Ok(store::get::<Stored>(&token_key(integration))?.is_some_and(|s| usable_stored(&s)))
+}
+
+/// Whether the stored sign-in matches `config`: same account, same `sign_in`
+/// method (when recorded), same `client_id` for OAuth (when recorded), and
+/// still usable.
+pub fn session_matches(integration: &str, config: &GitHubConfig) -> anyhow::Result<bool> {
+    let Some(stored) = store::get::<Stored>(&token_key(integration))? else {
+        return Ok(false);
+    };
+    if !usable_stored(&stored) || !config.username.eq_ignore_ascii_case(&stored.login) {
+        return Ok(false);
+    }
+    if let Some(sign_in) = &stored.sign_in
+        && sign_in != sign_in_name(config.sign_in)
+    {
+        return Ok(false);
+    }
+    if config.sign_in == GitHubSignIn::Oauth
+        && let Some(id) = &stored.client_id
+        && config.client_id.as_deref() != Some(id.as_str())
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// The stored token and its login, refused when the config now names
@@ -734,11 +881,12 @@ pub fn profile_id(integration: &str, login: &str) -> String {
 }
 
 /// One profile per integration, `<integration>/<login>/github`. The
-/// organisations are listed while signed in; a failure leaves them out
-/// rather than failing the sync.
+/// organisations are listed while signed in (renewing an expired GitHub App
+/// token first); a listing failure leaves them out rather than failing sync,
+/// while keychain/vault errors propagate.
 pub async fn discover(integration: &str, config: &GitHubConfig) -> Result<Vec<Profile>> {
     let login = config.username.clone();
-    let orgs = match stored(integration, config) {
+    let orgs = match fresh(integration, config).await {
         Ok(stored) => match orgs(&stored.token).await {
             Ok(orgs) => orgs,
             Err(e) => {
@@ -746,7 +894,8 @@ pub async fn discover(integration: &str, config: &GitHubConfig) -> Result<Vec<Pr
                 Vec::new()
             }
         },
-        Err(_) => Vec::new(),
+        Err(Error::NeedsLogin { .. }) => Vec::new(),
+        Err(e) => return Err(e),
     };
     let account = login.clone();
     Ok(vec![Profile::new(
@@ -765,7 +914,7 @@ pub async fn credentials(integration: &str, config: &GitHubConfig) -> Result<Cre
         .collect();
     Ok(Credentials {
         env,
-        expires_at: None,
+        expires_at: stored.expires_at,
         ..Default::default()
     })
 }
@@ -780,9 +929,20 @@ pub(super) fn due(stored: &Stored) -> bool {
         })
 }
 
-/// The stored token, renewed first when it is a GitHub App's and is due.
+/// The stored token, renewed first when it is a GitHub App's and is due,
+/// and refused with `NeedsLogin` when a non-refreshable token has expired.
 async fn fresh(integration: &str, config: &GitHubConfig) -> Result<Stored> {
     let stored = stored(integration, config)?;
+    if stored.refresh_token.is_none()
+        && stored
+            .expires_at
+            .is_some_and(|at| at <= jiff::Timestamp::now())
+    {
+        return Err(Error::needs_login(
+            integration,
+            format!("the GitHub token stored for '{integration}' has expired"),
+        ));
+    }
     if !due(&stored) {
         return Ok(stored);
     }
