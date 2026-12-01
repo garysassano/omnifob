@@ -8,7 +8,7 @@ mod aws;
 mod azure;
 mod browser;
 mod cloudflare;
-mod command;
+pub(crate) mod command;
 mod edit;
 mod gcp;
 mod github;

@@ -269,7 +269,7 @@ pub async fn credentials(
     use_cache: bool,
     ttl: Option<jiff::SignedDuration>,
 ) -> Result<Credentials> {
-    if ttl.is_some() {
+    if let Some(ttl) = ttl {
         match profile.target {
             Target::Aws { .. } => return Err(anyhow::anyhow!(
                 "--ttl does not apply to IAM Identity Center roles: the permission set sets the session length"
@@ -293,6 +293,17 @@ pub async fn credentials(
                     "--ttl does not apply to {}: set `ttl` on '{}' if its program takes a lifetime",
                     profile.id,
                     profile.integration
+                )
+                .into());
+            }
+            // The same bounds as the config's `ttl` keys.
+            Target::Command { .. } if ttl < jiff::SignedDuration::from_mins(1) => {
+                return Err(anyhow::anyhow!("--ttl must be at least 1m").into());
+            }
+            Target::Cloudflare { .. } if ttl <= crate::credentials::EXPIRY_MARGIN => {
+                return Err(anyhow::anyhow!(
+                    "--ttl must be longer than {:#} for Cloudflare tokens, which omnifob would otherwise mint again on every use",
+                    crate::credentials::EXPIRY_MARGIN
                 )
                 .into());
             }
