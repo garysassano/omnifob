@@ -1017,8 +1017,8 @@ const KEEP_MARGIN: jiff::SignedDuration = jiff::SignedDuration::from_mins(15);
 /// Only the browser sign-ins (Identity Center, console sign-in, Google,
 /// Azure and Cloudflare OAuth) are kept; for the others `fob login` is how a
 /// key or token is replaced. A console sign-in is kept only for the
-/// configured Region, a Google one only for the configured OAuth client, and
-/// an Azure one only for the configured tenant.
+/// configured Region, a Google or Cloudflare one only for the configured
+/// OAuth client, and an Azure one only for the configured tenant.
 pub async fn keepable_sign_in(name: &str, integration: &Integration) -> Option<String> {
     let scopes_match = match integration {
         Integration::AwsSso(config) => aws::sso::session_has_scopes(name, config),
@@ -1026,13 +1026,7 @@ pub async fn keepable_sign_in(name: &str, integration: &Integration) -> Option<S
         Integration::Gcp(config) => gcp::session_matches(name, config),
         Integration::Azure(config) => azure::session_matches(name, config),
         Integration::Cloudflare(config) if config.uses_oauth() => {
-            cloudflare::oauth::granted_scopes(name).map(|granted| {
-                granted.is_some_and(|granted| {
-                    cloudflare::oauth::scopes(config)
-                        .iter()
-                        .all(|s| granted.contains(s))
-                })
-            })
+            cloudflare::oauth::session_matches(name, config)
         }
         // A pasted token has the scopes it was made with.
         Integration::GitHub(_) => Ok(true),
