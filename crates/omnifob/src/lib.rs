@@ -255,6 +255,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             print!("{}", shell::activate(*shell, bin_name()));
             return Ok(ExitCode::SUCCESS);
         }
+        Command::Shim { tool, dir, force } => {
+            gh::shim(tool, dir.as_deref(), *force)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Command::Env {
             shell, unset: true, ..
         } => {
@@ -357,7 +361,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Status { json, check } => return app.status(json, check).await,
         Command::GitCredential { operation } => return app.git_credential(&operation).await,
         Command::Gh { args } => return app.gh(&args).await,
-        Command::Shim { tool, dir, force } => app.shim(&tool, dir.as_deref(), force)?,
+        Command::Shim { .. } => unreachable!("handled before loading the config"),
         Command::Check {
             profile,
             integration,
@@ -689,6 +693,7 @@ fn load_profiles(command: &Command) -> anyhow::Result<ProfileCache> {
         | Command::Sync { .. }
         | Command::Status { .. }
         | Command::Logout { .. }
+        | Command::Gh { .. }
         // Renaming rewrites the cache; a damaged one is only discovered
         // profiles, which the next sync finds again.
         | Command::Rename { .. }
