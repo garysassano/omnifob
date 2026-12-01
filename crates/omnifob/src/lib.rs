@@ -12,6 +12,7 @@ mod clipboard;
 mod console;
 mod exec;
 mod files;
+mod gh;
 mod git_credential;
 mod import_export;
 mod logging;
@@ -353,6 +354,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Status { json, check } => return app.status(json, check).await,
         Command::GitCredential { operation } => return app.git_credential(&operation),
+        Command::Gh { args } => return app.gh(&args).await,
+        Command::Shim { tool, dir, force } => app.shim(&tool, dir.as_deref(), force)?,
         Command::Check {
             profile,
             integration,
