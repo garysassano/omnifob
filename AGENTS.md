@@ -11,6 +11,10 @@
 
 Changes go through a pull request, squash-merged after CI passes on Linux, macOS and Windows; `main` carries one commit per PR. Independent changes are separate PRs off `main`, each merged as soon as it is green, without waiting for the others; a change that cannot build without another may be stacked on it, and in a stack the Linux, macOS and Windows jobs run only on the top PR, which is merged with the PRs below it once CI passes there. A small change (a typo, a log line) may go straight to `main`. Releases batch the merged PRs in their notes.
 
+PR titles, and so the commits on `main`, follow [Conventional Commits](https://www.conventionalcommits.org/): `<type>(<scope>): <description>`, checked by `.github/workflows/pr-title.yml`. Types: `feat`, `fix`, `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`, `style`. The scope is optional and names the provider or area (`aws`, `gcp`, `azure`, `cloudflare`, `github`, `token`, `command`, `vault`, `config`, `cli`, `deps`, `release`). Mark a breaking change with `!` before the colon and name it in the body. Direct commits to `main` follow the same format.
+
+Issues use three labels besides GitHub's defaults: `tracking` for checklists and watch lists that stay open across PRs, `upstream` for work waiting on a provider or platform change, and `needs-live-test` for checks against real accounts.
+
 Before pushing, run `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `cargo deny --locked check`. Format Markdown and YAML with `biome format --write`, then run `biome check .` and `shellcheck docs/tools/refresh.sh`, as CI does.
 
 ## Documentation
@@ -32,7 +36,7 @@ Mocks cover the API calls (`wiremock` in `crates/omnifob-core/tests`), and `crat
 
 Release notes live only in GitHub releases; there is no CHANGELOG.md. They are written once, in the signed tag's message, and the release workflow copies them into the release.
 
-1. Bump `version` in the workspace `Cargo.toml`, the `omnifob-core` requirement in `crates/omnifob/Cargo.toml` and `metadata.fob-version` in `skills/omnifob/SKILL.md` (a test checks it); build so `Cargo.lock` follows. Commit and push.
+1. Bump `version` in the workspace `Cargo.toml`, the `omnifob-core` requirement in `crates/omnifob/Cargo.toml` and `metadata.fob-version` in `skills/omnifob/SKILL.md` (a test checks it); build so `Cargo.lock` follows. Commit as `chore(release): X.Y.Z` and push.
 2. Wait for CI to pass on that commit.
 3. Write the notes: first line `omnifob vX.Y.Z`, a blank line, then Markdown with `### Added`, `### Changed`, `### Fixed`, `### Security` as needed, written for users rather than as a commit list.
 4. Tag with **`--cleanup=verbatim`**, otherwise Git drops every line starting with `#` and the headings disappear:
