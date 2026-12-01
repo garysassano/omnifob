@@ -49,12 +49,18 @@ pub const MIN_PASSPHRASE: usize = 12;
 
 const HEADER: &str = "vault.json";
 const SUFFIX: &str = ".sealed";
-const FORMAT: u8 = 1;
+/// Format 1 (legacy): AAD is the bare key name (or `CHECK_AAD_V1`), ignoring
+/// `format` and `service`. Existing v1 vaults keep working without migration.
+const FORMAT_V1: u8 = 1;
+/// Format 2 (current): AAD binds `format`, domain (`check` vs `secret`),
+/// length-prefixed `service`, and `user`, and non-default services get their
+/// own subdirectory under `services/`.
+const FORMAT: u8 = 2;
 const SALT_LEN: usize = 16;
 const KEY_LEN: usize = 32;
 /// Sealed with the key into `vault.json`, to check a passphrase.
 const CHECK: &[u8] = b"omnifob encrypted-file vault";
-const CHECK_AAD: &str = "omnifob-vault-check";
+const CHECK_AAD_V1: &str = "omnifob-vault-check";
 /// The kernel keyring service the derived key is kept under.
 #[cfg(target_os = "linux")]
 const KEY_CACHE_SERVICE: &str = "omnifob-vault-key";
@@ -96,10 +102,16 @@ const KDF: &str = "pbkdf2-hmac-sha256";
 #[derive(Debug)]
 pub struct Store(Arc<Vault>);
 
+#[derive(Clone)]
+struct Unlocked {
+    format: u8,
+    key: Arc<RandomizedNonceKey>,
+}
+
 struct Vault {
     dir: PathBuf,
     unlock: VaultUnlock,
-    key: Mutex<Option<Arc<RandomizedNonceKey>>>,
+    key: Mutex<Option<Unlocked>>,
 }
 
 impl std::fmt::Debug for Vault {
@@ -126,19 +138,46 @@ impl Vault {
         self.dir.join(HEADER)
     }
 
-    fn file(&self, key: &str) -> PathBuf {
-        crate::files::key_file(&self.dir, key, SUFFIX)
+    fn file_for(&self, format: u8, service: &str, user: &str) -> PathBuf {
+        if format >= FORMAT && service != super::SERVICE {
+            let dir = self
+                .dir
+                .join("services")
+                .join(crate::files::encode_key_filename(service));
+            crate::files::key_file(&dir, user, SUFFIX)
+        } else {
+            crate::files::key_file(&self.dir, user, SUFFIX)
+        }
     }
 
-    /// The key, unlocking the vault (or creating it) on first use.
-    fn key(&self) -> anyhow::Result<Arc<RandomizedNonceKey>> {
-        let mut held = self.key.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(key) = &*held {
-            return Ok(key.clone());
+    /// The path to look for `service`/`user` before unlocking, when the vault's
+    /// format is known from disk (or defaulted to current for a non-default
+    /// service).
+    fn existing_file(&self, service: &str, user: &str) -> PathBuf {
+        if service == super::SERVICE {
+            return crate::files::key_file(&self.dir, user, SUFFIX);
         }
-        let key = Arc::new(self.unlock_or_create()?);
-        *held = Some(key.clone());
-        Ok(key)
+        let v2 = self.file_for(FORMAT, service, user);
+        if v2.exists() {
+            return v2;
+        }
+        if let Ok(Some(header)) = self.read_header()
+            && header.format == FORMAT_V1
+        {
+            return self.file_for(FORMAT_V1, service, user);
+        }
+        v2
+    }
+
+    /// The key and vault format, unlocking (or creating) the vault on first use.
+    fn unlocked(&self) -> anyhow::Result<Unlocked> {
+        let mut held = self.key.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(unlocked) = &*held {
+            return Ok(unlocked.clone());
+        }
+        let unlocked = self.unlock_or_create()?;
+        *held = Some(unlocked.clone());
+        Ok(unlocked)
     }
 
     fn read_header(&self) -> anyhow::Result<Option<Header>> {
@@ -151,7 +190,7 @@ impl Vault {
         };
         let header: Header = serde_json::from_str(&text)
             .with_context(|| format!("{} is not a vault header", self.header_path().display()))?;
-        if header.format != FORMAT || header.kdf != KDF {
+        if !matches!(header.format, FORMAT_V1 | FORMAT) || header.kdf != KDF {
             bail!(
                 "{} is a vault of a format this omnifob does not know ({} {}); update omnifob",
                 self.header_path().display(),
@@ -162,7 +201,7 @@ impl Vault {
         Ok(Some(header))
     }
 
-    fn unlock_or_create(&self) -> anyhow::Result<RandomizedNonceKey> {
+    fn unlock_or_create(&self) -> anyhow::Result<Unlocked> {
         match self.read_header()? {
             Some(header) => self.unlock_with(&header, None),
             None => self.create(),
@@ -171,11 +210,7 @@ impl Vault {
 
     /// Opens an existing vault: with the key kept since boot, else with the
     /// passphrase (`passphrase`, when the caller already has it).
-    fn unlock_with(
-        &self,
-        header: &Header,
-        passphrase: Option<String>,
-    ) -> anyhow::Result<RandomizedNonceKey> {
+    fn unlock_with(&self, header: &Header, passphrase: Option<String>) -> anyhow::Result<Unlocked> {
         let salt = BASE64
             .decode(&header.salt)
             .context("the vault's salt is not base64")?;
@@ -200,7 +235,10 @@ impl Vault {
             && let Some(bytes) = key_cache::get(&cache_id)
             && let Ok(key) = check(header, &bytes)
         {
-            return Ok(key);
+            return Ok(Unlocked {
+                format: header.format,
+                key: Arc::new(key),
+            });
         }
         let passphrase = match passphrase {
             Some(p) => p,
@@ -216,7 +254,10 @@ impl Vault {
         if self.unlock.cache_key {
             key_cache::set(&cache_id, &bytes);
         }
-        Ok(key)
+        Ok(Unlocked {
+            format: header.format,
+            key: Arc::new(key),
+        })
     }
 
     /// Creates the vault: a new passphrase, a random salt and the header.
@@ -224,7 +265,7 @@ impl Vault {
     /// opens that vault with the same passphrase. Refused when sealed files
     /// are there without the header: a new salt would make them never open
     /// again, even with the same passphrase.
-    fn create(&self) -> anyhow::Result<RandomizedNonceKey> {
+    fn create(&self) -> anyhow::Result<Unlocked> {
         if self.has_sealed_files()? {
             bail!(
                 "{} holds sealed secrets but no {HEADER}, whose salt they were sealed with; restore {HEADER} from a backup, or move the {SUFFIX} files away to start a new vault",
@@ -245,7 +286,7 @@ impl Vault {
             kdf: KDF.to_string(),
             iterations: ITERATIONS,
             salt: BASE64.encode(salt),
-            check: BASE64.encode(seal(&key, CHECK_AAD, CHECK)?),
+            check: BASE64.encode(seal(&key, FORMAT, &check_aad(FORMAT), CHECK)?),
         };
         // Written aside and linked into place, which fails if the header
         // appeared meanwhile, so two processes never both create a vault.
@@ -273,7 +314,10 @@ impl Vault {
                 if self.unlock.cache_key {
                     key_cache::set(&BASE64.encode(salt), &bytes);
                 }
-                Ok(key)
+                Ok(Unlocked {
+                    format: FORMAT,
+                    key: Arc::new(key),
+                })
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let header = self.read_header()?.context("the vault header vanished")?;
@@ -339,19 +383,45 @@ impl Vault {
         Ok(passphrase)
     }
 
-    fn open_file(&self, user: &str, path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    fn open_file(&self, service: &str, user: &str, path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
         let sealed = match std::fs::read(path) {
             Ok(sealed) => sealed,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        let key = self.key()?;
-        Ok(Some(open(&key, user, &sealed).with_context(|| {
+        let unlocked = self.unlocked()?;
+        let aad = secret_aad(unlocked.format, service, user);
+        Ok(Some(open(&unlocked.key, unlocked.format, &aad, &sealed).with_context(|| {
             format!(
                 "{} does not open with the vault's key: it was changed, or belongs to another key",
                 path.display()
             )
         })?))
+    }
+}
+
+fn check_aad(format: u8) -> Vec<u8> {
+    if format == FORMAT_V1 {
+        CHECK_AAD_V1.as_bytes().to_vec()
+    } else {
+        let mut aad = Vec::with_capacity(7);
+        aad.push(format);
+        aad.extend_from_slice(b"\0check");
+        aad
+    }
+}
+
+fn secret_aad(format: u8, service: &str, user: &str) -> Vec<u8> {
+    if format == FORMAT_V1 {
+        user.as_bytes().to_vec()
+    } else {
+        let mut aad = Vec::with_capacity(13 + service.len() + user.len());
+        aad.push(format);
+        aad.extend_from_slice(b"\0secret\0");
+        aad.extend_from_slice(&(service.len() as u32).to_be_bytes());
+        aad.extend_from_slice(service.as_bytes());
+        aad.extend_from_slice(user.as_bytes());
+        aad
     }
 }
 
@@ -377,29 +447,37 @@ fn check(header: &Header, bytes: &[u8]) -> anyhow::Result<RandomizedNonceKey> {
     let sealed = BASE64
         .decode(&header.check)
         .context("the vault's check value is not base64")?;
-    match open(&key, CHECK_AAD, &sealed) {
+    match open(&key, header.format, &check_aad(header.format), &sealed) {
         Ok(plain) if plain == CHECK => Ok(key),
         _ => bail!("the key does not open the vault"),
     }
 }
 
 /// `[format][nonce][ciphertext and tag]`, with `aad` bound to it.
-fn seal(key: &RandomizedNonceKey, aad: &str, plain: &[u8]) -> anyhow::Result<Vec<u8>> {
+fn seal(key: &RandomizedNonceKey, format: u8, aad: &[u8], plain: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut in_out = plain.to_vec();
     let nonce = key
-        .seal_in_place_append_tag(Aad::from(aad.as_bytes()), &mut in_out)
+        .seal_in_place_append_tag(Aad::from(aad), &mut in_out)
         .map_err(|_| anyhow::anyhow!("encrypting failed"))?;
     let mut out = Vec::with_capacity(1 + NONCE_LEN + in_out.len());
-    out.push(FORMAT);
+    out.push(format);
     out.extend_from_slice(nonce.as_ref());
     out.extend_from_slice(&in_out);
     Ok(out)
 }
 
-fn open(key: &RandomizedNonceKey, aad: &str, sealed: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let Some((&FORMAT, rest)) = sealed.split_first() else {
-        bail!("not a sealed value of format {FORMAT}");
+fn open(
+    key: &RandomizedNonceKey,
+    format: u8,
+    aad: &[u8],
+    sealed: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    let Some((&found, rest)) = sealed.split_first() else {
+        bail!("not a sealed value of format {format}");
     };
+    if found != format {
+        bail!("not a sealed value of format {format}");
+    }
     if rest.len() < NONCE_LEN {
         bail!("too short");
     }
@@ -408,7 +486,7 @@ fn open(key: &RandomizedNonceKey, aad: &str, sealed: &[u8]) -> anyhow::Result<Ve
         Nonce::try_assume_unique_for_key(nonce).map_err(|_| anyhow::anyhow!("bad nonce"))?;
     let mut in_out = ciphertext.to_vec();
     let plain = key
-        .open_in_place(nonce, Aad::from(aad.as_bytes()), &mut in_out)
+        .open_in_place(nonce, Aad::from(aad), &mut in_out)
         .map_err(|_| anyhow::anyhow!("decrypting failed"))?;
     Ok(plain.to_vec())
 }
@@ -497,16 +575,21 @@ fn platform(e: anyhow::Error) -> Error {
 
 impl CredentialApi for Sealed {
     fn set_secret(&self, secret: &[u8]) -> Result<()> {
-        let key = self.vault.key().map_err(platform)?;
-        let sealed = seal(&key, &self.user, secret).map_err(platform)?;
-        crate::files::write_private(&self.vault.file(&self.user), sealed).map_err(platform)
+        let unlocked = self.vault.unlocked().map_err(platform)?;
+        let aad = secret_aad(unlocked.format, &self.service, &self.user);
+        let sealed = seal(&unlocked.key, unlocked.format, &aad, secret).map_err(platform)?;
+        let path = self
+            .vault
+            .file_for(unlocked.format, &self.service, &self.user);
+        if let Some(parent) = path.parent() {
+            crate::files::create_private_dir(parent).map_err(platform)?;
+        }
+        crate::files::write_private(&path, sealed).map_err(platform)
     }
 
     fn get_secret(&self) -> Result<Vec<u8>> {
-        match self
-            .vault
-            .open_file(&self.user, &self.vault.file(&self.user))
-        {
+        let path = self.vault.existing_file(&self.service, &self.user);
+        match self.vault.open_file(&self.service, &self.user, &path) {
             Ok(Some(secret)) => Ok(secret),
             Ok(None) => Err(Error::NoEntry),
             Err(e) => Err(platform(e)),
@@ -514,7 +597,8 @@ impl CredentialApi for Sealed {
     }
 
     fn delete_credential(&self) -> Result<()> {
-        match std::fs::remove_file(self.vault.file(&self.user)) {
+        let path = self.vault.existing_file(&self.service, &self.user);
+        match std::fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::NoEntry),
             Err(e) => Err(Error::PlatformFailure(Box::new(e))),
@@ -761,5 +845,130 @@ mod tests {
             "b"
         );
         assert_eq!(*asked.lock().unwrap(), [true, false]);
+    }
+
+    #[test]
+    fn v2_binds_format_domain_and_service_while_opening_legacy_v1_vaults() {
+        let scratch = scratch("v2-binding");
+        let dir = scratch.0.join("vault");
+        let pass = "a long enough passphrase";
+        let store: Arc<keyring_core::CredentialStore> =
+            Store::new(&dir, unlock(Some(pass))).unwrap();
+
+        // Distinct services with the same user key stay separate on disk and in AAD.
+        store
+            .build("omnifob", "shared", None)
+            .unwrap()
+            .set_password("from-omnifob")
+            .unwrap();
+        store
+            .build("other-app", "shared", None)
+            .unwrap()
+            .set_password("from-other")
+            .unwrap();
+        assert_eq!(
+            store
+                .build("omnifob", "shared", None)
+                .unwrap()
+                .get_password()
+                .unwrap(),
+            "from-omnifob"
+        );
+        assert_eq!(
+            store
+                .build("other-app", "shared", None)
+                .unwrap()
+                .get_password()
+                .unwrap(),
+            "from-other"
+        );
+
+        // New vaults write format 2; check AAD is disjoint from secret AAD even
+        // for a key named after the legacy check AAD.
+        let header: Header =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(HEADER)).unwrap()).unwrap();
+        assert_eq!(header.format, FORMAT);
+        assert_ne!(
+            check_aad(FORMAT),
+            secret_aad(FORMAT, "omnifob", CHECK_AAD_V1)
+        );
+        // Copying the header's sealed check bytes into a secret file must fail to open.
+        let check_bytes = BASE64.decode(&header.check).unwrap();
+        std::fs::write(
+            crate::files::key_file(&dir, CHECK_AAD_V1, SUFFIX),
+            &check_bytes,
+        )
+        .unwrap();
+        assert!(
+            store
+                .build("omnifob", CHECK_AAD_V1, None)
+                .unwrap()
+                .get_password()
+                .is_err()
+        );
+
+        // Moving a sealed file from one service to another fails AAD verification.
+        let other_file = dir
+            .join("services")
+            .join(crate::files::encode_key_filename("other-app"))
+            .join(format!(
+                "{}{SUFFIX}",
+                crate::files::encode_key_filename("shared")
+            ));
+        std::fs::copy(&other_file, crate::files::key_file(&dir, "shared", SUFFIX)).unwrap();
+        assert!(
+            store
+                .build("omnifob", "shared", None)
+                .unwrap()
+                .get_password()
+                .is_err()
+        );
+
+        // A legacy format 1 vault continues to open and write cleanly.
+        let legacy_dir = scratch.0.join("legacy");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        let salt = [7u8; SALT_LEN];
+        let bytes = derive(pass, &salt, NonZeroU32::new(ITERATIONS).unwrap());
+        let key = aead_key(&bytes).unwrap();
+        let v1_header = Header {
+            format: FORMAT_V1,
+            kdf: KDF.to_string(),
+            iterations: ITERATIONS,
+            salt: BASE64.encode(salt),
+            check: BASE64.encode(seal(&key, FORMAT_V1, CHECK_AAD_V1.as_bytes(), CHECK).unwrap()),
+        };
+        std::fs::write(
+            legacy_dir.join(HEADER),
+            serde_json::to_vec_pretty(&v1_header).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            crate::files::key_file(&legacy_dir, "k1", SUFFIX),
+            seal(&key, FORMAT_V1, b"k1", b"legacy-secret").unwrap(),
+        )
+        .unwrap();
+        let legacy: Arc<keyring_core::CredentialStore> =
+            Store::new(&legacy_dir, unlock(Some(pass))).unwrap();
+        assert_eq!(
+            legacy
+                .build("omnifob", "k1", None)
+                .unwrap()
+                .get_password()
+                .unwrap(),
+            "legacy-secret"
+        );
+        legacy
+            .build("omnifob", "k2", None)
+            .unwrap()
+            .set_password("written-in-v1")
+            .unwrap();
+        assert_eq!(
+            legacy
+                .build("omnifob", "k2", None)
+                .unwrap()
+                .get_password()
+                .unwrap(),
+            "written-in-v1"
+        );
     }
 }
