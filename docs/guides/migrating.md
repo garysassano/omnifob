@@ -158,7 +158,7 @@ git config --global --add credential.https://github.com.helper ''
 git config --global --add credential.https://github.com.helper '!fob git-credential'
 ```
 
-Keep setting `credential.https://github.com.username` per directory through `includeIf`, as Git Credential Manager needed: git sends it, and fob answers for that account. `fob exec client/<login>/github -- gh pr list` gives gh the account's token; a `type = "token"` integration with `preset = "github"` from an earlier version is refused with a pointer to `type = "github"`. Then remove the accounts from Git Credential Manager (`git credential-manager github logout <login>`) and from gh (`gh auth logout`).
+Keep setting `credential.https://github.com.username` per directory through `includeIf`, as Git Credential Manager needed: git sends it, and fob answers for that account. `fob exec client/<login>/github -- gh pr list` gives gh the account's token; a `type = "token"` integration with `preset = "github"` from an earlier version is refused with a pointer to `type = "github"`. A gh wrapper that picked the account per directory is replaced by `fob shim gh --force`, which writes `gh` where the wrapper was (`~/.local/bin` unless `--dir`). Then remove the accounts from Git Credential Manager (`git credential-manager github logout <login>`) and from gh (`gh auth logout`).
 
 ## direnv and per-project `AWS_PROFILE`
 

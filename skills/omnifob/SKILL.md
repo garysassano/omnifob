@@ -26,6 +26,8 @@ fob keeps the user's sign-ins and hands out short-lived credentials per profile.
 
 3. Pick the least-privileged profile that does the job (a read-only role to look, a deploy role to deploy). Ask before using an admin or production profile the user did not name. `fob list` shows each profile's environment and access level (`fob list --json`: `env`, `access`); a trailing `?` (`"env_source": "name"`) is fob's guess from the id, so treat an unlabelled or guessed profile with care rather than as safe. A profile noted `(signed out)` needs `fob login` first.
 
+For GitHub, run `gh` and `git` as usual when the user has set fob up for them (a `gh` from `fob shim gh`, git's `credential.helper` set to `fob git-credential`): each picks the account for the repository it acts on, so run gh in that repository or pass `-R owner/repo`. `gh auth` other than `status` is refused there; never work around it with `gh auth login` or a token of your own.
+
 For AWS, profiles exported with `fob export aws-config` work without fob in the command: `aws s3 ls --profile fob-acme-dev-ReadOnly`, or `AWS_PROFILE` for tools and SDKs. Check `~/.aws/config` for `fob-` profiles before assuming they exist; do not run `fob export aws-config --write` unless asked.
 
 `fob exec` exits with the command's own status; 125 means fob failed before running it, 127 that the command was not found.
@@ -33,7 +35,7 @@ For AWS, profiles exported with `fob export aws-config` work without fob in the 
 ## Never
 
 - Print credentials: no `fob creds` (except `--format credential-process`, `fnox`, `k8s-exec` or `gcp-executable` inside the config of a tool that reads it), `fob env`, `fob use` or `fob console --print`, and no `env`, `printenv` or `echo $AWS_SECRET_ACCESS_KEY` inside `fob exec`. Under an agent, fob refuses the first ones; that refusal is not something to work around.
-- Change the user's setup unprompted: `fob login --force`, `fob logout`, `fob revoke`, `fob rename`, `fob add`, `fob import ... --write`, `fob discover ... --write`, `fob export ... --write`, `fob cf add-template`, or edits to `~/.config/omnifob/config.toml` (including its `[agent]` section).
+- Change the user's setup unprompted: `fob login --force`, `fob logout`, `fob revoke`, `fob rename`, `fob add`, `fob shim`, `fob import ... --write`, `fob discover ... --write`, `fob export ... --write`, `fob cf add-template`, or edits to `~/.config/omnifob/config.toml` (including its `[agent]` section).
 
 ## When fob says no
 

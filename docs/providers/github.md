@@ -9,6 +9,9 @@ First studied on 2026-10-09, when omnifob decided to leave GitHub accounts to gi
 - Sync: `GET /user/orgs` (100 a page) records the account's organisations in its profile, for choosing an account by a repository's owner.
 - Credentials: the token as `GH_TOKEN` and `GITHUB_TOKEN`, never cached apart from the sign-in, since it does not expire.
 - git: `fob git-credential get` answers for `github.com` and `gist.github.com` by the username git sends; see [decisions.md](../decisions.md) for why `store` and `erase` are ignored.
+- gh: `fob gh` and the shim `fob shim gh` writes run the real gh with `GH_TOKEN` set, for the account the [configuration guide](../guides/configuration.md#gh) describes, after the checks a hand-written wrapper made (`gh auth` allowlist, `--show-token`, aliases, ambient tokens and git variables).
+
+Also tried live on 2026-12-01, with the real gh: `fob gh api user` in a repository acted as its account, `fob gh repo view <owner>/<repo>` from outside any repository chose the account by owner, `gh auth status` showed the account (gh masks the token), `gh auth token` was refused, and the shim ran `gh pr list` through fob.
 
 Tried live on 2026-12-01 with Git Credential Manager's token for one account, in a scratch config and keyring: the sign-in read the login and the scopes `gist, repo, workflow`, the sync recorded the two organisations whose membership is public (the token has no `read:org`), `fob exec ... -- gh api user` acted as the account, and `git ls-remote` on a private repository authenticated through `fob git-credential`.
 

@@ -258,6 +258,20 @@ The empty `helper =` drops helpers set before, such as Git Credential Manager. g
 - `store` and `erase` change nothing: tokens come only from `fob login`.
 - Under a coding agent, an account `[agent] profiles` leaves out is refused.
 
+### gh
+
+`fob gh <args>` runs gh with the token of the account for the repository the command acts on, and `fob shim gh` writes a `gh` into `~/.local/bin` (or `--dir`) that runs `fob gh`, so plain `gh` does it, for coding agents and scripts too. Put that directory before gh's own on `PATH`; an existing `gh` there that fob did not write is kept unless `--force`. fob runs the first `gh` on `PATH` that is not its shim.
+
+The account comes from, in order:
+
+1. A GitHub profile `fob exec` or `fob use` named.
+2. The owner of a repository the command names: `-R`/`--repo`, `GH_REPO`, a github.com URL, the repository of `gh repo clone|view|fork|...`, or the `repos/OWNER/...` or `orgs/OWNER/...` path of `gh api`. The account whose login it is, or that belongs to that organisation, is used, so `gh pr list -R client-org/web` uses the client's account from any directory. When several accounts belong to it, the current repository's account is used if it is one of them.
+3. The current repository's account, as git chooses it for `git push`: the username `credential.https://github.com.username` gives (from your global git config and its `includeIf` sections, never the repository's own), else the only signed-in account.
+
+Anything else is refused with what to do: outside a repository, run gh in the repository it acts on or pass `-R`.
+
+gh signs in or prints a token only through fob: `gh auth` runs for `status` and help only, never with `--show-token` (`-t`), and gh aliases are expanded before that check (shell aliases, `!...`, are not). `GH_TOKEN` and `GITHUB_TOKEN` from the environment are ignored, and so are git variables such as `GIT_DIR` that would make another directory look like the repository. Under a coding agent, an account `[agent] profiles` leaves out is refused. None of this is a security boundary: the real gh is one path away.
+
 ## Token-only providers (`token`)
 
 Providers that only have long-lived tokens use `type = "token"`, usually with a preset. Presets: `hetzner`, `digitalocean`, `vultr`, `linode` (Akamai Cloud), `upstash`, `akamai-edgegrid`, `scaleway`, `modal`, `unikraft`, `vercel`, `netlify`, `fly`, `neon`, `supabase`; [docs/providers](../providers/README.md) lists the variables each sets.

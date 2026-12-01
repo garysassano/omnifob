@@ -687,11 +687,20 @@ pub(crate) fn exec(
         cmd.env_remove(name);
     }
     cmd.envs(set);
+    run_replacing(cmd, &command[0])
+}
+
+/// Runs `cmd` in fob's place and returns its status: on Unix fob becomes
+/// the command; elsewhere fob waits for it. `program` names it in errors.
+pub(crate) fn run_replacing(
+    mut cmd: std::process::Command,
+    program: &str,
+) -> anyhow::Result<ExitCode> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let err = cmd.exec();
-        Ok(could_not_start(&command[0], &err))
+        Ok(could_not_start(program, &err))
     }
     #[cfg(not(unix))]
     {
@@ -705,7 +714,7 @@ pub(crate) fn exec(
         );
         let status = match cmd.status() {
             Ok(status) => status,
-            Err(e) => return Ok(could_not_start(&command[0], &e)),
+            Err(e) => return Ok(could_not_start(program, &e)),
         };
         // Windows exit codes are 32-bit; nothing is left to clean up, so
         // pass the command's code on whole.

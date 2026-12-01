@@ -3881,3 +3881,138 @@ async fn git_gets_each_github_accounts_token_from_fob() {
         "{stderr}"
     );
 }
+
+/// `fob gh` runs gh as the account for the repository the command acts on:
+/// the owner it names, else the current repository's account by git's
+/// username. A fake gh on PATH reports the token it got. `fob shim gh`
+/// writes a `gh` that does the same and is never taken for the real one.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = MockServer::start().await;
+    for (token, login, orgs) in [
+        ("tok-me", "octocat", json!([])),
+        ("tok-client", "jdoe-client", json!([{ "login": "acme" }])),
+    ] {
+        let auth = format!("Bearer {token}");
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .and(wiremock::matchers::header("Authorization", auth.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "login": login })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user/orgs"))
+            .and(wiremock::matchers::header("Authorization", auth.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(orgs))
+            .mount(&server)
+            .await;
+    }
+    let fob = Fob::new("github-gh").with_var("OMNIFOB_GITHUB_API", &server.uri());
+    fob.write_config(
+        "[integrations.me]\ntype = \"github\"\n\n[integrations.client]\ntype = \"github\"\n",
+    );
+    for (name, token) in [("me", "tok-me"), ("client", "tok-client")] {
+        let output = fob.run_with_stdin(&["login", name, "--token-stdin"], token);
+        assert!(output.status.success(), "{}", texts(&output).1);
+    }
+
+    // A fake gh, and a git repository whose account git names as octocat.
+    let bin = fob.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("gh");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\necho \"token=$GH_TOKEN github_token=${GITHUB_TOKEN:-} args=$*\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let repo = fob.root.join("repo");
+    std::fs::create_dir_all(fob.home()).unwrap();
+    std::fs::write(
+        fob.home().join(".gitconfig"),
+        "[credential \"https://github.com\"]\n\tusername = octocat\n",
+    )
+    .unwrap();
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .arg(&repo)
+        .env("HOME", fob.home())
+        .status()
+        .unwrap();
+    assert!(init.success());
+    let fob_dir = Path::new(FOB).parent().unwrap().to_path_buf();
+    let path = |first: &Path| {
+        std::env::join_paths(
+            [first.to_path_buf(), bin.clone(), fob_dir.clone()]
+                .into_iter()
+                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+        )
+        .unwrap()
+    };
+    let gh = |dir: &Path, args: &[&str]| {
+        let output = fob
+            .command(&[&["gh"], args].concat())
+            .current_dir(dir)
+            .env("PATH", path(&bin))
+            .env("GITHUB_TOKEN", "ambient")
+            .output()
+            .unwrap();
+        let (stdout, stderr) = texts(&output);
+        (
+            output.status.success(),
+            stdout.to_string(),
+            stderr.to_string(),
+        )
+    };
+
+    // The owner the command names picks the account, wherever it runs.
+    let (ok, stdout, stderr) = gh(&repo, &["pr", "list", "-R", "acme/web"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(
+        stdout,
+        "token=tok-client github_token= args=pr list -R acme/web\n"
+    );
+    let (_, stdout, _) = gh(&fob.root, &["api", "repos/acme/web/pulls"]);
+    assert!(stdout.starts_with("token=tok-client "), "{stdout}");
+    // Otherwise the repository's account, as git names it.
+    let (ok, stdout, stderr) = gh(&repo, &["pr", "list"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.starts_with("token=tok-me "), "{stdout}");
+    assert!(
+        stderr.contains("ignoring GH_TOKEN/GITHUB_TOKEN"),
+        "{stderr}"
+    );
+    // Outside a repository with two accounts and nothing named: refused.
+    let (ok, _, stderr) = gh(&fob.root, &["api", "user"]);
+    assert!(!ok);
+    assert!(stderr.contains("outside a repository"), "{stderr}");
+    // gh auth only for status and help.
+    let (ok, stdout, stderr) = gh(&repo, &["auth", "login"]);
+    assert!(!ok && stdout.is_empty());
+    assert!(stderr.contains("only `gh auth status`"), "{stderr}");
+
+    // The shim runs `fob gh`, and fob never takes it for the real gh.
+    let shims = fob.root.join("shims");
+    fob.ok(&["shim", "gh", "--dir", shims.to_str().unwrap()]);
+    fob.ok(&["shim", "gh", "--dir", shims.to_str().unwrap()]);
+    let output = Command::new(shims.join("gh"))
+        .args(["pr", "view", "https://github.com/acme/web/pull/1"])
+        .current_dir(&repo)
+        .envs(
+            fob.command(&[])
+                .get_envs()
+                .filter_map(|(k, v)| Some((k, v?))),
+        )
+        .env("PATH", path(&shims))
+        .output()
+        .unwrap();
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stdout.starts_with("token=tok-client "), "{stdout}");
+    // A gh that is not fob's shim is kept unless --force.
+    let stderr = fob.fails(&["shim", "gh", "--dir", bin.to_str().unwrap()]);
+    assert!(stderr.contains("is not fob's shim"), "{stderr}");
+}

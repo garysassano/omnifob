@@ -356,6 +356,27 @@ pub(crate) enum Command {
     /// Cloudflare helpers
     #[command(subcommand, visible_alias = "cf")]
     Cloudflare(CloudflareCommand),
+    /// Run gh as the GitHub account of the repository it acts on: the owner
+    /// of a repository the command names (-R, GH_REPO, a URL), else the
+    /// account git uses here; `gh auth` only for status and help
+    #[command(disable_help_flag = true)]
+    Gh {
+        /// gh's arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Write a `gh` that runs `fob gh`, in ~/.local/bin unless --dir says
+    /// otherwise
+    Shim {
+        /// The tool: gh
+        tool: String,
+        /// Where to write it
+        #[arg(long, value_name = "DIR")]
+        dir: Option<std::path::PathBuf>,
+        /// Replace a file that is not fob's shim
+        #[arg(long)]
+        force: bool,
+    },
     /// Answer git's credential requests for github.com with the token of the
     /// account git names (git config: credential.helper = !fob git-credential)
     GitCredential {
