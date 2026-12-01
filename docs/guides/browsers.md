@@ -1,6 +1,6 @@
 # Browsers
 
-Sign-ins and consoles open in the system's default browser. To keep each identity's sessions in a browser, or a browser profile, of its own, define the browsers once and name one in each integration with `browser`; it applies to `fob login` and `fob console` alike, and integrations without it keep the default.
+Sign-ins and consoles open in the system's default browser. To keep each identity's sessions in a browser, or a browser profile, of its own, define the browsers once and name one in each integration with `browser`; it applies to `fob login` and `fob console` alike, and integrations without it keep the default. AWS consoles are kept apart in the default browser too, where fob recognises it ([below](#the-default-browser)).
 
 ## Defining browsers
 
@@ -51,6 +51,10 @@ The AWS console signs out one identity when another signs in, so a second profil
 - `container`: a container (Firefox's Container Tabs) per fob profile, opened as `ext+granted-containers:name=<profile id>&url=<console URL>`. It needs the [Granted Containers](https://addons.mozilla.org/en-US/firefox/addon/granted/) add-on in that browser, which creates the container, named after the profile, the first time.
 
 `isolate = "none"` opens every console in the browser profile sign-ins use instead. Asking a browser for a kind of isolation it does not have (`isolate = "container"` on Chrome) fails when the config loads. fob knows no reliable command-line switch for Opera's and Arc's profiles, and Safari and Orion take none, so their consoles are not kept apart. Sign-ins and other providers' consoles open in the browser profile `profile` names, since they rely on the session already there.
+
+### The default browser
+
+An integration without `browser` opens AWS consoles in the system's default browser, kept apart as its type above says, when fob recognises it: Chrome, Edge, Brave, Vivaldi and Chromium get a profile per fob profile, and Firefox (and on Linux and macOS Zen, LibreWolf, Waterfox and Floorp) a container, once the Granted Containers add-on is active in the profile the browser starts with. Without the add-on the console opens as before, with a note naming it. Any other default browser, or one fob cannot find where its installers put it, opens consoles through the system's opener, not kept apart. fob reads the default from Windows' `https` association (`UserChoiceLatest`, else `UserChoice`; from WSL too), `xdg-settings get default-web-browser` on Linux, and the LaunchServices preferences on macOS. A `$BROWSER` that names a browser rather than an opener (`xdg-open`, `wslview`, `sensible-browser`) leaves consoles to it. To open the default browser's consoles without keeping them apart, define it with `isolate = "none"` and name it in the integration.
 
 ## Any other browser
 
