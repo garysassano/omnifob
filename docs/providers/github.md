@@ -12,9 +12,60 @@ First studied on 2026-10-09, when omnifob decided to leave GitHub accounts to gi
 - git: `fob git-credential get` answers for `github.com` and `gist.github.com` by the username git sends; see [decisions.md](../decisions.md) for why `store` and `erase` are ignored.
 - gh: `fob gh` and the shim `fob shim gh` writes run the real gh with `GH_TOKEN` set, for the account the [configuration guide](../guides/configuration.md#gh) describes, after the checks a hand-written wrapper made (`gh auth` allowlist, `--show-token`, aliases, ambient tokens and git variables).
 
-Also tried live on 2026-12-01, with the real gh: `fob gh api user` in a repository acted as its account, `fob gh repo view <owner>/<repo>` from outside any repository chose the account by owner, `gh auth status` showed the account (gh masks the token), `gh auth token` was refused, and the shim ran `gh pr list` through fob.
-
 What expiring tokens cannot do yet (contribute to other people's repositories) is tracked in [#123](https://github.com/garysassano/omnifob/issues/123).
+
+## Default scopes and permissions
+
+### The classic token next to gh's and Git Credential Manager's
+
+From gh's source at 2.106.0 (`internal/authflow/flow.go`, `pkg/cmd/auth/shared/login_flow.go` and `git_credential.go`), Git Credential Manager's at 3.1.0 with its token checked live on 2026-10-09, and GitHub's pages on SAML single sign-on, OAuth app access restrictions and token expiration (December 2026).
+
+|                                          | fob, `token = "classic"`                                                          | `gh auth login`                                                                                    | Git Credential Manager                                                     |
+| ---------------------------------------- | --------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- |
+| Token                                    | classic personal access token (`ghp_`), created by you on the page fob opens      | OAuth token (`gho_`) of the "GitHub CLI" OAuth app, from the device or web flow                    | OAuth token (`gho_`) of its own OAuth app, from the browser or device flow |
+| `repo`                                   | yes                                                                               | yes                                                                                                | yes                                                                        |
+| `read:org`                               | yes                                                                               | yes                                                                                                | no                                                                         |
+| `gist`                                   | yes                                                                               | yes                                                                                                | yes                                                                        |
+| `workflow`                               | yes                                                                               | only with HTTPS git, when gh is or becomes git's credential helper                                 | yes                                                                        |
+| Other scopes                             | none                                                                              | `admin:public_key` when it uploads an SSH key                                                      | none                                                                       |
+| Expiry                                   | the one you pick on the page, "No expiration" included                            | none on github.com (expiring, refreshable tokens only on Enterprise Server 3.23 and later)         | none                                                                       |
+| Revoked by GitHub                        | after a year unused, or once pushed to a public repository or gist                | the same                                                                                           | the same                                                                   |
+| SAML single sign-on                      | authorized per organisation after it is created (Configure SSO next to the token) | authorized while you approve the app, for organisations with an active SSO session in that browser | as gh                                                                      |
+| An organisation's OAuth app restrictions | do not apply (organisations restrict classic tokens by a policy of their own)     | block it unless the organisation approves GitHub CLI                                               | block it unless the organisation approves the app                          |
+| A pasted token instead                   | the only way                                                                      | accepted with at least `repo` and `read:org`                                                       | accepted, expected to carry `repo` and `gist`                              |
+
+fob's scopes are gh's minimum plus `workflow`, which gh itself adds whenever it serves git: the token gh would hold if it were your git credential helper. Git Credential Manager's token is the same minus `read:org`.
+
+### Why these scopes
+
+| Scope      | Why                                                                                                                                                                                                                                                                                                                                       |
+| ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `repo`     | Clone, pull and push private repositories, and every gh command on them (pull requests, issues, releases, runs). gh and Git Credential Manager both require it.                                                                                                                                                                           |
+| `read:org` | gh reads organisation data with it: `gh pr edit` fails without it, as do team reviewers and organisation projects. fob's sync lists the account's organisations with it (`GET /user/orgs`); without it GitHub returns only public memberships, and the gh shim, which picks the account by a repository's owner, misses the private ones. |
+| `gist`     | `gh gist`, and git remotes on gist.github.com, which `fob git-credential` also answers. Part of gh's minimum.                                                                                                                                                                                                                             |
+| `workflow` | GitHub refuses a push that adds or changes a file under `.github/workflows` without it, even with `repo`. fob always serves git, so it always asks.                                                                                                                                                                                       |
+
+Left out, and ticked on the page when needed: `admin:public_key` (uploading SSH keys; fob serves HTTPS), `project` (`gh project` and Projects fields), `read:packages` and `write:packages` (GitHub Packages and ghcr.io), `delete_repo`, `admin:org` and `codespace`. `fob login` shows the scopes the pasted token carries.
+
+### Fine-grained token permissions
+
+A fine-grained token (the default) has no counterpart in gh or Git Credential Manager. fob fills in the repository permissions gh and git use day to day:
+
+| Permission      | Access | Why                                                                                |
+| --------------- | ------ | ---------------------------------------------------------------------------------- |
+| `contents`      | write  | clone, pull and push; releases and tags                                            |
+| `pull_requests` | write  | `gh pr` create, edit, review, merge                                                |
+| `issues`        | write  | `gh issue`, and labels and comments, which pull requests share with issues         |
+| `metadata`      | read   | required of every fine-grained token                                               |
+| `actions`       | read   | `gh run list`, `gh run view` and logs                                              |
+| `checks`        | read   | `gh pr checks`                                                                     |
+| `statuses`      | read   | commit statuses, which `gh pr checks` and `gh pr status` show alongside check runs |
+
+`workflows` (write) is left out, as editing workflow files is rarer and lets a push change what CI runs with its secrets; tick it on the page when needed. The repositories are chosen on the page, since GitHub's form takes no parameter for them.
+
+## Tried live
+
+On 2026-12-01, with the real gh: `fob gh api user` in a repository acted as its account, `fob gh repo view <owner>/<repo>` from outside any repository chose the account by owner, `gh auth status` showed the account (gh masks the token), `gh auth token` was refused, and the shim ran `gh pr list` through fob.
 
 Tried live on 2026-12-01 with Git Credential Manager's token for one account, in a scratch config and keyring: the sign-in read the login and the scopes `gist, repo, workflow`, the sync recorded the two organisations whose membership is public (the token has no `read:org`), `fob exec ... -- gh api user` acted as the account, and `git ls-remote` on a private repository authenticated through `fob git-credential`.
 
