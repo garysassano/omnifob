@@ -49,7 +49,7 @@ const GIT_VARS: &[&str] = &[
 ];
 
 /// Why no account is chosen outside a repository when several are signed in.
-const OUTSIDE: &str = "outside a repository, and the command names none; run gh in the repository it acts on, or pass -R OWNER/REPO";
+const OUTSIDE: &str = "outside a repository, the command names none, and git names no account (credential.https://github.com.username); run gh in the repository it acts on, or pass -R OWNER/REPO";
 
 /// The variables gh reads a token from, besides the one fob sets.
 const TOKEN_VARS: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"];
@@ -372,34 +372,34 @@ impl App {
         Ok(accounts)
     }
 
-    /// The account the current directory's repository uses: the one git
-    /// names in `credential.https://github.com.username` (from global
-    /// config and its `includeIf` sections only, never the repository's
-    /// own), else the only one signed in.
+    /// The account gh uses here, as git chooses it for `git push`: the one
+    /// git names in `credential.https://github.com.username`, from global
+    /// config and its `includeIf` sections only, never a repository's own.
+    /// Inside a tree an `includeIf` section names that tree's account;
+    /// elsewhere, inside a repository or not, the global value applies,
+    /// usually your own account. Without one, the only signed-in account.
     fn account_here(&self) -> anyhow::Result<Here> {
         let in_repo =
             git_output(&["rev-parse", "--is-inside-work-tree"]).as_deref() == Some("true");
-        let username = if in_repo {
-            git_output(&[
-                "config",
-                "--global",
-                "--includes",
-                "--get",
-                "credential.https://github.com.username",
-            ])
-        } else {
-            None
-        };
+        let username = git_output(&[
+            "config",
+            "--global",
+            "--includes",
+            "--get",
+            "credential.https://github.com.username",
+        ]);
         Ok(
             match github::choose_for_git(&self.config, username.as_deref())? {
                 GitChoice::Use { integration, login } => {
                     Here::Account(github::profile_id(&integration, &login))
                 }
-                GitChoice::Refuse(_) if !in_repo => Here::None(OUTSIDE.to_string()),
+                GitChoice::Refuse(_) if !in_repo && username.is_none() => {
+                    Here::None(OUTSIDE.to_string())
+                }
                 GitChoice::Refuse(why) => Here::None(why),
                 GitChoice::NotOurs => Here::None(match (&username, in_repo) {
                     (Some(username), _) => format!(
-                        "git names {username} for this repository (credential.https://github.com.username), and no github integration signs in as that account; add one (`fob add github`)"
+                        "git names {username} here (credential.https://github.com.username), and no github integration signs in as that account; add one (`fob add github`)"
                     ),
                     (None, true) => {
                         "no GitHub account is signed in; `fob add github`, then `fob login`"
