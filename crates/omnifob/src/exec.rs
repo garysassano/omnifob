@@ -390,8 +390,8 @@ impl App {
         Ok(())
     }
 
-    pub(crate) async fn revoke(&mut self, query: Option<&str>) -> anyhow::Result<()> {
-        let profile = self.select(query).await?;
+    pub(crate) async fn revoke(&mut self, pick: crate::sync::Pick<'_>) -> anyhow::Result<()> {
+        let profile = self.select(pick).await?;
         let revoked = self
             .with_login(|| providers::revoke(&self.config, &profile))
             .await?;

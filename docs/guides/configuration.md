@@ -393,7 +393,7 @@ account = "prod"                # optional: profile id okta/prod/okta-aws-cli
 
 ## Default profiles per directory
 
-`[directories]` maps a directory to the profile `fob exec` and `fob use` pick in it, and below it, when you name none. The longest matching directory wins, and a named profile always beats it. The mapping lives in your own config, so repositories carry no integration names:
+`[directories]` maps a directory to the profile `fob exec`, `fob use` and `fob console` pick in it, and below it, when you name none. The longest matching directory wins, and a named profile always beats it. The mapping lives in your own config, so repositories carry no integration names:
 
 ```toml
 [directories]
