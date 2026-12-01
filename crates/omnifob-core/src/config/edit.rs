@@ -268,10 +268,49 @@ pub fn add_integration(
     Ok(text)
 }
 
+/// Sets `key` to the string `value` in integration `name`'s table of a
+/// config file's text, leaving the rest of the file as it is. Fails when
+/// there is no such integration or the result would not load.
+pub fn set_integration_key(
+    text: &str,
+    name: &str,
+    key: &str,
+    value: &str,
+) -> anyhow::Result<String> {
+    let mut doc: toml_edit::DocumentMut = text.parse().context("parsing the config")?;
+    let table = doc
+        .get_mut("integrations")
+        .and_then(|i| i.get_mut(name))
+        .and_then(|t| t.as_table_like_mut())
+        .with_context(|| format!("no integration named '{name}' in the config"))?;
+    table.insert(key, toml_edit::value(value));
+    let text = doc.to_string();
+    Config::parse_allowing_any_names(&text)
+        .with_context(|| format!("setting {key} for '{name}' does not make a valid config"))?;
+    Ok(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::*;
+
+    #[test]
+    fn a_key_is_set_in_one_integration_keeping_the_rest() {
+        let text = "# mine\n[integrations.me] # personal\ntype = \"github\"\nusername = \"octocat\"\n\n[integrations.other]\ntype = \"github\"\nusername = \"monalisa\"\n";
+        let set = set_integration_key(text, "me", "client_id", "Ov23li").unwrap();
+        assert_eq!(
+            set,
+            text.replace(
+                "username = \"octocat\"\n",
+                "username = \"octocat\"\nclient_id = \"Ov23li\"\n"
+            )
+        );
+        let error = set_integration_key(text, "nope", "client_id", "x").unwrap_err();
+        assert!(error.to_string().contains("no integration named 'nope'"));
+        let error = set_integration_key(text, "me", "client_id", "a b").unwrap_err();
+        assert!(format!("{error:#}").contains("not an OAuth app's client ID"));
+    }
 
     #[test]
     fn renames_keep_comments_order_and_subtables() {

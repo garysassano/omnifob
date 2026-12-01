@@ -115,7 +115,10 @@ pub(crate) enum Command {
         /// gcp: offer only this project; repeat for more
         #[arg(long = "project", value_name = "PROJECT")]
         projects: Vec<String>,
-        /// cloudflare-oauth: your OAuth client's ID
+        /// github: how the account signs in (default oauth)
+        #[arg(long, value_enum)]
+        sign_in: Option<AddGitHubSignIn>,
+        /// cloudflare-oauth: your OAuth client's ID; github: your OAuth app's
         #[arg(long)]
         client_id: Option<String>,
         /// cloudflare-token: who owns the bootstrap token (default user)
@@ -560,6 +563,27 @@ pub(crate) enum CloudflareCommand {
         #[arg(long)]
         replace: bool,
     },
+}
+
+/// How a GitHub account signs in, for `fob add`.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum AddGitHubSignIn {
+    /// Through an OAuth app of yours, with the device flow, as gh does through its own
+    Oauth,
+    /// With a classic personal access token you paste
+    Token,
+    /// Through a private GitHub App of your own (your own repositories only)
+    App,
+}
+
+impl AddGitHubSignIn {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            AddGitHubSignIn::Oauth => "oauth",
+            AddGitHubSignIn::Token => "token",
+            AddGitHubSignIn::App => "app",
+        }
+    }
 }
 
 /// Who owns a Cloudflare bootstrap token, for `fob add`.

@@ -492,7 +492,7 @@ async fn a_device_flow_github_refuses_says_why() {
     let error = github::start_device_login("gh", &github(&none, "gh"))
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("set client_id"), "{error}");
+    assert!(error.to_string().contains("has no client_id yet"), "{error}");
 }
 
 #[tokio::test]
@@ -511,7 +511,7 @@ async fn an_expiring_token_shows_when_it_ends() {
         .mount(&server)
         .await;
     let config = config(
-        "[integrations.client]\ntype = \"github\"\nusername = \"jdoe-client\"\nowner = \"acme\"\n",
+        "[integrations.client]\ntype = \"github\"\nusername = \"jdoe-client\"\nsign_in = \"token\"\ntoken = \"fine-grained\"\nowner = \"acme\"\n",
     );
     let gh = github(&config, "client");
     let account = github::login("client", &gh, "github_pat_1").await.unwrap();

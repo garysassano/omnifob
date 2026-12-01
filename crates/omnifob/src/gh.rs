@@ -788,10 +788,10 @@ mod tests {
         assert_eq!(error, "run gh in a repository");
         // An account git names that fob does not hold: borrowed from git's
         // other credential helpers; an owner fob knows still wins.
-        let elsewhere = || Here::Elsewhere("gs1tv".into());
+        let elsewhere = || Here::Elsewhere("mona-client".into());
         assert_eq!(
             pick(&accounts, None, None, elsewhere).unwrap(),
-            Picked::Borrowed("gs1tv".into())
+            Picked::Borrowed("mona-client".into())
         );
         assert_eq!(
             pick(&accounts, None, Some("silver"), elsewhere).unwrap(),

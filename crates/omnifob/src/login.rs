@@ -8,7 +8,7 @@ use omnifob_core::config::CloudflareTokenType;
 use omnifob_core::config::{GitHubSignIn, GitHubTokenKind};
 use omnifob_core::history::{self, History};
 use omnifob_core::providers::{self, aws, azure, cloudflare, gcp, github, token};
-use omnifob_core::{Error, Integration};
+use omnifob_core::{Error, Integration, paths};
 
 use crate::{App, agent, clipboard, interactive};
 
@@ -389,9 +389,14 @@ impl App {
                 eprintln!("fob: the token acts as {}", account.describe());
             }
             Integration::GitHub(config)
-                if !token_stdin && !from_clipboard && github::client_id(config).is_some() =>
+                if !token_stdin && !from_clipboard && config.sign_in == GitHubSignIn::Oauth =>
             {
-                let account = github::device_login(name, config, |start| {
+                let mut config = config.clone();
+                if config.client_id.is_none() && interactive() && !agent::active() {
+                    config.client_id =
+                        Some(self.github_oauth_app(name, &config.username, no_browser)?);
+                }
+                let account = github::device_login(name, &config, |start| {
                     eprintln!("fob: approve the sign-in for '{name}' on GitHub");
                     eprintln!("     {}", start.url);
                     eprintln!("     code: {}", start.user_code);
@@ -420,7 +425,7 @@ impl App {
                     }
                     let url = github::new_token_url(name, config);
                     let account = format!(" as {}", config.username);
-                    if config.token == GitHubTokenKind::Classic {
+                    if config.token_kind() == GitHubTokenKind::Classic {
                         eprintln!(
                             "fob: create a classic personal access token{account} on GitHub; the page opens with the scopes gh and git need ticked. Pick its Expiration there, since the classic page takes no preset. For an organisation with SAML single sign-on, click Configure SSO next to the new token and authorize it there:"
                         );
@@ -490,6 +495,84 @@ impl App {
         }
         eprintln!("fob: signed in to '{name}'");
         Ok(())
+    }
+
+    /// Registers the OAuth app that `name`, a `sign_in = "oauth"` integration
+    /// without `client_id`, signs in through: one of its own, on account
+    /// `username`, as `sign_in = "app"` creates a GitHub App per account.
+    /// GitHub shows an app's owner when someone approves it, so an app shared
+    /// with another integration ties the two accounts together; one is used
+    /// only when the person confirms. Saves the client ID in the
+    /// integration's table of the config.
+    fn github_oauth_app(
+        &self,
+        name: &str,
+        username: &str,
+        no_browser: bool,
+    ) -> anyhow::Result<String> {
+        let term = Term::stderr();
+        eprintln!(
+            "fob: '{name}' signs in through an OAuth app of its own, as gh does through GitHub CLI's. Sign in to GitHub as {username} there first, and register the app with:"
+        );
+        for (field, value) in github::oauth_app_fields(username) {
+            eprintln!("     {field}: {value}");
+        }
+        eprintln!(
+            "     then click Register application and copy its Client ID; no client secret is needed:"
+        );
+        eprintln!("     {}", github::NEW_OAUTH_APP_URL);
+        if !no_browser
+            && let Err(e) = crate::browser::open(&self.config, name, github::NEW_OAUTH_APP_URL)
+        {
+            eprintln!("fob: could not open a browser ({e}); open the URL above");
+        }
+        let client_id = loop {
+            let id = dialoguer::Input::<String>::new()
+                .with_prompt("Client ID")
+                .validate_with(|id: &String| -> Result<(), &str> {
+                    let id = id.trim();
+                    if !id.is_empty()
+                        && id
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                    {
+                        Ok(())
+                    } else {
+                        Err("an OAuth app's client ID, such as Ov23li...")
+                    }
+                })
+                .interact_text_on(&term)?
+                .trim()
+                .to_string();
+            let sharing: Vec<&str> = self
+                .config
+                .integrations
+                .iter()
+                .filter(|(other, i)| {
+                    other.as_str() != name
+                        && matches!(i, Integration::GitHub(c) if c.client_id.as_deref() == Some(id.as_str()))
+                })
+                .map(|(other, _)| other.as_str())
+                .collect();
+            if sharing.is_empty()
+                || dialoguer::Confirm::new()
+                    .with_prompt(format!(
+                        "'{}' already signs in through this app, and GitHub shows its owner on every sign-in, which ties the accounts together. Use it for '{name}' anyway?",
+                        sharing.join("', '")
+                    ))
+                    .default(false)
+                    .interact_on(&term)?
+            {
+                break id;
+            }
+        };
+        let path = paths::config_file()?;
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let text = omnifob_core::config::set_integration_key(&text, name, "client_id", &client_id)?;
+        crate::files::write_atomically(&path, &text)?;
+        eprintln!("fob: saved client_id for '{name}' in {}", path.display());
+        Ok(client_id)
     }
 
     /// `fob login --start`: starts a device sign-in, shows where to approve

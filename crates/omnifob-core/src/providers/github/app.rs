@@ -95,17 +95,19 @@ fn app_name(login: &str) -> anyhow::Result<String> {
     Ok(format!("fob-{}-{suffix}", login.trim_end_matches('-')))
 }
 
-/// The manifest of the app fob creates: private, no webhook, and the
-/// repository permissions a fine-grained token gets.
-fn manifest(name: &str, port: u16) -> serde_json::Value {
+/// The manifest of the app fob creates for account `login`: private, no
+/// webhook, and the repository permissions a fine-grained token gets. Its
+/// homepage is the account's own profile, so nothing in the app points
+/// elsewhere.
+fn manifest(name: &str, login: &str, port: u16) -> serde_json::Value {
     let permissions: serde_json::Map<String, serde_json::Value> = FINE_GRAINED_PERMISSIONS
         .iter()
         .map(|(permission, level)| (permission.to_string(), (*level).into()))
         .collect();
     serde_json::json!({
         "name": name,
-        "url": "https://github.com/garysassano/omnifob",
-        "description": "Signs fob (omnifob) in for gh and git, with tokens that last eight hours. Private to your account.",
+        "url": format!("https://github.com/{login}"),
+        "description": "Signs gh and git in, with tokens that last eight hours. Private to this account.",
         "redirect_url": format!("http://127.0.0.1:{port}/created"),
         "callback_urls": [format!("http://127.0.0.1:{port}/callback")],
         "public": false,
@@ -148,7 +150,10 @@ async fn create(
     let state = crate::oauth::random_string(16)?;
     let name = app_name(&config.username)?;
     let action = format!("{}/settings/apps/new?state={state}", web_base());
-    let page = manifest_page(&action, &manifest(&name, port).to_string());
+    let page = manifest_page(
+        &action,
+        &manifest(&name, &config.username, port).to_string(),
+    );
     let loopback = loopback.serve_page("/", page);
     open(Step::Create(&format!("http://127.0.0.1:{port}/")));
     let code = loopback.code("/created", &state, "GitHub").await?;
@@ -450,8 +455,9 @@ mod tests {
 
     #[test]
     fn the_manifest_asks_for_a_private_app_without_webhooks() {
-        let m = manifest("fob-me-abc123", 51234);
+        let m = manifest("fob-me-abc123", "me", 51234);
         assert_eq!(m["public"], false);
+        assert_eq!(m["url"], "https://github.com/me");
         assert_eq!(m["redirect_url"], "http://127.0.0.1:51234/created");
         assert_eq!(m["callback_urls"][0], "http://127.0.0.1:51234/callback");
         assert_eq!(m["default_permissions"]["contents"], "write");

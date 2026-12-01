@@ -8,7 +8,7 @@ use omnifob_core::providers::aws::partition::check_region_name;
 use omnifob_core::providers::token::{self, AuthScheme, Preset};
 use omnifob_core::{Config, paths};
 
-use crate::cli::AddTokenType;
+use crate::cli::{AddGitHubSignIn, AddTokenType};
 use crate::files::write_atomically;
 use crate::{App, interactive};
 
@@ -37,6 +37,7 @@ pub(crate) struct AddArgs {
     pub(crate) tenant: Option<String>,
     pub(crate) username: Option<String>,
     pub(crate) projects: Vec<String>,
+    pub(crate) sign_in: Option<AddGitHubSignIn>,
     pub(crate) client_id: Option<String>,
     pub(crate) token_type: Option<AddTokenType>,
     pub(crate) account_id: Option<String>,
@@ -132,10 +133,11 @@ fn check_options(kind: Kind, args: &AddArgs) -> anyhow::Result<()> {
         ("--tenant", args.tenant.is_some(), &["azure"]),
         ("--username", args.username.is_some(), &["github"]),
         ("--project", !args.projects.is_empty(), &["gcp"]),
+        ("--sign-in", args.sign_in.is_some(), &["github"]),
         (
             "--client-id",
             args.client_id.is_some(),
-            &["cloudflare-oauth"],
+            &["cloudflare-oauth", "github"],
         ),
         (
             "--token-type",
@@ -156,6 +158,12 @@ fn check_options(kind: Kind, args: &AddArgs) -> anyhow::Result<()> {
     }
     if args.account_id.is_some() && args.token_type != Some(AddTokenType::Account) {
         bail!("--account-id needs --token-type account");
+    }
+    if ty == "github"
+        && args.client_id.is_some()
+        && args.sign_in.is_some_and(|s| s != AddGitHubSignIn::Oauth)
+    {
+        bail!("--client-id applies to --sign-in oauth");
     }
     Ok(())
 }
@@ -340,6 +348,31 @@ fn keys(
                     github_username,
                 )?),
             );
+            let sign_in = match args.sign_in {
+                Some(s) => s,
+                None if ask.interactive && args.client_id.is_none() => {
+                    let picked = dialoguer::Select::new()
+                        .with_prompt("How does this account sign in?")
+                        .items([
+                            "Through an OAuth app of yours, as gh does through its own (recommended)",
+                            "With a classic personal access token you paste",
+                        ])
+                        .default(0)
+                        .interact_on(&Term::stderr())?;
+                    if picked == 0 {
+                        AddGitHubSignIn::Oauth
+                    } else {
+                        AddGitHubSignIn::Token
+                    }
+                }
+                None => AddGitHubSignIn::Oauth,
+            };
+            if sign_in != AddGitHubSignIn::Oauth {
+                push("sign_in", Some(sign_in.as_str().into()));
+            }
+            // Without a client ID, `fob login` finds or registers the app
+            // and saves it.
+            push("client_id", args.client_id.take());
         }
         Kind::Type("cloudflare-oauth") => {
             if args.client_id.is_none() && ask.interactive {

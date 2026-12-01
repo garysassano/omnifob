@@ -656,13 +656,18 @@
       "description": "How a `github` integration signs in.",
       "oneOf": [
         {
+          "const": "oauth",
+          "description": "GitHub's device flow through an OAuth app you registered once\n(`client_id`); its tokens reach every repository the account can.",
+          "type": "string"
+        },
+        {
           "const": "token",
-          "description": "A pasted personal access token, or the device flow with `client_id`.",
+          "description": "A personal access token you create on GitHub and paste: classic by\ndefault (`token`).",
           "type": "string"
         },
         {
           "const": "app",
-          "description": "A private GitHub App created on your account, whose user tokens\nlast eight hours and renew; it reaches only your account's\nrepositories.",
+          "description": "A private GitHub App created on your account, whose user tokens\nlast eight hours and renew; it reaches only your account's\nrepositories, so it cannot contribute to other people's.",
           "type": "string"
         }
       ]
@@ -671,13 +676,13 @@
       "description": "The personal access token `fob login` asks for.",
       "oneOf": [
         {
-          "const": "fine-grained",
-          "description": "Limited to one owner, chosen repositories and permissions, and\nexpiring.",
+          "const": "classic",
+          "description": "Every repository the account reaches, by scope, including other\npeople's that it contributes to.",
           "type": "string"
         },
         {
-          "const": "classic",
-          "description": "Every repository the account reaches, by scope; for repositories\nwhere you are an outside collaborator, which fine-grained tokens\ncannot reach.",
+          "const": "fine-grained",
+          "description": "Limited to one owner, chosen repositories and permissions, and\nexpiring; it cannot contribute to other people's repositories.",
           "type": "string"
         }
       ]
@@ -1192,7 +1197,7 @@
               "type": "string"
             },
             "client_id": {
-              "description": "The client ID of the OAuth app `fob login` signs in through, with\nGitHub's device flow. Without it, `fob login` takes a pasted token.",
+              "description": "The client ID of the OAuth app `fob login` signs in through, with\nGitHub's device flow (`sign_in = \"oauth\"`). One app serves every\naccount you have.",
               "type": "string"
             },
             "owner": {
@@ -1205,7 +1210,7 @@
                   "$ref": "#/definitions/GitHubSignIn"
                 }
               ],
-              "description": "How `fob login` signs in: with a pasted token (the default), or\nthrough a private GitHub App of your own, which `fob login` creates\non your account the first time, with tokens that last eight hours\nand renew."
+              "description": "How `fob login` signs in: through an OAuth app you registered (the\ndefault; `client_id`), with a pasted personal access token, or\nthrough a private GitHub App of your own that `fob login` creates."
             },
             "token": {
               "allOf": [
@@ -1213,7 +1218,7 @@
                   "$ref": "#/definitions/GitHubTokenKind"
                 }
               ],
-              "description": "The kind of token `fob login` asks you to create when it signs in\nwithout an OAuth app: fine-grained (the default) or classic."
+              "description": "With `sign_in = \"token\"`, the kind of token `fob login` asks you to\ncreate: classic (the default) or fine-grained."
             },
             "type": {
               "const": "github",
