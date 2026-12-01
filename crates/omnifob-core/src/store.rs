@@ -208,9 +208,17 @@ pub fn get<T: DeserializeOwned>(key: &str) -> anyhow::Result<Option<T>> {
             json
         }
         Err(KeyringError::NoEntry) => match wsl::read(&cx, key)? {
-            // Restore what survived a reboot into the fast store.
+            // Restore what survived a reboot into the fast store. The value
+            // is in hand either way, so a failed restore (the keyring's
+            // quota, `EDQUOT`, filled by many profiles) only costs the next
+            // command another DPAPI call.
             Some(json) => {
-                entry(store, key)?.set_password(&json)?;
+                if let Err(e) = entry(store, key)?.set_password(&json) {
+                    tracing::warn!(
+                        "could not restore '{key}' from Windows DPAPI into {}: {e}",
+                        store.name
+                    );
+                }
                 json
             }
             None => return Ok(None),
@@ -293,9 +301,10 @@ mod wsl {
     use anyhow::{Context as _, bail};
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as BASE64;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::path::PathBuf;
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
     use crate::Context;
 
@@ -328,28 +337,73 @@ mod wsl {
         Ok(crate::files::key_file(&dir(cx)?, key, ".dpapi"))
     }
 
+    /// How long one DPAPI call may take. A cold `powershell.exe` start
+    /// through WSL interop takes a few seconds; a call that hangs (interop
+    /// wedged, Windows asleep) must not hang every command with it.
+    const TIMEOUT: Duration = Duration::from_secs(30);
+
     /// Runs a DPAPI script with base64 on stdin; returns base64 from stdout.
     fn dpapi(script: &str, input_b64: &str) -> anyhow::Result<String> {
-        let mut child = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        let mut command = Command::new("powershell.exe");
+        command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
+        run(command, input_b64, TIMEOUT)
+    }
+
+    /// Runs `command` with `input` on stdin and returns its trimmed stdout.
+    /// The child is always reaped: killed after `timeout`, and waited for
+    /// when writing its input fails.
+    fn run(mut command: Command, input: &str, timeout: Duration) -> anyhow::Result<String> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .context("starting powershell.exe for Windows DPAPI")?;
-        child
-            .stdin
-            .take()
-            .context("no stdin")?
-            .write_all(input_b64.as_bytes())?;
-        let out = child.wait_with_output()?;
-        if !out.status.success() {
+        // Input and both outputs each get a thread, so a full pipe on one
+        // side never blocks the others, nor the deadline below.
+        let input = child.stdin.take().map(|mut stdin| {
+            let input = input.as_bytes().to_vec();
+            std::thread::spawn(move || stdin.write_all(&input))
+        });
+        let drain = |pipe: Option<Box<dyn Read + Send>>| {
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                if let Some(mut pipe) = pipe {
+                    let _ = pipe.read_to_end(&mut out);
+                }
+                out
+            })
+        };
+        let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+        let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!(
+                    "Windows DPAPI did not answer within {} s (powershell.exe was stopped)",
+                    timeout.as_secs()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let written = input.map(|t| t.join());
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = stderr.join().unwrap_or_default();
+        if !status.success() {
             bail!(
                 "Windows DPAPI failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+                String::from_utf8_lossy(&stderr).trim()
             );
         }
-        Ok(String::from_utf8(out.stdout)?.trim().to_string())
+        if let Some(Ok(Err(e))) = written {
+            return Err(e).context("writing to powershell.exe for Windows DPAPI");
+        }
+        Ok(String::from_utf8(stdout)?.trim().to_string())
     }
 
     // Each function checks `persisted` (and, below, the file) before
@@ -426,6 +480,28 @@ mod wsl {
             ("foobar", "Zm9vYmFy"),
             ("{\"k\":\"v\u{e9}?>~\"}", "eyJrIjoidsOpPz5+In0="),
         ];
+
+        #[cfg(unix)]
+        #[test]
+        fn run_returns_stdout_and_stops_a_hung_child() {
+            use std::process::Command;
+            use std::time::{Duration, Instant};
+
+            let out = super::run(Command::new("cat"), "Zm9v\n", Duration::from_secs(10));
+            assert_eq!(out.unwrap(), "Zm9v");
+
+            let mut failing = Command::new("sh");
+            failing.args(["-c", "echo nope >&2; exit 3"]);
+            let e = super::run(failing, "", Duration::from_secs(10)).unwrap_err();
+            assert!(e.to_string().contains("nope"), "{e}");
+
+            let mut hung = Command::new("sleep");
+            hung.arg("30");
+            let started = Instant::now();
+            let e = super::run(hung, "", Duration::from_millis(200)).unwrap_err();
+            assert!(e.to_string().contains("did not answer"), "{e}");
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
 
         #[test]
         fn base64_matches_what_was_stored() {
