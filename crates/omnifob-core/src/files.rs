@@ -45,40 +45,10 @@ fn is_windows_device_name(stem: &str) -> bool {
             && stem.as_bytes()[3].is_ascii_digit())
 }
 
-/// The name [`encode_key_filename`] gave a key before omnifob 0.14, which
-/// kept uppercase letters and trailing dots as they were.
-fn legacy_key_filename(key: &str) -> String {
-    let mut name = String::with_capacity(key.len());
-    for (i, b) in key.bytes().enumerate() {
-        let leading_dot = i == 0 && b == b'.';
-        if !leading_dot && (b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
-            name.push(b as char);
-        } else {
-            name.push_str(&format!("%{b:02X}"));
-        }
-    }
-    name
-}
-
 /// The path of `key`'s file in `dir`: its [`encode_key_filename`] name with
-/// `suffix` added. A file an older omnifob wrote under the name that kept
-/// case is renamed to it first, so nobody has to sign in again. It moves
-/// only when a directory entry has exactly the old name, so on a file
-/// system that ignores case, `Acme` never takes over `acme`'s file.
+/// `suffix` added.
 pub fn key_file(dir: &Path, key: &str, suffix: &str) -> PathBuf {
-    let path = dir.join(format!("{}{suffix}", encode_key_filename(key)));
-    let legacy = format!("{}{suffix}", legacy_key_filename(key));
-    if path.file_name().is_some_and(|name| name != legacy.as_str())
-        && !path.exists()
-        && std::fs::read_dir(dir)
-            .is_ok_and(|mut entries| entries.any(|e| e.is_ok_and(|e| e.file_name() == legacy.as_str())))
-        && let Err(e) = std::fs::rename(dir.join(&legacy), &path)
-        // Another process moved it first.
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!("could not rename {legacy} to {}: {e}", path.display());
-    }
-    path
+    dir.join(format!("{}{suffix}", encode_key_filename(key)))
 }
 
 /// Creates `dir` and any missing parents readable by their owner only on
@@ -311,26 +281,6 @@ mod tests {
         assert_eq!(encode_key_filename("com1"), "%63om1");
         assert_eq!(encode_key_filename("console"), "console");
         assert_eq!(encode_key_filename("com"), "com");
-    }
-
-    #[test]
-    fn key_files_under_the_old_name_move_to_the_new_one() {
-        let dir = scratch("legacy-key");
-        std::fs::write(dir.join("aws-sso%2FAcme%2Ftoken.sealed"), "old").unwrap();
-        let path = key_file(&dir, "aws-sso/Acme/token", ".sealed");
-        assert_eq!(path, dir.join("aws-sso%2F%41cme%2Ftoken.sealed"));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
-        assert_eq!(entries(&dir), ["aws-sso%2F%41cme%2Ftoken.sealed"]);
-        // A lowercase name was never different, and a key without a file
-        // gets the new name without anything moving.
-        assert_eq!(key_file(&dir, "acme", ".sealed"), dir.join("acme.sealed"));
-        assert_eq!(key_file(&dir, "Other", ""), dir.join("%4Fther"));
-        assert_eq!(entries(&dir), ["aws-sso%2F%41cme%2Ftoken.sealed"]);
-        // A file under the new name wins over one left under the old name.
-        std::fs::write(dir.join("aws-sso%2FAcme%2Ftoken.sealed"), "stale").unwrap();
-        let path = key_file(&dir, "aws-sso/Acme/token", ".sealed");
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

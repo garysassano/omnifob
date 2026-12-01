@@ -200,13 +200,7 @@ pub fn get<T: DeserializeOwned>(key: &str) -> anyhow::Result<Option<T>> {
     let cx = Context::current();
     let store = cx.store()?;
     let json = match entry(store, key)?.get_password() {
-        Ok(json) => {
-            // Values stored before persistence existed get persisted once.
-            if let Err(e) = wsl::write_if_missing(&cx, key, &json) {
-                tracing::warn!("could not persist '{key}' with Windows DPAPI: {e:#}");
-            }
-            json
-        }
+        Ok(json) => json,
         Err(KeyringError::NoEntry) => match wsl::read(&cx, key)? {
             // Restore what survived a reboot into the fast store. The value
             // is in hand either way, so a failed restore (the keyring's
@@ -406,9 +400,8 @@ mod wsl {
         Ok(String::from_utf8(stdout)?.trim().to_string())
     }
 
-    // Each function checks `persisted` (and, below, the file) before
-    // `enabled`, so a cached credential lookup never needs to learn whether
-    // Windows is reachable.
+    // Each function checks `persisted` before `enabled`, so a cached
+    // credential lookup never needs to learn whether Windows is reachable.
 
     pub fn write(cx: &Context, key: &str, json: &str) -> anyhow::Result<()> {
         if !persisted(key) || !enabled(cx) {
@@ -419,22 +412,6 @@ mod wsl {
         // names give away integrations and profiles.
         crate::files::create_private_dir(cx.state_dir()?)?;
         crate::files::write_private(&file(cx, key)?, sealed)
-    }
-
-    pub fn write_if_missing(cx: &Context, key: &str, json: &str) -> anyhow::Result<()> {
-        // The cheap checks first: off Linux, with DPAPI turned off, or for a
-        // key never persisted there is no file to look for, and no state
-        // directory needs to exist (an embedder's in-memory keychain).
-        if !cfg!(target_os = "linux") || !cx.wsl_dpapi() || !persisted(key) {
-            return Ok(());
-        }
-        if let Ok(file) = file(cx, key)
-            && !file.exists()
-            && enabled(cx)
-        {
-            write(cx, key, json)?;
-        }
-        Ok(())
     }
 
     pub fn read(cx: &Context, key: &str) -> anyhow::Result<Option<String>> {
