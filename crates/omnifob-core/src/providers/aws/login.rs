@@ -73,10 +73,8 @@ struct Session {
     session_token: String,
     expires_at: Timestamp,
     /// When AWS Sign-In issued the credentials, so their lifetime is known
-    /// to background renewal. Missing in sessions stored before omnifob
-    /// recorded it.
-    #[serde(default)]
-    issued_at: Option<Timestamp>,
+    /// to background renewal.
+    issued_at: Timestamp,
 }
 
 fn session_key(integration: &str) -> String {
@@ -412,7 +410,7 @@ fn from_token(
         secret_access_key: String::new(),
         session_token: String::new(),
         expires_at: now,
-        issued_at: None,
+        issued_at: now,
     });
     Ok(Session {
         refresh_token,
@@ -422,7 +420,7 @@ fn from_token(
         expires_at: now
             .saturating_add(SignedDuration::from_secs(token.expires_in().into()))
             .unwrap_or(Timestamp::MAX),
-        issued_at: Some(now),
+        issued_at: now,
         ..base
     })
 }
@@ -550,7 +548,7 @@ pub async fn credentials(
     Ok(Credentials {
         env,
         expires_at: Some(session.expires_at),
-        issued_at: session.issued_at,
+        issued_at: Some(session.issued_at),
         ..Default::default()
     })
 }
@@ -578,7 +576,7 @@ pub fn discover(integration: &str, config: &AwsLoginConfig) -> Result<Vec<Profil
             role.role_name(),
             Target::AwsLoginRole {
                 label: label.clone(),
-                account_id: role.account_id().map(str::to_string),
+                account_id: role.account_id().to_string(),
             },
         );
         if profile.id == profiles[0].id {

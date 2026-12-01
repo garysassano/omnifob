@@ -1790,6 +1790,7 @@ fn export_gives_console_sign_in_profiles_their_region() {
         "secret_access_key": "secret",
         "session_token": "session",
         "expires_at": "2100-01-01T00:00:00Z",
+        "issued_at": "2026-01-01T00:00:00Z",
     });
     std::fs::write(fob.secret("aws-login/console/session"), session.to_string()).unwrap();
     fob.ok(&["sync"]);

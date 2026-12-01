@@ -122,11 +122,11 @@ impl AwsSsoConfig {
     /// The chained role a profile labelled `label` assumes: its `chained`
     /// table, else its `chained_rules` rule applied to `account_id`, the
     /// account the profile was synced for. `None` when neither table has the
-    /// label, or a rule's profile has no account.
+    /// label.
     pub fn chained_role(
         &self,
         label: &str,
-        account_id: Option<&str>,
+        account_id: &str,
     ) -> Option<std::borrow::Cow<'_, ChainedRole>> {
         if let Some(role) = self.chained.get(label) {
             return Some(std::borrow::Cow::Borrowed(role));
@@ -134,7 +134,7 @@ impl AwsSsoConfig {
         let rule = self.chained_rules.get(label)?;
         let partition = self.partition().ok()?;
         Some(std::borrow::Cow::Owned(
-            rule.role_for(account_id?, partition),
+            rule.role_for(account_id, partition),
         ))
     }
 }
@@ -259,8 +259,8 @@ impl ChainedRole {
     }
 
     /// The account in `role_arn`.
-    pub fn account_id(&self) -> Option<&str> {
-        self.role_arn.split(':').nth(4).filter(|a| !a.is_empty())
+    pub fn account_id(&self) -> &str {
+        self.role_arn.split(':').nth(4).unwrap_or_default()
     }
 
     /// The partition in `role_arn`.
@@ -867,8 +867,8 @@ impl LoginRole {
     }
 
     /// The account in `role_arn`.
-    pub fn account_id(&self) -> Option<&str> {
-        self.role_arn.split(':').nth(4).filter(|a| !a.is_empty())
+    pub fn account_id(&self) -> &str {
+        self.role_arn.split(':').nth(4).unwrap_or_default()
     }
 
     /// The partition in `role_arn`.
@@ -960,8 +960,8 @@ impl IamRole {
     }
 
     /// The account in `role_arn`.
-    pub fn account_id(&self) -> Option<&str> {
-        self.role_arn.split(':').nth(4).filter(|a| !a.is_empty())
+    pub fn account_id(&self) -> &str {
+        self.role_arn.split(':').nth(4).unwrap_or_default()
     }
 
     /// The partition in `role_arn`.
@@ -1448,7 +1448,7 @@ mod tests {
         .unwrap() else {
             unreachable!()
         };
-        let role = config.chained_role("root", Some("222222222222")).unwrap();
+        let role = config.chained_role("root", "222222222222").unwrap();
         assert_eq!(
             role.role_arn,
             "arn:aws-us-gov:iam::222222222222:role/ops/root"
@@ -1459,9 +1459,7 @@ mod tests {
         );
         assert!(config.chained_rules["root"].applies_to("222222222222"));
         assert!(!config.chained_rules["root"].applies_to("333333333333"));
-        // A rule's profile names its account; without one there is no role.
-        assert!(config.chained_role("root", None).is_none());
-        assert!(config.chained_role("other", Some("222222222222")).is_none());
+        assert!(config.chained_role("other", "222222222222").is_none());
     }
 
     #[test]

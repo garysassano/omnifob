@@ -786,10 +786,13 @@ pub fn fold_chained(
 /// The account, IAM path and name of a chained role's `role_arn`
 /// (`arn:aws:iam::<account>:role/<path><name>`), when it has that shape.
 fn same_account_role(role: &crate::config::ChainedRole) -> Option<(String, String, String)> {
-    let account = role.account_id()?.to_string();
+    let account = role.account_id();
+    if account.is_empty() {
+        return None;
+    }
     let resource = role.role_arn.split(':').nth(5)?.strip_prefix("role")?;
     let (path, name) = resource.rsplit_once('/')?;
-    Some((account, format!("{path}/"), name.to_string()))
+    Some((account.to_string(), format!("{path}/"), name.to_string()))
 }
 
 /// TOML for an `aws-sso` integration and its chained roles, ready to append

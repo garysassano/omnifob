@@ -340,7 +340,7 @@ pub async fn credentials(
     if use_cache {
         match store::get::<Credentials>(&key) {
             Ok(Some(cached)) if cached.is_fresh(Timestamp::now()) => {
-                return Ok(with_aws_account(config, profile, cached));
+                return Ok(cached);
             }
             Ok(_) => {}
             Err(e) => tracing::debug!("ignoring unreadable cached credentials: {e:#}"),
@@ -358,7 +358,7 @@ pub async fn credentials(
         && let Ok(Some(cached)) = store::get::<Credentials>(&key)
         && cached.is_fresh(Timestamp::now())
     {
-        return Ok(with_aws_account(config, profile, cached));
+        return Ok(cached);
     }
 
     let fresh = fetch(config, profile, ttl, !use_cache).await?;
@@ -370,7 +370,7 @@ pub async fn credentials(
         }
         _ => Some(Timestamp::now()),
     };
-    let fresh = Credentials { issued_at, ..fresh };
+    let fresh = with_aws_account(profile, Credentials { issued_at, ..fresh });
     // The cache holds credentials of the configured lifetime only: a `ttl`
     // request must not leave its shorter (or longer) ones for the next call.
     // New credentials without `ttl`, as `fob console` gets, replace it.
@@ -383,7 +383,7 @@ pub async fn credentials(
     {
         tracing::warn!("could not cache credentials: {e:#}");
     }
-    Ok(with_aws_account(config, profile, fresh))
+    Ok(fresh)
 }
 
 /// The lifetime omnifob asks for when it gets a profile's credentials, for
@@ -408,7 +408,7 @@ pub fn chosen_lifetime(config: &Config, profile: &Profile) -> Option<jiff::Signe
                 .unwrap_or(c.ttl),
         ),
         (Integration::AwsSso(c), Target::AwsChained { label, account_id }) => {
-            let role = c.chained_role(label, account_id.as_deref())?;
+            let role = c.chained_role(label, account_id)?;
             if role.mfa_serial.is_some() {
                 return None;
             }
@@ -454,7 +454,7 @@ pub fn via_role(config: &Config, profile: &Profile) -> Option<(String, String)> 
         &profile.target,
     ) {
         (Integration::AwsSso(c), Target::AwsChained { label, account_id }) => {
-            let role = c.chained_role(label, account_id.as_deref())?;
+            let role = c.chained_role(label, account_id)?;
             Some((role.via_account_id.clone(), role.via_role.clone()))
         }
         (Integration::AwsSso(c), Target::AwsCrossPartition { label, .. }) => {
@@ -510,53 +510,11 @@ pub fn capped_ttl(
     }
 }
 
-/// The account an AWS profile's credentials belong to, as the profile states
-/// it: the account of an Identity Center role and an IAM user's session, and
-/// the role ARN's account, recorded at discovery, for chained,
-/// cross-partition and IAM user roles. The profile's, not the current
-/// config's: credentials cached before a `role_arn` edit belong to the
-/// account the profile was synced with, and `fob sync` drops them along with
-/// the old profile. Only a chained or IAM user's role profile synced before
-/// omnifob recorded the account falls back to the config.
-fn aws_account_id<'a>(config: &'a Config, profile: &'a Profile) -> Option<&'a str> {
-    match &profile.target {
-        Target::Aws { account_id, .. }
-        | Target::AwsIamSession { account_id }
-        | Target::AwsLogin { account_id }
-        | Target::AwsCrossPartition { account_id, .. } => Some(account_id),
-        Target::AwsChained {
-            account_id: Some(account_id),
-            ..
-        }
-        | Target::AwsIamRole {
-            account_id: Some(account_id),
-            ..
-        }
-        | Target::AwsLoginRole {
-            account_id: Some(account_id),
-            ..
-        } => Some(account_id),
-        Target::AwsChained { label, .. } => match config.integration(&profile.integration) {
-            Ok(Integration::AwsSso(c)) => c.chained.get(label).and_then(|role| role.account_id()),
-            _ => None,
-        },
-        Target::AwsIamRole { label, .. } => match config.integration(&profile.integration) {
-            Ok(Integration::AwsIam(c)) => c.roles.get(label).and_then(|role| role.account_id()),
-            _ => None,
-        },
-        Target::AwsLoginRole { label, .. } => match config.integration(&profile.integration) {
-            Ok(Integration::AwsLogin(c)) => c.roles.get(label).and_then(|role| role.account_id()),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// Adds `AWS_ACCOUNT_ID` to an AWS profile's credentials. Done on the way
-/// out rather than by each provider, so credentials cached before omnifob
-/// exported it carry it too.
-fn with_aws_account(config: &Config, profile: &Profile, mut creds: Credentials) -> Credentials {
-    if let Some(account) = aws_account_id(config, profile) {
+/// Adds `AWS_ACCOUNT_ID` to an AWS profile's credentials before caching.
+fn with_aws_account(profile: &Profile, mut creds: Credentials) -> Credentials {
+    if profile.target.is_aws()
+        && let Some(account) = profile.target.account_id()
+    {
         creds
             .env
             .insert("AWS_ACCOUNT_ID".to_string(), account.to_string());
@@ -587,7 +545,7 @@ async fn fetch(
             aws::sso::chained_credentials(
                 &profile.integration,
                 c,
-                (label, account_id.as_deref()),
+                (label, account_id),
                 &profile.id,
                 ttl,
             )
@@ -698,7 +656,7 @@ fn aws_console_partition(
 ) -> anyhow::Result<Partition> {
     match (integration, target) {
         (Integration::AwsSso(c), Target::AwsChained { label, account_id }) => c
-            .chained_role(label, account_id.as_deref())
+            .chained_role(label, account_id)
             .with_context(|| {
                 format!("no chained role '{label}' in integration '{name}'; run `fob sync`")
             })?
@@ -1315,7 +1273,7 @@ mod tests {
                 label,
                 Target::AwsChained {
                     label: label.into(),
-                    account_id: None,
+                    account_id: "222222222222".into(),
                 },
             )
         };
@@ -1343,12 +1301,12 @@ mod tests {
             let target = if integration == "u" {
                 Target::AwsIamRole {
                     label: label.into(),
-                    account_id: None,
+                    account_id: "222222222222".into(),
                 }
             } else {
                 Target::AwsLoginRole {
                     label: label.into(),
-                    account_id: None,
+                    account_id: "222222222222".into(),
                 }
             };
             Profile::new(integration, "x", label, target)
@@ -1411,7 +1369,7 @@ mod tests {
                 "Deploy",
                 Target::AwsChained {
                     label: "ops".into(),
-                    account_id: Some(account.into()),
+                    account_id: account.into(),
                 },
             )
         };
@@ -1455,7 +1413,7 @@ mod tests {
         let user = config.integration("user").unwrap();
         let chained = |label: &str| Target::AwsChained {
             label: label.into(),
-            account_id: None,
+            account_id: "222222222222".into(),
         };
         let cases = [
             (
@@ -1479,7 +1437,7 @@ mod tests {
                 user,
                 Target::AwsIamRole {
                     label: "cn".into(),
-                    account_id: None,
+                    account_id: "333333333333".into(),
                 },
                 Partition::China,
             ),
@@ -1523,7 +1481,13 @@ mod tests {
         let profile = Profile::new("portal", "gov-audit", "Audit", target.clone());
         let portal = config.integration("portal").unwrap();
 
-        assert_eq!(aws_account_id(&config, &profile), Some("222222222222"));
+        assert_eq!(
+            with_aws_account(&profile, Credentials::default())
+                .env
+                .get("AWS_ACCOUNT_ID")
+                .map(String::as_str),
+            Some("222222222222")
+        );
         assert_eq!(
             aws_console_partition("portal", portal, &target).unwrap(),
             Partition::UsGov
@@ -1700,7 +1664,7 @@ mod tests {
             "Ops",
             Target::AwsChained {
                 label: "ops".into(),
-                account_id: None,
+                account_id: "222222222222".into(),
             },
         );
         let session = Profile::new(
@@ -1718,7 +1682,7 @@ mod tests {
                 "Admin",
                 Target::AwsIamRole {
                     label: label.into(),
-                    account_id: None,
+                    account_id: "222222222222".into(),
                 },
             )
         };

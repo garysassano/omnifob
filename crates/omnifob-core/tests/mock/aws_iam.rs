@@ -301,7 +301,7 @@ fn whole_config(name: &str) -> (Config, Profile, Profile) {
         "Deploy",
         Target::AwsIamRole {
             label: "prod".into(),
-            account_id: None,
+            account_id: "222222222222".into(),
         },
     );
     (config, session, role)

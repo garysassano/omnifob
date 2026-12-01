@@ -460,7 +460,7 @@ async fn roles_are_assumed_with_the_console_credentials_for_at_most_an_hour() {
         profiles[1].target,
         Target::AwsLoginRole {
             label: "prod".into(),
-            account_id: Some("222222222222".into())
+            account_id: "222222222222".into(),
         }
     );
     Mock::given(method("POST"))

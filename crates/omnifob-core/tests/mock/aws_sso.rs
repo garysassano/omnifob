@@ -860,10 +860,15 @@ async fn chained_roles_send_the_mfa_code_and_duration() {
     else {
         unreachable!()
     };
-    let creds =
-        aws::sso::chained_credentials("chain", &config, ("prod", None), "chain/prod/Deploy", None)
-            .await
-            .unwrap();
+    let creds = aws::sso::chained_credentials(
+        "chain",
+        &config,
+        ("prod", "222222222222"),
+        "chain/prod/Deploy",
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(creds.env["AWS_ACCESS_KEY_ID"], "ASIACHAINED");
     assert!(
         !creds.env.contains_key("AWS_REGION"),
@@ -873,7 +878,7 @@ async fn chained_roles_send_the_mfa_code_and_duration() {
     let err = aws::sso::chained_credentials(
         "chain",
         &config,
-        ("prod", None),
+        ("prod", "222222222222"),
         "chain/prod/Deploy",
         Some(jiff::SignedDuration::from_hours(2)),
     )
@@ -932,10 +937,15 @@ async fn an_agent_s_role_sessions_are_named_for_it_only_when_opted_in() {
         .expect(1)
         .mount_as_scoped(&server)
         .await;
-    let creds =
-        aws::sso::chained_credentials("chain", &config, ("prod", None), "chain/prod/Deploy", None)
-            .await
-            .unwrap();
+    let creds = aws::sso::chained_credentials(
+        "chain",
+        &config,
+        ("prod", "222222222222"),
+        "chain/prod/Deploy",
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(creds.env["AWS_ACCESS_KEY_ID"], "ASIAPLAIN");
     drop(unmarked);
 
@@ -955,15 +965,25 @@ async fn an_agent_s_role_sessions_are_named_for_it_only_when_opted_in() {
         .expect(1)
         .mount(&server)
         .await;
-    let creds =
-        aws::sso::chained_credentials("chain", &config, ("prod", None), "chain/prod/Deploy", None)
-            .await
-            .unwrap();
+    let creds = aws::sso::chained_credentials(
+        "chain",
+        &config,
+        ("prod", "222222222222"),
+        "chain/prod/Deploy",
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(creds.env["AWS_ACCESS_KEY_ID"], "ASIAAGENT");
-    let creds =
-        aws::sso::chained_credentials("chain", &config, ("named", None), "chain/named/Named", None)
-            .await
-            .unwrap();
+    let creds = aws::sso::chained_credentials(
+        "chain",
+        &config,
+        ("named", "222222222222"),
+        "chain/named/Named",
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(creds.env["AWS_ACCESS_KEY_ID"], "ASIAME");
 }
 
@@ -1011,7 +1031,7 @@ async fn a_chained_rule_assumes_the_role_in_its_profile_account() {
         "root",
         Target::AwsChained {
             label: "root".into(),
-            account_id: Some("333333333333".into()),
+            account_id: "333333333333".into(),
         },
     );
     let creds = providers::credentials(&config, &profile, true, None)
@@ -1068,7 +1088,7 @@ async fn credentials_carry_the_account_id() {
         "Deploy",
         Target::AwsChained {
             label: "prod".into(),
-            account_id: None,
+            account_id: "222222222222".into(),
         },
     );
 
@@ -1076,41 +1096,33 @@ async fn credentials_carry_the_account_id() {
         .await
         .unwrap();
     assert_eq!(creds.env["AWS_ACCOUNT_ID"], "111111111111");
-    // From the role ARN in the config when the synced profile lacks it.
     let creds = providers::credentials(&config, &chained, true, None)
         .await
         .unwrap();
     assert_eq!(creds.env["AWS_ACCESS_KEY_ID"], "ASIACHAINED");
     assert_eq!(creds.env["AWS_ACCOUNT_ID"], "222222222222");
+    // Cached credentials carry AWS_ACCOUNT_ID from when they were fetched.
+    let cached = providers::credentials(&config, &chained, true, None)
+        .await
+        .unwrap();
+    assert_eq!(cached.env["AWS_ACCESS_KEY_ID"], "ASIACHAINED");
+    assert_eq!(cached.env["AWS_ACCOUNT_ID"], "222222222222");
     // The profile's own account wins over a `role_arn` edited since the
-    // sync: cached credentials belong to the account it was synced with.
+    // sync: fetched credentials carry the account the profile was synced with.
     let synced = Profile::new(
         "acct",
         "prod",
         "Deploy",
         Target::AwsChained {
             label: "prod".into(),
-            account_id: Some("444444444444".into()),
+            account_id: "444444444444".into(),
         },
     );
-    let creds = providers::credentials(&config, &synced, true, None)
+    let creds = providers::credentials(&config, &synced, false, None)
         .await
         .unwrap();
     assert_eq!(creds.env["AWS_ACCESS_KEY_ID"], "ASIACHAINED");
     assert_eq!(creds.env["AWS_ACCOUNT_ID"], "444444444444");
-
-    // Credentials cached before omnifob exported the account get it too.
-    let mut cached = creds.clone();
-    cached.env.remove("AWS_ACCOUNT_ID");
-    cached
-        .env
-        .insert("AWS_ACCESS_KEY_ID".into(), "ASIACACHED".into());
-    store::set(&store::credentials_key(&chained.id), &cached).unwrap();
-    let creds = providers::credentials(&config, &chained, true, None)
-        .await
-        .unwrap();
-    assert_eq!(creds.env["AWS_ACCESS_KEY_ID"], "ASIACACHED");
-    assert_eq!(creds.env["AWS_ACCOUNT_ID"], "222222222222");
 }
 
 fn role_creds() -> omnifob_core::Credentials {
