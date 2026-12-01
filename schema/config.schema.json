@@ -652,6 +652,21 @@
       ],
       "type": "object"
     },
+    "GitHubSignIn": {
+      "description": "How a `github` integration signs in.",
+      "oneOf": [
+        {
+          "const": "token",
+          "description": "A pasted personal access token, or the device flow with `client_id`.",
+          "type": "string"
+        },
+        {
+          "const": "app",
+          "description": "A private GitHub App created on your account, whose user tokens\nlast eight hours and renew; it reaches only your account's\nrepositories.",
+          "type": "string"
+        }
+      ]
+    },
     "GitHubTokenKind": {
       "description": "The personal access token `fob login` asks for.",
       "oneOf": [
@@ -1187,6 +1202,14 @@
             "owner": {
               "description": "The account or organisation a fine-grained token is for; by default\nyour own account.",
               "type": "string"
+            },
+            "sign_in": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/GitHubSignIn"
+                }
+              ],
+              "description": "How `fob login` signs in: with a pasted token (the default), or\nthrough a private GitHub App of your own, which `fob login` creates\non your account the first time, with tokens that last eight hours\nand renew."
             },
             "token": {
               "allOf": [

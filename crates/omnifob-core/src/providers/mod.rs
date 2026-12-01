@@ -190,14 +190,16 @@ pub fn sign_in(name: &str, integration: &Integration) -> anyhow::Result<SignIn> 
                 SignIn::SignedOut
             }
         }
-        Integration::GitHub(_) => match (github::is_signed_in(name)?, github::expires_at(name)?) {
-            (false, _) => SignIn::SignedOut,
-            (true, Some(expires_at)) => SignIn::Session {
-                expires_at,
-                refreshable: false,
-            },
-            (true, None) => SignIn::Token,
-        },
+        Integration::GitHub(_) => {
+            match (github::is_signed_in(name)?, github::sign_in_ends(name)?) {
+                (false, _) => SignIn::SignedOut,
+                (true, Some((expires_at, refreshable))) => SignIn::Session {
+                    expires_at,
+                    refreshable,
+                },
+                (true, None) => SignIn::Token,
+            }
+        }
         Integration::Cloudflare(c) if c.uses_oauth() => {
             match cloudflare::oauth::sign_in_ends(name)? {
                 None => SignIn::SignedOut,
@@ -308,7 +310,7 @@ pub async fn credentials(
     if let (Integration::GitHub(c), Target::GitHub { .. }) =
         (config.integration(&profile.integration)?, &profile.target)
     {
-        return github::credentials(&profile.integration, c);
+        return github::credentials(&profile.integration, c).await;
     }
 
     let key = store::credentials_key(&profile.id);
@@ -1235,9 +1237,12 @@ pub fn rename_sign_in(old: &str, new: &str, integration: &Integration) -> anyhow
             &format!("token/{new}/secrets"),
         ),
         Integration::GitHub(_) => {
-            let pending = store::rename(&github::keys(old)[1], &github::keys(new)[1]);
-            let moved = store::rename(&github::keys(old)[0], &github::keys(new)[0])?;
-            pending?;
+            // The token first: what "kept the sign-in" means.
+            let mut moved = false;
+            for (i, (from, to)) in github::keys(old).iter().zip(github::keys(new)).enumerate() {
+                let renamed = store::rename(from, &to)?;
+                moved = moved || (renamed && i == 0);
+            }
             Ok(moved)
         }
         Integration::Command(_) => Ok(false),

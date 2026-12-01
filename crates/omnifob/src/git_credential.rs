@@ -59,7 +59,7 @@ pub(crate) enum Reply {
 
 /// Answers `get` for `request`. `agent_allows` says whether a coding agent
 /// may use a profile id, and is `None` when no agent runs this.
-pub(crate) fn answer(
+pub(crate) async fn answer(
     config: &Config,
     request: &Request,
     agent_allows: Option<&dyn Fn(&str) -> bool>,
@@ -86,7 +86,7 @@ pub(crate) fn answer(
     let Ok(Integration::GitHub(c)) = config.integration(&integration) else {
         unreachable!("choose_for_git picks GitHub integrations");
     };
-    Ok(match github::git_token(&integration, c) {
+    Ok(match github::git_token(&integration, c).await {
         Ok(password) => Reply::Credential {
             username: login,
             password,
@@ -99,7 +99,7 @@ impl App {
     /// `fob git-credential <operation>`: only `get` answers; `store` and
     /// `erase` are read and ignored, since tokens come only from `fob login`
     /// and a refused request does not prove the token bad.
-    pub(crate) fn git_credential(&self, operation: &str) -> anyhow::Result<ExitCode> {
+    pub(crate) async fn git_credential(&self, operation: &str) -> anyhow::Result<ExitCode> {
         let request = parse_request(std::io::stdin().lock())?;
         if operation != "get" {
             return Ok(ExitCode::SUCCESS);
@@ -107,7 +107,7 @@ impl App {
         let allows = |id: &str| self.config.agent.allows(id);
         let agent_allows: Option<&dyn Fn(&str) -> bool> =
             crate::agent::active().then_some(&allows as &dyn Fn(&str) -> bool);
-        let reply = answer(&self.config, &request, agent_allows)?;
+        let reply = answer(&self.config, &request, agent_allows).await?;
         let mut out = std::io::stdout().lock();
         match reply {
             Reply::Pass => {}
@@ -145,8 +145,8 @@ mod tests {
         assert_eq!(parse_request("".as_bytes()).unwrap(), Request::default());
     }
 
-    #[test]
-    fn other_hosts_and_protocols_pass_to_the_next_helper() {
+    #[tokio::test]
+    async fn other_hosts_and_protocols_pass_to_the_next_helper() {
         let config =
             Config::parse("[integrations.gh]\ntype = \"github\"\nlogin = \"octocat\"\n").unwrap();
         for (protocol, host) in [
@@ -160,7 +160,7 @@ mod tests {
                 username: Some("octocat".into()),
             };
             assert_eq!(
-                answer(&config, &request, None).unwrap(),
+                answer(&config, &request, None).await.unwrap(),
                 Reply::Pass,
                 "{protocol}://{host}"
             );

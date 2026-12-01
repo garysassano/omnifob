@@ -5,7 +5,7 @@ use std::io::Read;
 use anyhow::{Context, bail};
 use dialoguer::console::Term;
 use omnifob_core::config::CloudflareTokenType;
-use omnifob_core::config::GitHubTokenKind;
+use omnifob_core::config::{GitHubSignIn, GitHubTokenKind};
 use omnifob_core::history::{self, History};
 use omnifob_core::providers::{self, aws, azure, cloudflare, gcp, github, token};
 use omnifob_core::{Error, Integration};
@@ -351,6 +351,42 @@ impl App {
                 };
                 let arn = aws::iam::login(name, config, &key_id, &secret).await?;
                 eprintln!("fob: the access key belongs to {arn}; it stays in the keychain");
+            }
+            Integration::GitHub(config) if config.sign_in == GitHubSignIn::App => {
+                if token_stdin || from_clipboard {
+                    bail!(
+                        "'{name}' signs in through its GitHub App in the browser; it takes no token"
+                    );
+                }
+                if !github::app::has_app(name)? {
+                    eprintln!(
+                        "fob: '{name}' signs in through a private GitHub App of your own; fob creates it on your account first"
+                    );
+                }
+                let open = |url: &str| {
+                    eprintln!("     {url}");
+                    if !no_browser && let Err(e) = crate::browser::open(&self.config, name, url) {
+                        eprintln!("fob: could not open a browser ({e}); open the URL above");
+                    }
+                };
+                let account = github::app::login(name, config, |step| match step {
+                    github::app::Step::Create(url) => {
+                        eprintln!("fob: check the app's details on GitHub and click Create GitHub App:");
+                        open(url);
+                    }
+                    github::app::Step::Authorize(url) => {
+                        eprintln!("fob: approve the sign-in through the app:");
+                        open(url);
+                    }
+                    github::app::Step::Install(url) => {
+                        eprintln!(
+                            "fob: install the app on your account and choose its repositories; fob waits until it is installed:"
+                        );
+                        open(url);
+                    }
+                })
+                .await?;
+                eprintln!("fob: the token acts as {}", account.describe());
             }
             Integration::GitHub(config)
                 if !token_stdin && !from_clipboard && github::client_id(config).is_some() =>

@@ -1,0 +1,473 @@
+//! Signing in through a private GitHub App of the user's own
+//! (`sign_in = "app"`).
+//!
+//! GitHub's only user tokens that expire, and renew without a person, are a
+//! GitHub App's: eight hours, renewed with a refresh token that lasts six
+//! months and is replaced on every use. Rather than one app for everyone,
+//! whose owner would stand between every user and GitHub, `fob login`
+//! creates one per user from a manifest: a page fob serves on 127.0.0.1
+//! posts it to GitHub, the user clicks Create, and GitHub sends a code back
+//! that fob exchanges for the app's client ID and secret. The app is
+//! private, so it can be installed only on the user's own account, and
+//! reaches that account's repositories and nothing else.
+//!
+//! The sign-in is GitHub's web flow with PKCE, redirected to a fixed port
+//! on 127.0.0.1 registered with the app when it was created. Exchanging the
+//! code and renewing the token need the client secret, which stays in the
+//! keychain: it belongs to the user's own app.
+
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+
+use super::{
+    Account, FINE_GRAINED_PERMISSIONS, Refresh, Stored, api_base, keep_token, request, stored,
+    web_base,
+};
+use crate::config::GitHubConfig;
+use crate::oauth::{Loopback, Pkce, percent_encode};
+use crate::{Error, Result, store};
+
+/// The keychain key of the app fob created for an integration.
+pub fn app_key(integration: &str) -> String {
+    format!("github/{integration}/app")
+}
+
+/// The app fob created. Not `Debug`: it holds the client secret.
+#[derive(Serialize, Deserialize)]
+struct App {
+    id: u64,
+    slug: String,
+    client_id: String,
+    client_secret: String,
+    /// The port of the callback URL registered with the app.
+    port: u16,
+}
+
+/// What the person does in the browser, in order; each comes with the URL
+/// to open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step<'a> {
+    /// Check the app's details and click Create GitHub App.
+    Create(&'a str),
+    /// Approve the sign-in through the app.
+    Authorize(&'a str),
+    /// Install the app on the account, choosing its repositories.
+    Install(&'a str),
+}
+
+/// Whether fob created an app for `integration`.
+pub fn has_app(integration: &str) -> anyhow::Result<bool> {
+    Ok(store::get::<App>(&app_key(integration))?.is_some())
+}
+
+/// Signs `integration` in through its app, creating the app first when
+/// there is none and asking for it to be installed when it is not yet.
+/// `open` is told each step and its URL.
+pub async fn login(
+    integration: &str,
+    config: &GitHubConfig,
+    mut open: impl FnMut(Step<'_>),
+) -> anyhow::Result<Account> {
+    let app = match store::get::<App>(&app_key(integration))? {
+        Some(app) => app,
+        None => create(integration, config, &mut open).await?,
+    };
+    let account = authorize(integration, config, &app, &mut open).await?;
+    ensure_installed(integration, config, &app, &mut open).await?;
+    Ok(account)
+}
+
+/// The app's name: unique on GitHub, which every app name must be, and at
+/// most 34 characters.
+fn app_name(integration: &str) -> anyhow::Result<String> {
+    let suffix: String = crate::oauth::random_string(12)?
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .take(6)
+        .collect();
+    let middle: String = integration
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(34 - "fob--".len() - suffix.len())
+        .collect();
+    Ok(format!("fob-{middle}-{suffix}"))
+}
+
+/// The manifest of the app fob creates: private, no webhook, and the
+/// repository permissions a fine-grained token gets.
+fn manifest(name: &str, port: u16) -> serde_json::Value {
+    let permissions: serde_json::Map<String, serde_json::Value> = FINE_GRAINED_PERMISSIONS
+        .iter()
+        .map(|(permission, level)| (permission.to_string(), (*level).into()))
+        .collect();
+    serde_json::json!({
+        "name": name,
+        "url": "https://github.com/garysassano/omnifob",
+        "description": "Signs fob (omnifob) in for gh and git, with tokens that last eight hours. Private to your account.",
+        "redirect_url": format!("http://127.0.0.1:{port}/created"),
+        "callback_urls": [format!("http://127.0.0.1:{port}/callback")],
+        "public": false,
+        "default_permissions": permissions,
+        "default_events": [],
+        "request_oauth_on_install": false,
+    })
+}
+
+/// The page that sends the browser to GitHub with the manifest, which
+/// GitHub takes only in a form post.
+fn manifest_page(action: &str, manifest: &str) -> String {
+    let action = crate::oauth::escape_html(action);
+    let manifest = crate::oauth::escape_html(manifest);
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Create your GitHub App · fob</title>
+<style>:root {{ color-scheme: light dark; }} body {{ font: 16px/1.5 system-ui, sans-serif; max-width: 440px; margin: 15vh auto; padding: 0 16px; }}</style></head>
+<body onload="document.forms[0].submit()">
+<form method="post" action="{action}">
+<input type="hidden" name="manifest" value="{manifest}">
+<p>Sending you to GitHub to create the private app fob signs in through.</p>
+<button type="submit">Continue to GitHub</button>
+</form>
+</body>
+</html>
+"#
+    )
+}
+
+/// Creates the app from its manifest and keeps its credentials.
+async fn create(
+    integration: &str,
+    config: &GitHubConfig,
+    open: &mut impl FnMut(Step<'_>),
+) -> anyhow::Result<App> {
+    let loopback = Loopback::bind(0)?;
+    let port = loopback.port();
+    let state = crate::oauth::random_string(16)?;
+    let name = app_name(integration)?;
+    let action = format!("{}/settings/apps/new?state={state}", web_base());
+    let page = manifest_page(&action, &manifest(&name, port).to_string());
+    let loopback = loopback.serve_page("/", page);
+    open(Step::Create(&format!("http://127.0.0.1:{port}/")));
+    let code = loopback.code("/created", &state, "GitHub").await?;
+
+    #[derive(Deserialize)]
+    struct Created {
+        id: u64,
+        slug: String,
+        client_id: String,
+        client_secret: String,
+        #[serde(default)]
+        owner: Option<Owner>,
+    }
+    #[derive(Deserialize)]
+    struct Owner {
+        login: String,
+    }
+    let url = format!(
+        "{}/app-manifests/{}/conversions",
+        api_base(),
+        percent_encode(&code)
+    );
+    let response = crate::http::client()
+        .post(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("could not reach GitHub: {}", e.without_url()))?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("GitHub answered {status} when fob asked for the new app's credentials");
+    }
+    let created: Created = response
+        .json()
+        .await
+        .context("reading the new app's credentials")?;
+    if let (Some(expected), Some(owner)) = (&config.login, &created.owner)
+        && !expected.eq_ignore_ascii_case(&owner.login)
+    {
+        bail!(
+            "the app was created on {}'s account, but '{integration}' signs in as {expected}; delete it in that account's settings (Developer settings > GitHub Apps), sign in to GitHub as {expected}, and run `fob login {integration}` again",
+            owner.login
+        );
+    }
+    let app = App {
+        id: created.id,
+        slug: created.slug,
+        client_id: created.client_id,
+        client_secret: created.client_secret,
+        port,
+    };
+    store::set(&app_key(integration), &app)?;
+    Ok(app)
+}
+
+/// What GitHub's token endpoint answered.
+#[derive(Deserialize)]
+struct Tokens {
+    #[serde(default)]
+    access_token: Option<String>,
+    #[serde(default)]
+    expires_in: Option<i64>,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    refresh_token_expires_in: Option<i64>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
+/// `seconds` from now.
+fn from_now(seconds: Option<i64>) -> Option<jiff::Timestamp> {
+    jiff::Timestamp::now()
+        .saturating_add(jiff::SignedDuration::from_secs(seconds?))
+        .ok()
+}
+
+/// Asks GitHub's token endpoint for tokens with the app's credentials and
+/// `params`; returns the token, its expiry and the refresh token. An app
+/// whose credentials GitHub no longer accepts is forgotten.
+async fn exchange(
+    integration: &str,
+    app: &App,
+    params: &[(&str, &str)],
+) -> anyhow::Result<(String, Option<jiff::Timestamp>, Option<Refresh>)> {
+    let mut form = vec![
+        ("client_id", app.client_id.as_str()),
+        ("client_secret", app.client_secret.as_str()),
+    ];
+    form.extend_from_slice(params);
+    let tokens: Tokens = crate::http::client()
+        .post(format!("{}/login/oauth/access_token", web_base()))
+        .header("Accept", "application/json")
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("could not reach GitHub: {}", e.without_url()))?
+        .error_for_status()
+        .map_err(|e| anyhow::anyhow!("GitHub refused the token request: {}", e.without_url()))?
+        .json()
+        .await
+        .context("reading GitHub's answer to the token request")?;
+    if let Some(error) = &tokens.error {
+        let detail = match &tokens.error_description {
+            Some(d) => format!("{d} ({error})"),
+            None => error.clone(),
+        };
+        if error == "incorrect_client_credentials" {
+            store::delete(&app_key(integration))?;
+            bail!(
+                "GitHub no longer accepts the credentials of the app fob created for '{integration}' (deleted, or its secret reset); run `fob login {integration}` to create a new one"
+            );
+        }
+        bail!("GitHub refused the token request: {detail}");
+    }
+    let token = tokens
+        .access_token
+        .filter(|t| !t.is_empty())
+        .context("GitHub answered without a token")?;
+    let refresh = tokens.refresh_token.map(|token| Refresh {
+        token,
+        expires_at: from_now(tokens.refresh_token_expires_in),
+    });
+    Ok((token, from_now(tokens.expires_in), refresh))
+}
+
+/// GitHub's web flow with PKCE through the app; keeps the tokens.
+async fn authorize(
+    integration: &str,
+    config: &GitHubConfig,
+    app: &App,
+    open: &mut impl FnMut(Step<'_>),
+) -> anyhow::Result<Account> {
+    let pkce = Pkce::new()?;
+    let loopback = Loopback::bind(app.port).with_context(|| {
+        format!(
+            "the app's callback is on port {}, registered when fob created it",
+            app.port
+        )
+    })?;
+    let redirect = format!("http://127.0.0.1:{}/callback", app.port);
+    let mut url = format!(
+        "{}/login/oauth/authorize?client_id={}&redirect_uri={}&state={}&code_challenge={}&code_challenge_method=S256",
+        web_base(),
+        percent_encode(&app.client_id),
+        percent_encode(&redirect),
+        percent_encode(&pkce.state),
+        percent_encode(&pkce.challenge)
+    );
+    if let Some(login) = &config.login {
+        url.push_str(&format!("&login={}", percent_encode(login)));
+    }
+    open(Step::Authorize(&url));
+    let code = loopback.code("/callback", &pkce.state, "GitHub").await?;
+    let (token, expires_at, refresh) = exchange(
+        integration,
+        app,
+        &[
+            ("code", code.as_str()),
+            ("redirect_uri", redirect.as_str()),
+            ("code_verifier", pkce.verifier.as_str()),
+        ],
+    )
+    .await?;
+    keep_token(
+        integration,
+        config,
+        &token,
+        refresh.map(|r| (expires_at, r)),
+    )
+    .await
+}
+
+/// How often fob looks whether the app has been installed, and for how
+/// long.
+const INSTALL_POLL: Duration = Duration::from_secs(3);
+const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Opens the app's installation page unless the app is installed where the
+/// signed-in account can see it, then waits until it is.
+async fn ensure_installed(
+    integration: &str,
+    config: &GitHubConfig,
+    app: &App,
+    open: &mut impl FnMut(Step<'_>),
+) -> anyhow::Result<()> {
+    let installed = || async {
+        let token = stored(integration, config)?.token;
+        is_installed(&token, app.id).await
+    };
+    if installed().await? {
+        return Ok(());
+    }
+    open(Step::Install(&format!(
+        "{}/apps/{}/installations/new",
+        web_base(),
+        percent_encode(&app.slug)
+    )));
+    let deadline = std::time::Instant::now() + INSTALL_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        tokio::time::sleep(INSTALL_POLL).await;
+        if installed().await? {
+            return Ok(());
+        }
+    }
+    bail!(
+        "the app was not installed within 10 minutes; install it from https://github.com/apps/{}, and gh and git reach the repositories you choose",
+        app.slug
+    )
+}
+
+/// Whether the app `app_id` is installed where the token's account sees it
+/// (`GET /user/installations`).
+async fn is_installed(token: &str, app_id: u64) -> anyhow::Result<bool> {
+    #[derive(Deserialize)]
+    struct Installations {
+        installations: Vec<Installation>,
+    }
+    #[derive(Deserialize)]
+    struct Installation {
+        app_id: u64,
+    }
+    let url = format!("{}/user/installations?per_page=100", api_base());
+    let response = request(&url, token)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("could not reach GitHub: {}", e.without_url()))?;
+    let status = response.status();
+    if !status.is_success() {
+        bail!("GitHub answered {status} when fob looked for the app's installation");
+    }
+    let found: Installations = response
+        .json()
+        .await
+        .context("reading the app's installations")?;
+    Ok(found.installations.iter().any(|i| i.app_id == app_id))
+}
+
+/// Renews the token of a GitHub App sign-in with its refresh token, under a
+/// lock so two processes do not spend the same refresh token; another one
+/// that renewed meanwhile wins.
+pub(super) async fn renew(integration: &str, config: &GitHubConfig) -> Result<Stored> {
+    let _lock = store::lock(&format!("github-{integration}"), Duration::from_secs(30)).await?;
+    let current = stored(integration, config)?;
+    if !super::due(&current) {
+        return Ok(current);
+    }
+    let Some(app) = store::get::<App>(&app_key(integration))? else {
+        return Err(Error::needs_login(
+            integration,
+            format!("the app fob created for '{integration}' is gone"),
+        ));
+    };
+    let refresh = current.refresh_token.clone().unwrap_or_default();
+    let renewed = exchange(
+        integration,
+        &app,
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+        ],
+    )
+    .await;
+    let (token, expires_at, refresh) = match renewed {
+        Ok(renewed) => renewed,
+        Err(e) => {
+            return Err(Error::needs_login(
+                integration,
+                format!("GitHub would not renew the sign-in: {e:#}"),
+            ));
+        }
+    };
+    keep_token(
+        integration,
+        config,
+        &token,
+        refresh.map(|r| (expires_at, r)),
+    )
+    .await?;
+    stored(integration, config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn app_names_are_short_and_unique() {
+        let name = app_name("client").unwrap();
+        assert!(name.starts_with("fob-client-"), "{name}");
+        assert_eq!(name.len(), "fob-client-".len() + 6, "{name}");
+        assert_ne!(name, app_name("client").unwrap());
+        let long = app_name(&"a.b".repeat(30)).unwrap();
+        assert!(long.len() <= 34, "{long}");
+        assert!(long.starts_with("fob-a-b"), "{long}");
+    }
+
+    #[test]
+    fn the_manifest_asks_for_a_private_app_without_webhooks() {
+        let m = manifest("fob-me-abc123", 51234);
+        assert_eq!(m["public"], false);
+        assert_eq!(m["redirect_url"], "http://127.0.0.1:51234/created");
+        assert_eq!(m["callback_urls"][0], "http://127.0.0.1:51234/callback");
+        assert_eq!(m["default_permissions"]["contents"], "write");
+        assert_eq!(m["default_permissions"]["metadata"], "read");
+        assert!(m["default_permissions"].get("workflows").is_none());
+        assert!(m.get("hook_attributes").is_none());
+        let page = manifest_page(
+            "https://github.com/settings/apps/new?state=s",
+            &m.to_string(),
+        );
+        assert!(
+            page.contains(r#"action="https://github.com/settings/apps/new?state=s""#),
+            "{page}"
+        );
+        assert!(page.contains("&quot;public&quot;:false"), "{page}");
+    }
+}

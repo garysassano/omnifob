@@ -12,6 +12,12 @@ pub struct GitHubConfig {
     /// the token belongs to.
     #[serde(default)]
     pub login: Option<String>,
+    /// How `fob login` signs in: with a pasted token (the default), or
+    /// through a private GitHub App of your own, which `fob login` creates
+    /// on your account the first time, with tokens that last eight hours
+    /// and renew.
+    #[serde(default)]
+    pub sign_in: GitHubSignIn,
     /// The kind of token `fob login` asks you to create when it signs in
     /// without an OAuth app: fine-grained (the default) or classic.
     #[serde(default)]
@@ -28,6 +34,20 @@ pub struct GitHubConfig {
     /// consoles open in; by default the system's.
     #[serde(default)]
     pub browser: Option<String>,
+}
+
+/// How a `github` integration signs in.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum GitHubSignIn {
+    /// A pasted personal access token, or the device flow with `client_id`.
+    #[default]
+    Token,
+    /// A private GitHub App created on your account, whose user tokens
+    /// last eight hours and renew; it reaches only your account's
+    /// repositories.
+    App,
 }
 
 /// The personal access token `fob login` asks for.
@@ -57,6 +77,19 @@ impl GitHubConfig {
                     "owner applies to fine-grained tokens; a classic token reaches every owner"
                         .to_string(),
                 );
+            }
+        }
+        if self.sign_in == GitHubSignIn::App {
+            for (set, key) in [
+                (self.client_id.is_some(), "client_id"),
+                (self.owner.is_some(), "owner"),
+                (self.token != GitHubTokenKind::default(), "token"),
+            ] {
+                if set {
+                    return Err(format!(
+                        "{key} belongs to sign_in = \"token\"; sign_in = \"app\" signs in through the app fob creates"
+                    ));
+                }
             }
         }
         if let Some(id) = &self.client_id
@@ -114,6 +147,12 @@ mod tests {
         assert!(github("client_id = \"Ov23liAbC.d_e-1\"").is_ok());
         assert!(github("owner = \"acme\"\ntoken = \"fine-grained\"").is_ok());
         assert!(github("token = \"classic\"").is_ok());
+        assert!(github("sign_in = \"app\"").is_ok());
+        let error = github("sign_in = \"app\"\nowner = \"acme\"").unwrap_err();
+        assert!(
+            error.contains("owner belongs to sign_in = \"token\""),
+            "{error}"
+        );
         let error = github("owner = \"acme\"\ntoken = \"classic\"").unwrap_err();
         assert!(
             error.contains("owner applies to fine-grained tokens"),
