@@ -31,7 +31,13 @@ pub enum DefaultConsole {
 /// before. A `$BROWSER` naming a browser, which the opener honours, means
 /// someone chose it on purpose, so it is left to the opener.
 pub fn default_console() -> DefaultConsole {
-    if std::env::var("BROWSER").is_ok_and(|b| chooses_browser(&b)) {
+    // Only Linux's xdg-open honours `$BROWSER`; macOS (`open`), Windows
+    // (`ShellExecuteW`) and WSL (`powershell.exe`) ignore it, and editors like
+    // VS Code Remote-WSL set `$BROWSER` in integrated terminals.
+    if cfg!(target_os = "linux")
+        && !crate::platform::is_wsl()
+        && std::env::var("BROWSER").is_ok_and(|b| chooses_browser(&b))
+    {
         return DefaultConsole::Shared { hint: None };
     }
     let Some(kind) = detect() else {
@@ -96,14 +102,15 @@ fn detect() -> Option<BrowserType> {
         let plist = home.join(
             "Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist",
         );
-        let json = output(Command::new("plutil").args([
+        // `xml1` handles `<data>` and `<date>` entries that `plutil -convert json` rejects.
+        let xml = output(Command::new("plutil").args([
             "-convert".as_ref(),
-            "json".as_ref(),
+            "xml1".as_ref(),
             "-o".as_ref(),
             "-".as_ref(),
             plist.as_os_str(),
         ]))?;
-        from_bundle_id(&launch_services_handler(&json)?)
+        from_bundle_id(&launch_services_handler(&xml)?)
     } else if cfg!(windows) {
         from_prog_id(&registry_prog_id(&output(&mut reg_query(Command::new(
             "reg",
@@ -179,6 +186,8 @@ fn from_prog_id(id: &str) -> Option<BrowserType> {
         "bravehtml" => BrowserType::Brave,
         "vivaldihtm" => BrowserType::Vivaldi,
         "chromiumhtm" => BrowserType::Chromium,
+        "thoriumhtm" => BrowserType::Thorium,
+        "heliumhtm" => BrowserType::Helium,
         "firefoxurl" => BrowserType::Firefox,
         _ => return None,
     })
@@ -197,6 +206,8 @@ fn from_desktop_id(id: &str) -> Option<BrowserType> {
         "chromium" | "chromium-browser" | "org.chromium.chromium" | "chromium_chromium" => {
             BrowserType::Chromium
         }
+        "thorium-browser" => BrowserType::Thorium,
+        "helium" | "helium-browser" => BrowserType::Helium,
         "firefox" | "firefox-esr" | "org.mozilla.firefox" | "firefox_firefox" => {
             BrowserType::Firefox
         }
@@ -209,19 +220,98 @@ fn from_desktop_id(id: &str) -> Option<BrowserType> {
 }
 
 /// The bundle id of the `https` handler (else the `http` one) in the
-/// LaunchServices preferences, converted to JSON. macOS writes no entry
-/// while Safari is the default, so its absence means Safari.
-fn launch_services_handler(json: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(json).ok()?;
-    let handlers = value.get("LSHandlers")?.as_array()?;
-    let handler = |scheme: &str| {
-        handlers.iter().find_map(|h| {
-            (h.get("LSHandlerURLScheme")?.as_str()? == scheme)
-                .then(|| h.get("LSHandlerRoleAll")?.as_str().map(str::to_string))
-                .flatten()
-        })
-    };
-    handler("https").or_else(|| handler("http"))
+/// LaunchServices preferences XML plist (`plutil -convert xml1 -o -`).
+/// macOS writes no entry while Safari is the default, so its absence means
+/// Safari.
+fn launch_services_handler(xml: &str) -> Option<String> {
+    let (_, after_key) = xml.split_once("<key>LSHandlers</key>")?;
+    let (_, after_array) = after_key.split_once("<array>")?;
+    let (array, _) = after_array.split_once("</array>")?;
+    let mut https = None;
+    let mut http = None;
+    let mut rest = array;
+    while let Some((_, after_dict)) = rest.split_once("<dict>") {
+        // Track nesting because handler dicts contain nested `<dict>` elements
+        // such as `LSHandlerPreferredVersions`.
+        let mut depth = 1usize;
+        let mut cursor = after_dict;
+        let mut end_offset = 0usize;
+        while depth > 0 {
+            let next_open = cursor.find("<dict>");
+            let next_close = cursor.find("</dict>")?;
+            if let Some(open) = next_open
+                && open < next_close
+            {
+                depth += 1;
+                let step = open + "<dict>".len();
+                end_offset += step;
+                cursor = &cursor[step..];
+            } else {
+                depth -= 1;
+                if depth == 0 {
+                    end_offset += next_close;
+                } else {
+                    let step = next_close + "</dict>".len();
+                    end_offset += step;
+                    cursor = &cursor[step..];
+                }
+            }
+        }
+        let dict = &after_dict[..end_offset];
+        rest = &after_dict[end_offset + "</dict>".len()..];
+        if let (Some(scheme), Some(role)) = (
+            plist_string_value(dict, "LSHandlerURLScheme"),
+            plist_string_value(dict, "LSHandlerRoleAll"),
+        ) {
+            if scheme == "https" && https.is_none() {
+                https = Some(role);
+            } else if scheme == "http" && http.is_none() {
+                http = Some(role);
+            }
+        }
+    }
+    https.or(http)
+}
+
+/// Extracts `<string>VALUE</string>` immediately following `<key>NAME</key>`
+/// at top level inside a plist `<dict>` body (ignoring nested `<dict>` keys).
+fn plist_string_value(dict: &str, name: &str) -> Option<String> {
+    let needle = format!("<key>{name}</key>");
+    let mut depth = 0usize;
+    let mut cursor = dict;
+    while !cursor.is_empty() {
+        let next_open = cursor.find("<dict>");
+        let next_close = cursor.find("</dict>");
+        let next_key = (depth == 0).then(|| cursor.find(&needle)).flatten();
+        let earliest = [
+            next_open.map(|i| (i, 0u8)),
+            next_close.map(|i| (i, 1u8)),
+            next_key.map(|i| (i, 2u8)),
+        ]
+        .into_iter()
+        .flatten()
+        .min_by_key(|(i, _)| *i)?;
+        match earliest {
+            (i, 0) => {
+                depth += 1;
+                cursor = &cursor[i + "<dict>".len()..];
+            }
+            (i, 1) => {
+                depth = depth.saturating_sub(1);
+                cursor = &cursor[i + "</dict>".len()..];
+            }
+            (i, _) => {
+                let after = cursor[i + needle.len()..].trim_start();
+                let value = after
+                    .strip_prefix("<string>")?
+                    .split_once("</string>")?
+                    .0
+                    .trim();
+                return (!value.is_empty()).then(|| value.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// The browser a macOS bundle id belongs to.
@@ -232,6 +322,8 @@ fn from_bundle_id(id: &str) -> Option<BrowserType> {
         "com.brave.browser" => BrowserType::Brave,
         "com.vivaldi.vivaldi" => BrowserType::Vivaldi,
         "org.chromium.chromium" => BrowserType::Chromium,
+        "org.chromium.thorium" => BrowserType::Thorium,
+        "net.imput.helium" => BrowserType::Helium,
         "org.mozilla.firefox" | "org.mozilla.firefoxdeveloperedition" | "org.mozilla.nightly" => {
             BrowserType::Firefox
         }
@@ -331,18 +423,32 @@ fn default_profiles(
     root: &Path,
     absolute: impl Fn(&str) -> Option<PathBuf>,
 ) -> Vec<PathBuf> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SectionKind {
+        Install,
+        Profile,
+        Other,
+    }
     struct Section {
-        install: bool,
+        kind: SectionKind,
         path: Option<String>,
         relative: bool,
         default: bool,
     }
+    let ini = ini.strip_prefix('\u{feff}').unwrap_or(ini);
     let mut sections: Vec<Section> = Vec::new();
     for line in ini.lines() {
         let line = line.trim();
         if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            let kind = if name.starts_with("Install") {
+                SectionKind::Install
+            } else if name.starts_with("Profile") {
+                SectionKind::Profile
+            } else {
+                SectionKind::Other
+            };
             sections.push(Section {
-                install: name.starts_with("Install"),
+                kind,
                 path: None,
                 relative: true,
                 default: false,
@@ -354,10 +460,14 @@ fn default_profiles(
             continue;
         };
         match (key.trim(), value.trim()) {
-            ("Path", path) if !section.install => section.path = Some(path.to_string()),
-            ("Default", path) if section.install => section.path = Some(path.to_string()),
+            ("Path", path) if section.kind == SectionKind::Profile => {
+                section.path = Some(path.to_string())
+            }
+            ("Default", path) if section.kind == SectionKind::Install => {
+                section.path = Some(path.to_string())
+            }
             ("IsRelative", relative) => section.relative = relative != "0",
-            ("Default", "1") => section.default = true,
+            ("Default", "1") if section.kind == SectionKind::Profile => section.default = true,
             _ => {}
         }
     }
@@ -373,30 +483,35 @@ fn default_profiles(
     };
     let profiles = sections
         .iter()
-        .filter(|s| !s.install)
+        .filter(|s| s.kind == SectionKind::Profile)
         .filter_map(|s| Some((s.path.as_deref()?, s.relative, s.default)));
-    let installs: Vec<PathBuf> = sections
+    let declared_installs: Vec<&str> = sections
         .iter()
-        .filter(|s| s.install)
-        .filter_map(|s| {
-            let path = s.path.as_deref()?;
-            let relative = profiles
-                .clone()
-                .find(|(p, _, _)| *p == path)
-                .map_or_else(|| !looks_absolute(path), |(_, relative, _)| relative);
-            resolve(path, relative)
-        })
+        .filter(|s| s.kind == SectionKind::Install)
+        .filter_map(|s| s.path.as_deref())
         .collect();
-    if !installs.is_empty() {
-        return installs;
+    if !declared_installs.is_empty() {
+        return declared_installs
+            .into_iter()
+            .filter_map(|path| {
+                let relative = profiles
+                    .clone()
+                    .find(|(p, _, _)| *p == path)
+                    .map_or_else(|| !looks_absolute(path), |(_, relative, _)| relative);
+                resolve(path, relative)
+            })
+            .collect();
     }
-    let marked: Vec<PathBuf> = profiles
+    let declared_marked: Vec<(&str, bool)> = profiles
         .clone()
         .filter(|(_, _, default)| *default)
-        .filter_map(|(path, relative, _)| resolve(path, relative))
+        .map(|(path, relative, _)| (path, relative))
         .collect();
-    if !marked.is_empty() {
-        return marked;
+    if !declared_marked.is_empty() {
+        return declared_marked
+            .into_iter()
+            .filter_map(|(path, relative)| resolve(path, relative))
+            .collect();
     }
     profiles
         .filter_map(|(path, relative, _)| resolve(path, relative))
@@ -507,20 +622,42 @@ mod tests {
 
     #[test]
     fn macos_names_the_default_by_bundle_id() {
-        let json = r#"{"LSHandlers":[
-            {"LSHandlerContentType":"public.html","LSHandlerRoleAll":"com.apple.safari"},
-            {"LSHandlerURLScheme":"http","LSHandlerRoleAll":"com.google.chrome"},
-            {"LSHandlerURLScheme":"https","LSHandlerRoleAll":"org.mozilla.firefox","LSHandlerPreferredVersions":{"LSHandlerRoleAll":"-"}}
-        ]}"#;
-        let id = launch_services_handler(json).unwrap();
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>LSHandlers</key>
+  <array>
+    <dict>
+      <key>LSHandlerContentType</key><string>public.html</string>
+      <key>LSHandlerRoleAll</key><string>com.apple.safari</string>
+      <key>LSHandlerData</key><data>AAAA</data>
+      <key>LSHandlerDate</key><date>2026-01-01T00:00:00Z</date>
+    </dict>
+    <dict>
+      <key>LSHandlerURLScheme</key><string>http</string>
+      <key>LSHandlerRoleAll</key><string>com.google.chrome</string>
+    </dict>
+    <dict>
+      <key>LSHandlerURLScheme</key><string>https</string>
+      <key>LSHandlerPreferredVersions</key>
+      <dict><key>LSHandlerRoleAll</key><string>-</string></dict>
+      <key>LSHandlerRoleAll</key><string>org.mozilla.firefox</string>
+    </dict>
+  </array>
+</dict></plist>"#;
+        let id = launch_services_handler(xml).unwrap();
         assert_eq!(from_bundle_id(&id), Some(BrowserType::Firefox));
-        let http_only = r#"{"LSHandlers":[{"LSHandlerURLScheme":"http","LSHandlerRoleAll":"com.google.Chrome"}]}"#;
+        let http_only = r#"<plist><dict><key>LSHandlers</key><array><dict><key>LSHandlerURLScheme</key><string>http</string><key>LSHandlerRoleAll</key><string>com.google.Chrome</string></dict></array></dict></plist>"#;
         assert_eq!(
             launch_services_handler(http_only).and_then(|id| from_bundle_id(&id)),
             Some(BrowserType::Chrome)
         );
         // No entry while Safari is the default.
-        assert_eq!(launch_services_handler(r#"{"LSHandlers":[]}"#), None);
+        assert_eq!(
+            launch_services_handler(
+                "<plist><dict><key>LSHandlers</key><array></array></dict></plist>"
+            ),
+            None
+        );
         assert_eq!(from_bundle_id("com.apple.safari"), None);
     }
 
@@ -565,8 +702,19 @@ Path=D:\Firefox\work
             default_profiles(unlisted, root, absolute),
             [PathBuf::from("/home/me/ff")]
         );
-        // A path that cannot be converted is skipped, not read as relative.
-        assert!(default_profiles(elsewhere, root, |_| None).is_empty());
+        // A path that cannot be converted is skipped, not read as relative,
+        // and does not fall through to another profile in profiles.ini.
+        let elsewhere_with_other = format!(
+            "{elsewhere}[Profile1]\nName=other\nIsRelative=1\nPath=Profiles/other\nDefault=1\n"
+        );
+        assert!(default_profiles(&elsewhere_with_other, root, |_| None).is_empty());
+
+        // UTF-8 BOM on the first section header and non-Profile sections are handled.
+        let bom = "\u{feff}[InstallABC]\nDefault=Profiles/a\n[BackgroundTasksProfiles]\nPath=Profiles/bg\n[Profile0]\nIsRelative=1\nPath=Profiles/a\n";
+        assert_eq!(
+            default_profiles(bom, root, absolute),
+            [root.join("Profiles").join("a")]
+        );
     }
 
     #[test]

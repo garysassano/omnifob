@@ -901,18 +901,36 @@ fn wsl_windows_folder(var: &str) -> Option<PathBuf> {
         return None;
     }
     // cmd.exe warns about a Linux working directory, so start it in C:.
+    // `/u` writes UTF-16LE stdout, preserving non-ASCII Windows usernames
+    // regardless of the OEM code page.
     let output = Command::new("cmd.exe")
-        .args(["/d", "/c", &format!("echo %{var}%")])
+        .args(["/d", "/u", "/c", &format!("echo %{var}%")])
         .current_dir(wsl_c_drive())
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
         .ok()?;
-    let windows = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    if !output.status.success() {
+        return None;
+    }
+    let windows = decode_utf16le(&output.stdout)?.trim().to_string();
     if windows.is_empty() || windows.starts_with('%') {
         return None;
     }
     wsl_linux_path(&windows)
+}
+
+fn decode_utf16le(bytes: &[u8]) -> Option<String> {
+    let (chunks, remainder) = bytes.as_chunks::<2>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let units: Vec<u16> = chunks
+        .iter()
+        .map(|&pair| u16::from_le_bytes(pair))
+        .collect();
+    let text = String::from_utf16(&units).ok()?;
+    Some(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
 /// A Windows path such as `C:\Users\me`, as WSL sees it.
@@ -924,6 +942,9 @@ pub(super) fn wsl_linux_path(windows: &str) -> Option<PathBuf> {
         .stderr(Stdio::null())
         .output()
         .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let linux = String::from_utf8(output.stdout).ok()?.trim().to_string();
     (!linux.is_empty()).then(|| PathBuf::from(linux))
 }
@@ -974,7 +995,11 @@ fn chromium_profile_directory(id: &str) -> String {
         }));
     }
     let trimmed = dir.trim_end_matches(['.', ' ']);
-    if trimmed == format!("fob {}", id.replace('/', " ")) {
+    let upper_integration = id
+        .split('/')
+        .next()
+        .is_some_and(|integration| integration.chars().any(|c| c.is_uppercase()));
+    if trimmed == format!("fob {}", id.replace('/', " ")) && !upper_integration {
         return dir;
     }
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, id.as_bytes());
@@ -1346,6 +1371,23 @@ mod tests {
         assert_eq!(
             chromium_profile_directory("acme/prod/Admin"),
             "fob acme prod Admin"
+        );
+        // Distinct integration names differing only by case get distinct
+        // profile directories on case-insensitive file systems (NTFS, APFS).
+        let upper = chromium_profile_directory("Acme/prod/Admin");
+        assert!(upper.starts_with("fob Acme prod Admin "), "{upper}");
+        assert!(
+            !upper.eq_ignore_ascii_case(&chromium_profile_directory("acme/prod/Admin")),
+            "{upper}"
+        );
+        // UTF-16LE decoding handles non-ASCII Windows usernames cleanly.
+        let non_ascii: Vec<u8> = "C:\\Users\\Müller\\AppData\\Local\r\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            decode_utf16le(&non_ascii).as_deref(),
+            Some("C:\\Users\\Müller\\AppData\\Local\r\n")
         );
         let ops = chromium_profile_directory("acme/prod/Ops. ");
         assert!(ops.starts_with("fob acme prod Ops "), "{ops}");
