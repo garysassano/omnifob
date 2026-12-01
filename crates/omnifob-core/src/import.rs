@@ -636,6 +636,9 @@ fn subdomain(start_url: &str) -> String {
         .map_or(start_url, |(_, rest)| rest)
         .split('/')
         .next()
+        .unwrap_or_default()
+        .split(':')
+        .next()
         .unwrap_or_default();
     let labels: Vec<&str> = host.split('.').collect();
     match labels.as_slice() {
@@ -651,7 +654,12 @@ fn subdomain(start_url: &str) -> String {
 /// The name `fob import aws` would give a portal without an `sso-session`
 /// name, which `fob add` suggests too.
 pub fn portal_name(start_url: &str) -> String {
-    subdomain(start_url)
+    let name = crate::profile::slug(&subdomain(start_url));
+    if name.is_empty() {
+        "aws".to_string()
+    } else {
+        name
+    }
 }
 
 /// The Region in a regional portal URL of a multi-Region instance

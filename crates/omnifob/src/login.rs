@@ -455,13 +455,24 @@ impl App {
                     return Ok(());
                 }
                 let mut config = config.clone();
-                let registering = config.client_id.is_none() && interactive() && !agent::active();
-                if registering {
-                    config.client_id =
-                        Some(self.github_oauth_app(name, &config.username, no_browser)?);
-                }
+                let new_client_id =
+                    if config.client_id.is_none() && interactive() && !agent::active() {
+                        let id = self.github_oauth_app(name, &config.username, no_browser)?;
+                        config.client_id = Some(id.clone());
+                        Some(id)
+                    } else {
+                        None
+                    };
+                let mut saved_client_id = new_client_id;
                 let mode = link_mode(no_browser)?;
                 let account = github::device_login(name, &config, |start| {
+                    // Persist the newly entered client_id only once GitHub
+                    // accepted it for the device flow.
+                    if let Some(client_id) = saved_client_id.take()
+                        && let Err(e) = save_github_client_id(name, &client_id)
+                    {
+                        eprintln!("fob: could not save client_id to config: {e:#}");
+                    }
                     eprintln!(
                         "fob: approve the sign-in to '{name}' on GitHub, as {}",
                         config.username
@@ -622,12 +633,6 @@ impl App {
         eprintln!("     • click Register application, then copy the Client ID");
         let url = github::new_oauth_app_url(username);
         self.open_or_copy(name, &url, None, mode);
-        let is_client_id = |id: &str| {
-            !id.is_empty()
-                && id
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        };
         // Over SSH the clipboard fob reads is the remote machine's, not the
         // one the Client ID was copied on; it is pasted into the prompt.
         let clipboard_here = !clipboard::over_ssh();
@@ -641,18 +646,18 @@ impl App {
                 .allow_empty(clipboard_here)
                 .validate_with(|id: &String| -> Result<(), &str> {
                     let id = id.trim();
-                    if id.is_empty() || is_client_id(id) {
+                    if (clipboard_here && id.is_empty()) || is_oauth_client_id(id) {
                         Ok(())
                     } else {
-                        Err("an OAuth app's client ID, such as Ov23li...")
+                        Err("an OAuth app's client ID, such as Ov23li... (not a personal access token)")
                     }
                 })
                 .interact_text_on(&term)?
                 .trim()
                 .to_string();
-            let id = if typed.is_empty() {
+            let id = if clipboard_here && typed.is_empty() {
                 match clipboard::read() {
-                    Ok(id) if is_client_id(&id) => {
+                    Ok(id) if is_oauth_client_id(&id) => {
                         eprintln!("     {}", hint(&format!("took {id} from the clipboard")));
                         id
                     }
@@ -692,16 +697,6 @@ impl App {
                 break id;
             }
         };
-        let path = paths::config_file()?;
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        let text = omnifob_core::config::set_integration_key(&text, name, "client_id", &client_id)?;
-        crate::files::write_atomically(&path, &text)?;
-        eprintln!(
-            "     {}",
-            hint(&format!("saved as client_id in {}", path.display()))
-        );
-        eprintln!();
         Ok(client_id)
     }
 
@@ -952,6 +947,32 @@ fn two_step_only(name: &str, integration: &Integration) -> String {
     )
 }
 
+/// Whether `id` looks like a GitHub OAuth app client ID rather than a
+/// personal access token or another secret pasted from the clipboard.
+fn is_oauth_client_id(id: &str) -> bool {
+    const SECRET_PREFIXES: &[&str] = &["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"];
+    !id.is_empty()
+        && id.len() <= 64
+        && !SECRET_PREFIXES.iter().any(|p| id.starts_with(p))
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn save_github_client_id(name: &str, client_id: &str) -> anyhow::Result<()> {
+    let path = paths::config_file()?;
+    let text =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let text = omnifob_core::config::set_integration_key(&text, name, "client_id", client_id)?;
+    crate::files::write_atomically(&path, &text)?;
+    eprintln!(
+        "     {}",
+        hint(&format!("saved as client_id in {}", path.display()))
+    );
+    eprintln!();
+    Ok(())
+}
+
 pub(crate) fn cloudflare_bootstrap_help(token_type: CloudflareTokenType) -> &'static str {
     match token_type {
         CloudflareTokenType::User => {
@@ -965,6 +986,30 @@ fob: omnifob needs one token that can create other tokens. In the page that open
 fob: omnifob needs one token that can create other tokens. The page that opens is
      pre-filled (name \"omnifob bootstrap\", permission Account API Tokens: Edit):
      Review token > Create token > copy the token with the copy icon."
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_client_id_rejects_tokens_and_long_secrets() {
+        assert!(is_oauth_client_id("Ov23liAbCdEfGhIjKlMn"));
+        assert!(is_oauth_client_id("0123456789abcdef0123"));
+        for bad in [
+            "",
+            "ghp_1234567890abcdef",
+            "gho_1234567890abcdef",
+            "ghu_1234567890abcdef",
+            "ghs_1234567890abcdef",
+            "ghr_1234567890abcdef",
+            "github_pat_11ABCDEF",
+            &"a".repeat(65),
+            "bad id",
+        ] {
+            assert!(!is_oauth_client_id(bad), "{bad:?}");
         }
     }
 }

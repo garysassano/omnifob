@@ -153,7 +153,13 @@ fn check_options(kind: Kind, args: &AddArgs) -> anyhow::Result<()> {
     ];
     for (option, set, types) in given {
         if set && !types.contains(&ty) {
-            bail!("{option} applies only to {}, not {ty}", types.join(" and "));
+            let list = match types {
+                [only] => (*only).to_string(),
+                [a, b] => format!("{a} or {b}"),
+                [head @ .., last] => format!("{} or {last}", head.join(", ")),
+                [] => String::new(),
+            };
+            bail!("{option} applies only to {list}, not {ty}");
         }
     }
     if args.account_id.is_some() && args.token_type != Some(AddTokenType::Account) {
@@ -185,15 +191,19 @@ impl Asker {
         check: fn(&str) -> Result<(), String>,
     ) -> anyhow::Result<String> {
         if let Some(value) = given {
+            let value = value.trim().to_string();
+            check(&value).map_err(|e| anyhow::anyhow!("{option}: {e}"))?;
             return Ok(value);
         }
         if !self.interactive {
-            return default.with_context(|| {
+            let value = default.with_context(|| {
                 format!(
                     "{} needs {option} ({prompt}), or run this in a terminal to be asked",
                     self.kind
                 )
-            });
+            })?;
+            check(&value).map_err(|e| anyhow::anyhow!("{option}: {e}"))?;
+            return Ok(value);
         }
         let mut input = dialoguer::Input::<String>::new()
             .with_prompt(prompt)
@@ -212,8 +222,13 @@ impl Asker {
         prompt: &str,
         check: fn(&str) -> Result<(), String>,
     ) -> anyhow::Result<Option<String>> {
-        if given.is_some() || !self.interactive {
-            return Ok(given);
+        if let Some(value) = given {
+            let value = value.trim().to_string();
+            check(&value).map_err(|e| anyhow::anyhow!("{prompt}: {e}"))?;
+            return Ok(Some(value));
+        }
+        if !self.interactive {
+            return Ok(None);
         }
         let value = dialoguer::Input::<String>::new()
             .with_prompt(format!("{prompt} (Enter to leave out)"))
@@ -322,11 +337,12 @@ fn keys(
         }
         Kind::Type("azure") => push("tenant", args.tenant.take()),
         Kind::Type("github") => {
-            // The account git names here, through `includeIf`, is the
-            // likely one.
+            // The account git names globally (not repo-local `.git/config`,
+            // which an untrusted repository could control) is the likely one.
             let from_git = std::process::Command::new("git")
                 .args([
                     "config",
+                    "--global",
                     "--includes",
                     "--get",
                     "credential.https://github.com.username",
@@ -337,7 +353,7 @@ fn keys(
                 .ok()
                 .filter(|o| o.status.success())
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .filter(|u| !u.is_empty());
+                .filter(|u| !u.is_empty() && github_username(u).is_ok());
             push(
                 "username",
                 Some(ask.required(
@@ -356,13 +372,14 @@ fn keys(
                         .items([
                             "Through an OAuth app of yours, as gh does through its own (recommended)",
                             "With a classic personal access token you paste",
+                            "Through a private GitHub App fob creates for this account",
                         ])
                         .default(0)
                         .interact_on(&Term::stderr())?;
-                    if picked == 0 {
-                        AddGitHubSignIn::Oauth
-                    } else {
-                        AddGitHubSignIn::Token
+                    match picked {
+                        0 => AddGitHubSignIn::Oauth,
+                        1 => AddGitHubSignIn::Token,
+                        _ => AddGitHubSignIn::App,
                     }
                 }
                 None => AddGitHubSignIn::Oauth,
@@ -434,7 +451,11 @@ fn keys(
                 let (name, value) = var
                     .split_once('=')
                     .with_context(|| format!("--var {var}: write it as NAME=VALUE"))?;
-                vars.push((name.trim().to_string(), value.to_string()));
+                let name = name.trim().to_string();
+                if vars.iter().any(|(existing, _)| existing == &name) {
+                    bail!("--var {name} was given more than once");
+                }
+                vars.push((name, value.to_string()));
             }
             // A preset that checks the token with a variable as the user
             // (Upstash's email) needs it.
@@ -492,7 +513,10 @@ impl App {
         };
 
         if args.print {
-            print!("{}", integration_toml(&name, kind.type_name(), &keys));
+            let table = integration_toml(&name, kind.type_name(), &keys);
+            Config::parse_allowing_any_names(&table)
+                .context("the new integration does not make a valid config")?;
+            print!("{table}");
             return Ok(());
         }
         let path = paths::config_file()?;

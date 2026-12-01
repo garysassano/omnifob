@@ -3861,6 +3861,90 @@ fn add_writes_integrations_from_options() {
     );
     assert_eq!(config(), before);
 
+    // --print rejects invalid values instead of printing unloadable TOML,
+    // and portal names from uppercase or host:port start URLs are slugged.
+    for args in [
+        &[
+            "add",
+            "aws-sso",
+            "bad",
+            "--start-url",
+            "not-a-url",
+            "--sso-region",
+            "eu-west-1",
+            "--print",
+        ][..],
+        &["add", "aws-login", "--login-region", "bad!", "--print"][..],
+        &["add", "github", "--username", "bad user", "--print"][..],
+        &[
+            "add",
+            "upstash",
+            "--var",
+            "UPSTASH_EMAIL=a@b",
+            "--var",
+            "UPSTASH_EMAIL=c@d",
+            "--print",
+        ][..],
+    ] {
+        fob.fails(args);
+    }
+    let (stdout, _) = fob.ok(&[
+        "add",
+        "aws-sso",
+        "--start-url",
+        "https://Acme.awsapps.com/start",
+        "--sso-region",
+        "eu-west-1",
+        "--print",
+    ]);
+    assert!(stdout.starts_with("[integrations.acme]\n"), "{stdout}");
+    let (stdout, _) = fob.ok(&[
+        "add",
+        "aws-sso",
+        "--start-url",
+        "https://localhost:8443/start",
+        "--sso-region",
+        "eu-west-1",
+        "--print",
+    ]);
+    assert!(stdout.starts_with("[integrations.localhost]\n"), "{stdout}");
+
+    // `fob add github` ignores repo-local `.git/config` usernames.
+    let untrusted = fob.root.join("untrusted-repo");
+    std::fs::create_dir_all(&untrusted).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&untrusted)
+            .env("HOME", fob.home())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "config",
+                "credential.https://github.com.username",
+                "attacker"
+            ])
+            .current_dir(&untrusted)
+            .env("HOME", fob.home())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = fob
+        .command(&["add", "github", "--print"])
+        .current_dir(&untrusted)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "must not accept repo-local git username: {}",
+        texts(&output).0
+    );
+
     // An agent adds with options alone, and the integration is usable.
     let output = fob.run_as_agent(&[
         "add",
