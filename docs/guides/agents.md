@@ -38,7 +38,7 @@ This guards against accidents, not against the agent, which runs as you; the har
 
 An agent gets credentials with `fob exec acme/dev/ReadOnly -- aws s3 ls`, or through AWS profiles from [`fob export aws-config`](other-tools.md#aws-profiles-in-awsconfig), which work without fob in the command.
 
-When a sign-in lapses, the agent can ask you to run `fob login <integration>`, or run it itself: the browser opens on your screen for you to approve. Agents see a command's output only when it ends, so for Identity Center, Azure and GitHub (with an OAuth app) they run `fob login <integration> --start`, which opens the approval page, prints the URL and code and returns, pass the code on to you, and then run `fob login <integration> --wait`.
+When a sign-in lapses, the agent can ask you to run `fob login <integration>`, or run it itself: the browser opens on your screen for you to approve. Agents see a command's output only when it ends, so for Identity Center, Azure and GitHub (with an OAuth app) they run `fob login <integration> --start`, which opens the approval page, prints the URL and code and returns, pass the code on to you, and then run `fob login <integration> --wait`. With `--json`, `--start` also prints the link, the code, its expiry and the command to finish as JSON on stdout. A sign-in started and never finished is forgotten when `--start` keeps a sign-in that still works, so `--wait` never waits on an old code.
 
 ## Shorter credentials
 

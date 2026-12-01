@@ -280,8 +280,17 @@ pub async fn start_device_login(
 }
 
 /// Whether a device sign-in [`start_device_login`] started is waiting.
+/// One whose code expired is not: nobody can enter that code any more.
 pub fn has_pending_login(integration: &str) -> anyhow::Result<bool> {
-    Ok(store::get::<PendingDevice>(&pending_key(integration))?.is_some())
+    Ok(store::get::<PendingDevice>(&pending_key(integration))?
+        .is_some_and(|pending| pending.expires_at > Timestamp::now()))
+}
+
+/// Forgets a device sign-in [`start_device_login`] started, as when a
+/// sign-in that still works is kept instead.
+pub fn forget_pending_login(integration: &str) -> anyhow::Result<()> {
+    store::delete(&pending_key(integration))?;
+    Ok(())
 }
 
 /// Waits for the sign-in [`start_device_login`] started to be approved,

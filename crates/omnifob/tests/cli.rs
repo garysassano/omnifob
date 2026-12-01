@@ -504,6 +504,23 @@ async fn a_device_sign_in_starts_and_finishes_in_two_steps() {
     assert!(fob.secret("aws-sso/acme/pending").exists());
     assert!(!fob.secret("aws-sso/acme/token").exists());
 
+    // Again with --json: the same, also on stdout for an agent to read.
+    let output = fob.run_as_agent(&["login", "acme", "--start", "--no-browser", "--json"]);
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    let started: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(started["status"], "started", "{stdout}");
+    assert_eq!(started["code"], "ABCD-EFGH", "{stdout}");
+    assert_eq!(
+        started["url"], "https://device.example/?code=ABCD-EFGH",
+        "{stdout}"
+    );
+    assert_eq!(started["wait"], "fob login acme --wait", "{stdout}");
+    assert!(
+        started["expires_at"].as_str().unwrap().ends_with('Z'),
+        "{stdout}"
+    );
+
     let output = fob.run_as_agent(&["login", "acme", "--wait"]);
     let (_, stderr) = texts(&output);
     assert!(output.status.success(), "{stderr}");
@@ -522,9 +539,31 @@ async fn a_device_sign_in_starts_and_finishes_in_two_steps() {
     }
     assert!(!fob.secret("aws-sso/acme/pending").exists());
 
+    // A sign-in started and never finished is forgotten when `--start`
+    // keeps the working one, so `--wait` keeps it too instead of failing on
+    // the old code.
+    let pending = json!({
+        "registration": { "client_id": "c", "client_secret": "s", "expires_at": "2099-01-01T00:00:00Z",
+                          "start_url": "https://acme.awsapps.com/start", "region": "us-east-1", "scopes": [] },
+        "device_code": "old", "interval_secs": 1, "expires_at": "2000-01-01T00:00:00Z"
+    });
+    fob.put_secret("aws-sso/acme/pending", &pending);
+    let (stdout, stderr) = fob.ok(&["login", "acme", "--start", "--json"]);
+    assert!(stderr.contains("kept the sign-in of 'acme'"), "{stderr}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap(),
+        json!({ "integration": "acme", "status": "kept" })
+    );
+    assert!(!fob.secret("aws-sso/acme/pending").exists());
+    fob.put_secret("aws-sso/acme/pending", &pending);
+    let (_, stderr) = fob.ok(&["login", "acme", "--wait"]);
+    assert!(stderr.contains("kept the sign-in of 'acme'"), "{stderr}");
+    assert!(!fob.secret("aws-sso/acme/pending").exists());
+
     let stderr = fob.fails(&["login", "tok", "--start"]);
     assert!(
-        stderr.contains("--start and --wait apply to device sign-ins"),
+        stderr.contains("--start and --wait apply to device sign-ins")
+            && stderr.contains("`fob login tok` asks for the token"),
         "{stderr}"
     );
     let stderr = fob.fails(&["login", "acme", "--start", "--wait"]);
