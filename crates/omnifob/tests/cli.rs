@@ -4005,14 +4005,14 @@ async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
     let other_helper = bin.join("other-helper");
     std::fs::write(
         &other_helper,
-        "#!/bin/sh\n[ \"$1\" = get ] || exit 0\ngrep -q '^username=gs1tv$' && printf 'username=gs1tv\\npassword=tok-other\\n'\n",
+        "#!/bin/sh\n[ \"$1\" = get ] || exit 0\ngrep -q '^username=mona-client$' && printf 'username=mona-client\\npassword=tok-other\\n'\n",
     )
     .unwrap();
     std::fs::set_permissions(&other_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(
         fob.home().join(".gitconfig"),
         format!(
-            "[credential \"https://github.com\"]\n\tusername = gs1tv\n\thelper =\n\thelper = !fob git-credential\n\thelper = {}\n",
+            "[credential \"https://github.com\"]\n\tusername = mona-client\n\thelper =\n\thelper = !fob git-credential\n\thelper = {}\n",
             other_helper.display()
         ),
     )
@@ -4119,4 +4119,59 @@ async fn github_signs_in_with_the_device_flow_in_two_steps() {
     assert!(stderr.contains("the token acts as octocat"), "{stderr}");
     let (stdout, _) = fob.ok(&["list"]);
     assert!(stdout.contains("gh/octocat/github"), "{stdout}");
+}
+
+#[test]
+fn a_github_account_signs_in_through_an_oauth_app_by_default() {
+    let fob = Fob::new("github-oauth-default");
+    let print = |extra: &[&str]| {
+        let mut args = vec!["add", "github", "--username", "octocat", "--print"];
+        args.extend_from_slice(extra);
+        fob.ok(&args).0
+    };
+    assert_eq!(
+        print(&[]),
+        "[integrations.github]\ntype = \"github\"\nusername = \"octocat\"\n"
+    );
+    assert!(print(&["--client-id", "Ov23li"]).ends_with("client_id = \"Ov23li\"\n"));
+    assert!(print(&["--sign-in", "token"]).ends_with("sign_in = \"token\"\n"));
+    let stderr = fob.fails(&[
+        "add",
+        "github",
+        "--username",
+        "octocat",
+        "--sign-in",
+        "token",
+        "--client-id",
+        "Ov23li",
+    ]);
+    assert!(
+        stderr.contains("--client-id applies to --sign-in oauth"),
+        "{stderr}"
+    );
+
+    // Without a client ID, a sign-in that no one can answer says how to
+    // register the app.
+    fob.write_config("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n");
+    for args in [&["login", "gh"][..], &["login", "gh", "--start"]] {
+        let stderr = texts(&fob.run_as_agent(args)).1;
+        assert!(
+            stderr.contains("has no client_id yet")
+                && stderr.contains("https://github.com/settings/applications/new"),
+            "{args:?}: {stderr}"
+        );
+    }
+    // A token sign-in is a classic token by default, and starts no device
+    // flow.
+    fob.write_config(
+        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"token\"\n",
+    );
+    let stderr = texts(&fob.run_as_agent(&["login", "gh", "--start"])).1;
+    assert!(stderr.contains("signs in with a pasted token"), "{stderr}");
+    // A key of another sign-in fails to load, saying what to add.
+    fob.write_config(
+        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\ntoken = \"classic\"\n",
+    );
+    let stderr = fob.fails(&["list"]);
+    assert!(stderr.contains("add sign_in = \"token\""), "{stderr}");
 }

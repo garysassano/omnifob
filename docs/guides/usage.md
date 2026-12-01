@@ -15,6 +15,7 @@ fob add gcp --login       # or name the type (or a token preset) and sign in str
 fob login acme            # browser sign-in (kept while it still works), then discovers profiles
 fob login                 # pick the integration from a fuzzy list (fob logout too)
 fob login acme --force    # sign in again even though the stored sign-in works
+fob login acme --no-browser    # print the links to open yourself instead of asking (automatic over SSH)
 fob login acme --device-code   # approve with a code on another device (automatic over SSH and without a display)
 fob login acme --start    # print the device code and return (Identity Center, Azure) ...
 fob login acme --wait     # ... then finish once it is approved, in another process

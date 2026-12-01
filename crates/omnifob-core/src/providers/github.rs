@@ -35,9 +35,10 @@ const TOKEN_VARS: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN"];
 
 /// GitHub's page for a new classic personal access token, with the scopes
 /// gh asks for at sign-in (`repo`, `read:org`, `gist`) and `workflow`, which
-/// pushing a change to a workflow file needs, already ticked.
+/// pushing a change to a workflow file needs, already ticked; the note is
+/// added per integration.
 const NEW_CLASSIC_TOKEN_URL: &str =
-    "https://github.com/settings/tokens/new?scopes=repo,read:org,gist,workflow&description=omnifob";
+    "https://github.com/settings/tokens/new?scopes=repo,read:org,gist,workflow";
 
 /// The repository permissions a fine-grained token gets for what gh and
 /// git do day to day: push and pull, pull requests, issues, and reading
@@ -60,11 +61,16 @@ const FINE_GRAINED_DAYS: u32 = 30;
 /// the form filled in: for a fine-grained token its name, owner, expiry and
 /// the permissions above (GitHub takes them as query parameters; which
 /// repositories it reaches is chosen on the page), or a classic token's
-/// scopes.
+/// scopes and a note naming the integration and account, so tokens for
+/// several accounts can be told apart on GitHub.
 pub fn new_token_url(integration: &str, config: &GitHubConfig) -> String {
     use crate::oauth::percent_encode;
-    if config.token == GitHubTokenKind::Classic {
-        return NEW_CLASSIC_TOKEN_URL.to_string();
+    if config.token_kind() == GitHubTokenKind::Classic {
+        let note = format!("omnifob {integration} ({})", config.username);
+        return format!(
+            "{NEW_CLASSIC_TOKEN_URL}&description={}",
+            percent_encode(&note)
+        );
     }
     // GitHub takes names of up to 40 characters.
     let name: String = format!("omnifob {integration}").chars().take(40).collect();
@@ -123,10 +129,70 @@ pub fn keys(integration: &str) -> Vec<String> {
 }
 
 /// The OAuth app `fob login` signs in through: the integration's
-/// `client_id`, else none (a pasted token). omnifob ships no app of its
-/// own, so that no one person's app is between every user and GitHub.
+/// `client_id`, an app registered on the integration's own account.
+/// omnifob ships no app of its own, so that no one person's app is between
+/// every user and GitHub.
 pub fn client_id(config: &GitHubConfig) -> Option<&str> {
     config.client_id.as_deref()
+}
+
+/// GitHub's form for registering an OAuth app on the account the browser
+/// is signed in as.
+pub const NEW_OAUTH_APP_URL: &str = "https://github.com/settings/applications/new";
+
+/// What to enter in [`NEW_OAUTH_APP_URL`]'s form for account `username`.
+/// GitHub shows an app's name and owner when someone approves it, and
+/// organisations list the apps their members use, so the suggestions name
+/// only the account itself, and nothing ties it to the user's other
+/// accounts or to omnifob. The device flow never uses the redirect URI, but
+/// the form requires one. Tokens must not expire: the OAuth sign-in keeps no
+/// refresh token, so an expiring one would end the sign-in after 8 hours.
+pub fn oauth_app_fields(username: &str) -> [(&'static str, String); 6] {
+    [
+        ("Application name", format!("{username} CLI")),
+        ("Homepage URL", format!("https://github.com/{username}")),
+        ("Redirect URI", "http://127.0.0.1/".to_string()),
+        ("Allow wildcard matching", "unticked".to_string()),
+        ("Enable Device Flow", "ticked".to_string()),
+        ("Expire user access tokens", "unticked".to_string()),
+    ]
+}
+
+/// [`NEW_OAUTH_APP_URL`] with [`oauth_app_fields`]' name, homepage and
+/// callback URL as `oauth_application[...]` parameters, the names of the
+/// form's own fields, for GitHub to fill in where it takes them, and Enable
+/// Device Flow ticked. The form cannot be made to untick wildcard matching
+/// and token expiry while keeping the redirect URI it requires
+/// (docs/providers/github.md has what was tried).
+pub fn new_oauth_app_url(username: &str) -> String {
+    use crate::oauth::percent_encode;
+    let [(_, name), (_, homepage), (_, callback), ..] = oauth_app_fields(username);
+    format!(
+        "{NEW_OAUTH_APP_URL}?oauth_application%5Bname%5D={}&oauth_application%5Burl%5D={}&oauth_application%5Bcallback_url%5D={}&oauth_application%5Bdevice_flow_enabled%5D=1",
+        percent_encode(&name),
+        percent_encode(&homepage),
+        percent_encode(&callback)
+    )
+}
+
+/// The client ID of the OAuth app `integration` signs in through, or an
+/// error that says how to register one.
+fn require_client_id<'a>(integration: &str, config: &'a GitHubConfig) -> anyhow::Result<&'a str> {
+    match config.sign_in {
+        GitHubSignIn::Oauth => {}
+        GitHubSignIn::Token => bail!(
+            "'{integration}' signs in with a pasted token (sign_in = \"token\"), not through an OAuth app; run `fob login {integration}`, or pass the token with --token-stdin or --from-clipboard"
+        ),
+        GitHubSignIn::App => bail!(
+            "'{integration}' signs in through its GitHub App in a browser on this machine; run `fob login {integration}`, which waits for you there"
+        ),
+    }
+    client_id(config).with_context(|| {
+        format!(
+            "'{integration}' signs in through an OAuth app of its own, and has no client_id yet: run `fob login {integration}` in a terminal, which walks you through registering it, or register one at {NEW_OAUTH_APP_URL} while signed in to GitHub as {} (with Enable Device Flow ticked) and set its client_id in [integrations.{integration}]; or set sign_in = \"token\" to paste a classic token",
+            config.username
+        )
+    })
 }
 
 /// A device sign-in waiting to be approved. Not `Debug`: the device code
@@ -287,7 +353,7 @@ pub async fn device_login(
     config: &GitHubConfig,
     prompt: impl FnOnce(&DeviceStart),
 ) -> anyhow::Result<Account> {
-    let client_id = client_id(config).context("no OAuth app to sign in through; set client_id")?;
+    let client_id = require_client_id(integration, config)?;
     let (pending, start) = start_device(client_id).await?;
     prompt(&start);
     let token = poll_device(&pending).await?;
@@ -300,14 +366,7 @@ pub async fn start_device_login(
     integration: &str,
     config: &GitHubConfig,
 ) -> anyhow::Result<DeviceStart> {
-    if config.sign_in == GitHubSignIn::App {
-        bail!(
-            "'{integration}' signs in through its GitHub App in a browser on this machine; run `fob login {integration}`, which waits for you there"
-        );
-    }
-    let client_id = client_id(config).context(
-        "no OAuth app to sign in through; set client_id, or paste a token with `fob login --token-stdin`",
-    )?;
+    let client_id = require_client_id(integration, config)?;
     let (pending, start) = start_device(client_id).await?;
     store::set(&pending_key(integration), &pending)?;
     Ok(start)
@@ -837,6 +896,30 @@ mod tests {
     }
 
     #[test]
+    fn the_oauth_app_suggestions_name_only_the_account() {
+        let fields = oauth_app_fields("jdoe-client");
+        assert_eq!(fields[0], ("Application name", "jdoe-client CLI".into()));
+        assert_eq!(
+            fields[1],
+            ("Homepage URL", "https://github.com/jdoe-client".into())
+        );
+        for (_, value) in &fields {
+            assert!(
+                !value.contains("omnifob") && !value.contains("fob "),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_oauth_app_page_comes_filled_in() {
+        assert_eq!(
+            new_oauth_app_url("jdoe-client"),
+            "https://github.com/settings/applications/new?oauth_application%5Bname%5D=jdoe-client%20CLI&oauth_application%5Burl%5D=https%3A%2F%2Fgithub.com%2Fjdoe-client&oauth_application%5Bcallback_url%5D=http%3A%2F%2F127.0.0.1%2F&oauth_application%5Bdevice_flow_enabled%5D=1"
+        );
+    }
+
+    #[test]
     fn the_token_page_comes_filled_in() {
         let config = |text: &str| match Config::parse(&format!(
             "[integrations.client]\ntype = \"github\"\nusername = \"jdoe-client\"\n{text}"
@@ -848,7 +931,8 @@ mod tests {
             Integration::GitHub(c) => c.clone(),
             _ => unreachable!(),
         };
-        let url = new_token_url("client", &config("owner = \"acme\""));
+        let fine = "sign_in = \"token\"\ntoken = \"fine-grained\"\n";
+        let url = new_token_url("client", &config(&format!("{fine}owner = \"acme\"")));
         assert!(
             url.starts_with(
                 "https://github.com/settings/personal-access-tokens/new?name=omnifob%20client&"
@@ -865,12 +949,15 @@ mod tests {
             assert!(url.contains(part), "{part}: {url}");
         }
         assert!(!url.contains("workflows"), "{url}");
-        assert!(!new_token_url("client", &config("")).contains("target_name"));
+        assert!(!new_token_url("client", &config(fine)).contains("target_name"));
+        let classic =
+            format!("{NEW_CLASSIC_TOKEN_URL}&description=omnifob%20client%20%28jdoe-client%29");
         assert_eq!(
-            new_token_url("client", &config("token = \"classic\"")),
-            NEW_CLASSIC_TOKEN_URL
+            new_token_url("client", &config("sign_in = \"token\"")),
+            classic
         );
-        let long = new_token_url(&"x".repeat(60), &config(""));
+        assert_eq!(new_token_url("client", &config("")), classic);
+        let long = new_token_url(&"x".repeat(60), &config(fine));
         assert!(
             long.contains(&format!("name=omnifob%20{}&", "x".repeat(32))),
             "{long}"

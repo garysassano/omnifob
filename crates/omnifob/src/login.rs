@@ -8,9 +8,67 @@ use omnifob_core::config::CloudflareTokenType;
 use omnifob_core::config::{GitHubSignIn, GitHubTokenKind};
 use omnifob_core::history::{self, History};
 use omnifob_core::providers::{self, aws, azure, cloudflare, gcp, github, token};
-use omnifob_core::{Error, Integration};
+use omnifob_core::{Error, Integration, paths};
 
 use crate::{App, agent, clipboard, interactive};
+
+/// How `fob login` hands over the pages it needs opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkMode {
+    /// Opened in the browser on this machine.
+    Open,
+    /// Printed for the person to open themselves.
+    Show,
+}
+
+/// The person's answer for this run, asked at the first page.
+static LINK_MODE: std::sync::OnceLock<LinkMode> = std::sync::OnceLock::new();
+
+/// How to hand over a page: printed with --no-browser or where no browser
+/// can open here (SSH, a container, no display), opened for agents and
+/// scripts otherwise, and as the person picks, once per run, at a terminal;
+/// the menu stays on screen with its answer marked.
+fn link_mode(no_browser: bool) -> LinkMode {
+    if no_browser || omnifob_core::oauth::browser_is_elsewhere() {
+        return LinkMode::Show;
+    }
+    if !interactive() {
+        return LinkMode::Open;
+    }
+    *LINK_MODE.get_or_init(|| {
+        const PROMPT: &str = "Sign-in pages";
+        const CHOICES: [&str; 2] = ["Open in my browser", "Show me the links"];
+        let picked = dialoguer::Select::new()
+            .with_prompt(PROMPT)
+            .items(CHOICES)
+            .default(0)
+            .report(false)
+            .interact_on_opt(&Term::stderr());
+        let picked = matches!(picked, Ok(Some(1))) as usize;
+        // dialoguer clears the menu once answered; draw it again as it was,
+        // marker on the answer, so nothing on screen disappears.
+        eprintln!("{PROMPT}:");
+        for (i, choice) in CHOICES.iter().enumerate() {
+            eprintln!("{} {choice}", if i == picked { ">" } else { " " });
+        }
+        eprintln!();
+        if picked == 1 {
+            LinkMode::Show
+        } else {
+            LinkMode::Open
+        }
+    })
+}
+
+/// A device sign-in's code, bold yellow at a terminal.
+fn code_style(code: &str) -> dialoguer::console::StyledObject<&str> {
+    dialoguer::console::style(code).bold().yellow()
+}
+
+/// A hint, dim at a terminal.
+fn hint(text: &str) -> dialoguer::console::StyledObject<&str> {
+    dialoguer::console::style(text).dim()
+}
 
 impl App {
     /// The integration `fob login` or `fob logout` acts on: the one named, or
@@ -123,23 +181,19 @@ impl App {
                     aws::sso::Flow::for_this_session()
                 };
                 aws::sso::login(name, config, flow, |prompt| {
+                    link_mode(no_browser);
                     match &prompt.user_code {
-                        Some(code) => {
+                        Some(_) => {
                             eprintln!("fob: approve the sign-in for '{name}' on any device");
-                            eprintln!("     {}", prompt.url);
-                            eprintln!("     code: {code}");
                         }
                         None => {
                             eprintln!("fob: approve the sign-in for '{name}' in your browser");
-                            eprintln!("     {}", prompt.url);
                             eprintln!(
                                 "     The browser must run on this machine; elsewhere, use --device-code."
                             );
                         }
                     }
-                    if !no_browser && let Err(e) = crate::browser::open(&self.config, name, &prompt.url) {
-                        eprintln!("fob: could not open a browser ({e}); open the URL above");
-                    }
+                    self.open_or_copy(name, &prompt.url, prompt.user_code.as_deref(), no_browser);
                 })
                 .await?;
             }
@@ -160,16 +214,12 @@ impl App {
                     browser_here,
                     |url| {
                         if browser_here {
+                            link_mode(no_browser);
                             eprintln!("fob: pick the console session for '{name}' in your browser");
-                            eprintln!("     {url}");
                             eprintln!(
                                 "     The browser must run on this machine; elsewhere, use --device-code."
                             );
-                            if !no_browser && let Err(e) = crate::browser::open(&self.config, name, url) {
-                                eprintln!(
-                                    "fob: could not open a browser ({e}); open the URL above"
-                                );
-                            }
+                            self.open_or_copy(name, url, None, no_browser);
                         } else {
                             eprintln!(
                                 "fob: open this on any device, pick the console session for '{name}', and copy the code AWS shows"
@@ -205,16 +255,12 @@ impl App {
                     browser_here,
                     |url| {
                         if browser_here {
+                            link_mode(no_browser);
                             eprintln!("fob: approve the sign-in for '{name}' in your browser");
-                            eprintln!("     {url}");
                             eprintln!(
                                 "     The browser must run on this machine; elsewhere, use --device-code."
                             );
-                            if !no_browser && let Err(e) = crate::browser::open(&self.config, name, url) {
-                                eprintln!(
-                                    "fob: could not open a browser ({e}); open the URL above"
-                                );
-                            }
+                            self.open_or_copy(name, url, None, no_browser);
                         } else {
                             eprintln!(
                                 "fob: open this on any device, approve the sign-in for '{name}', and copy the code Google shows"
@@ -240,23 +286,19 @@ impl App {
                 }
                 let browser_here = !device_code && !omnifob_core::oauth::browser_is_elsewhere();
                 let username = azure::login(name, config, browser_here, |prompt| {
+                    link_mode(no_browser);
                     match prompt.user_code {
-                        Some(code) => {
+                        Some(_) => {
                             eprintln!("fob: approve the sign-in for '{name}' on any device");
-                            eprintln!("     {}", prompt.url);
-                            eprintln!("     code: {code}");
                         }
                         None => {
                             eprintln!("fob: approve the sign-in for '{name}' in your browser");
-                            eprintln!("     {}", prompt.url);
                             eprintln!(
                                 "     The browser must run on this machine; elsewhere, use --device-code."
                             );
                         }
                     }
-                    if !no_browser && let Err(e) = crate::browser::open(&self.config, name, prompt.url) {
-                        eprintln!("fob: could not open a browser ({e}); open the URL above");
-                    }
+                    self.open_or_copy(name, prompt.url, prompt.user_code, no_browser);
                 })
                 .await?;
                 eprintln!("fob: signed in to Entra ID as {username}");
@@ -269,12 +311,10 @@ impl App {
                     return Ok(());
                 }
                 let session = cloudflare::oauth::login(name, config, |url| {
+                    link_mode(no_browser);
                     eprintln!("fob: approve the sign-in for '{name}' in your browser");
                     eprintln!("     Pick the accounts, and turn on Account API Tokens Write under Sensitive scopes.");
-                    eprintln!("     {url}");
-                    if !no_browser && let Err(e) = crate::browser::open(&self.config, name, url) {
-                        eprintln!("fob: could not open a browser ({e}); open the URL above");
-                    }
+                    self.open_or_copy(name, url, None, no_browser);
                 })
                 .await?;
                 if let Some(ends) = session {
@@ -297,12 +337,10 @@ impl App {
                             "no terminal to prompt for the token; copy it and use --from-clipboard, or pipe it to --token-stdin"
                         );
                     }
+                    link_mode(no_browser);
                     let url = cloudflare::bootstrap_url(config);
                     eprintln!("{}", cloudflare_bootstrap_help(config.minting()));
-                    eprintln!("     {url}");
-                    if !no_browser && let Err(e) = crate::browser::open(&self.config, name, &url) {
-                        eprintln!("fob: could not open a browser ({e}); open the URL above");
-                    }
+                    self.open_or_copy(name, &url, None, no_browser);
                     let typed = dialoguer::Password::new()
                         .with_prompt("Paste the token, or copy it and press Enter")
                         .allow_empty_password(true)
@@ -363,11 +401,9 @@ impl App {
                         "fob: '{name}' signs in through a private GitHub App of your own; fob creates it on your account first"
                     );
                 }
+                link_mode(no_browser);
                 let open = |url: &str| {
-                    eprintln!("     {url}");
-                    if !no_browser && let Err(e) = crate::browser::open(&self.config, name, url) {
-                        eprintln!("fob: could not open a browser ({e}); open the URL above");
-                    }
+                    self.open_or_copy(name, url, None, no_browser);
                 };
                 let account = github::app::login(name, config, |step| match step {
                     github::app::Step::Create(url) => {
@@ -389,18 +425,21 @@ impl App {
                 eprintln!("fob: the token acts as {}", account.describe());
             }
             Integration::GitHub(config)
-                if !token_stdin && !from_clipboard && github::client_id(config).is_some() =>
+                if !token_stdin && !from_clipboard && config.sign_in == GitHubSignIn::Oauth =>
             {
-                let account = github::device_login(name, config, |start| {
-                    eprintln!("fob: approve the sign-in for '{name}' on GitHub");
-                    eprintln!("     {}", start.url);
-                    eprintln!("     code: {}", start.user_code);
-                    eprintln!("     Sign in to GitHub as {} there first.", config.username);
-                    if !no_browser
-                        && let Err(e) = crate::browser::open(&self.config, name, &start.url)
-                    {
-                        eprintln!("fob: could not open a browser ({e}); open the URL above");
-                    }
+                let mut config = config.clone();
+                let registering = config.client_id.is_none() && interactive() && !agent::active();
+                if registering {
+                    config.client_id =
+                        Some(self.github_oauth_app(name, &config.username, no_browser)?);
+                }
+                let account = github::device_login(name, &config, |start| {
+                    link_mode(no_browser);
+                    eprintln!(
+                        "fob: approve the sign-in to '{name}' on GitHub, as {}",
+                        config.username
+                    );
+                    self.open_or_copy(name, &start.url, Some(&start.user_code), no_browser);
                 })
                 .await?;
                 eprintln!("fob: the token acts as {}", account.describe());
@@ -418,9 +457,10 @@ impl App {
                             "no terminal to prompt for the token; copy it and use --from-clipboard, or pipe it to --token-stdin"
                         );
                     }
+                    link_mode(no_browser);
                     let url = github::new_token_url(name, config);
                     let account = format!(" as {}", config.username);
-                    if config.token == GitHubTokenKind::Classic {
+                    if config.token_kind() == GitHubTokenKind::Classic {
                         eprintln!(
                             "fob: create a classic personal access token{account} on GitHub; the page opens with the scopes gh and git need ticked. Pick its Expiration there, since the classic page takes no preset. For an organisation with SAML single sign-on, click Configure SSO next to the new token and authorize it there:"
                         );
@@ -429,10 +469,7 @@ impl App {
                             "fob: create a fine-grained personal access token{account} on GitHub; the page opens with its owner, a 30-day expiry and the permissions gh and git need filled in. Choose its repositories there, then Generate:"
                         );
                     }
-                    eprintln!("     {url}");
-                    if !no_browser && let Err(e) = crate::browser::open(&self.config, name, &url) {
-                        eprintln!("fob: could not open a browser ({e}); open the URL above");
-                    }
+                    self.open_or_copy(name, &url, None, no_browser);
                     let typed = dialoguer::Password::new()
                         .with_prompt("Paste the token, or copy it and press Enter")
                         .allow_empty_password(true)
@@ -492,6 +529,156 @@ impl App {
         Ok(())
     }
 
+    /// Gives the person `url`, a page to open, the way they chose (opened in
+    /// `name`'s browser, or printed on a line of its own), then `code`, a
+    /// device sign-in's, under it, put on the clipboard when the page was
+    /// opened here, and a blank line to end the step. Callers ask
+    /// [`link_mode`] before printing their step's title, so the question
+    /// comes first.
+    fn open_or_copy(&self, name: &str, url: &str, code: Option<&str>, no_browser: bool) {
+        let short = url.split('?').next().unwrap_or(url);
+        let short = short.trim_start_matches("https://");
+        let link = dialoguer::console::style(url).cyan();
+        let mode = link_mode(no_browser);
+        let mut on_clipboard = false;
+        match mode {
+            LinkMode::Open => match crate::browser::open(&self.config, name, url) {
+                Ok(()) => {
+                    eprintln!("     {}", hint(&format!("opened {short}")));
+                    // Agents and scripts read the URL from the output.
+                    if !interactive() {
+                        eprintln!("     {url}");
+                    }
+                    // The code goes on the clipboard, so the opened page
+                    // only needs a paste.
+                    on_clipboard =
+                        code.is_some_and(|code| interactive() && clipboard::write(code).is_ok());
+                }
+                Err(e) => {
+                    eprintln!("     {}", hint(&format!("could not open a browser ({e})")));
+                    eprintln!("     {link}");
+                }
+            },
+            LinkMode::Show => eprintln!("     {link}"),
+        }
+        if let Some(code) = code {
+            let note = if on_clipboard {
+                format!("  {}", hint("on the clipboard: paste it there"))
+            } else {
+                String::new()
+            };
+            eprintln!("     code: {}{note}", code_style(code));
+        }
+        eprintln!();
+    }
+
+    /// Registers the OAuth app that `name`, a `sign_in = "oauth"` integration
+    /// without `client_id`, signs in through: one of its own, on account
+    /// `username`, as `sign_in = "app"` creates a GitHub App per account.
+    /// GitHub shows an app's owner when someone approves it, so an app shared
+    /// with another integration ties the two accounts together; one is used
+    /// only when the person confirms. Saves the client ID in the
+    /// integration's table of the config.
+    fn github_oauth_app(
+        &self,
+        name: &str,
+        username: &str,
+        no_browser: bool,
+    ) -> anyhow::Result<String> {
+        let term = Term::stderr();
+        link_mode(no_browser);
+        eprintln!(
+            "fob: register an OAuth app for '{name}' on GitHub, as {username} (once per account)"
+        );
+        eprintln!("     {}", hint("the form comes filled in; on it:"));
+        eprintln!("     • untick Allow wildcard matching");
+        eprintln!("     • untick Expire user access tokens");
+        eprintln!("     • click Register application, then copy the Client ID");
+        let url = github::new_oauth_app_url(username);
+        self.open_or_copy(name, &url, None, no_browser);
+        let is_client_id = |id: &str| {
+            !id.is_empty()
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        };
+        // Over SSH the clipboard fob reads is the remote machine's, not the
+        // one the Client ID was copied on; it is pasted into the prompt.
+        let clipboard_here = !clipboard::over_ssh();
+        let client_id = loop {
+            let typed = dialoguer::Input::<String>::new()
+                .with_prompt(if clipboard_here {
+                    "Client ID (Enter takes it from the clipboard)"
+                } else {
+                    "Client ID"
+                })
+                .allow_empty(clipboard_here)
+                .validate_with(|id: &String| -> Result<(), &str> {
+                    let id = id.trim();
+                    if id.is_empty() || is_client_id(id) {
+                        Ok(())
+                    } else {
+                        Err("an OAuth app's client ID, such as Ov23li...")
+                    }
+                })
+                .interact_text_on(&term)?
+                .trim()
+                .to_string();
+            let id = if typed.is_empty() {
+                match clipboard::read() {
+                    Ok(id) if is_client_id(&id) => {
+                        eprintln!("     {}", hint(&format!("took {id} from the clipboard")));
+                        id
+                    }
+                    Ok(_) => {
+                        eprintln!(
+                            "fob: the clipboard holds no client ID; click the copy button next to Client ID, or type it"
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("fob: {e}; type the client ID");
+                        continue;
+                    }
+                }
+            } else {
+                typed
+            };
+            let sharing: Vec<&str> = self
+                .config
+                .integrations
+                .iter()
+                .filter(|(other, i)| {
+                    other.as_str() != name
+                        && matches!(i, Integration::GitHub(c) if c.client_id.as_deref() == Some(id.as_str()))
+                })
+                .map(|(other, _)| other.as_str())
+                .collect();
+            if sharing.is_empty()
+                || dialoguer::Confirm::new()
+                    .with_prompt(format!(
+                        "'{}' already signs in through this app, and GitHub shows its owner on every sign-in, which ties the accounts together. Use it for '{name}' anyway?",
+                        sharing.join("', '")
+                    ))
+                    .default(false)
+                    .interact_on(&term)?
+            {
+                break id;
+            }
+        };
+        let path = paths::config_file()?;
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        let text = omnifob_core::config::set_integration_key(&text, name, "client_id", &client_id)?;
+        crate::files::write_atomically(&path, &text)?;
+        eprintln!(
+            "     {}",
+            hint(&format!("saved as client_id in {}", path.display()))
+        );
+        eprintln!();
+        Ok(client_id)
+    }
+
     /// `fob login --start`: starts a device sign-in, shows where to approve
     /// it, and returns, leaving `fob login --wait` to finish it. A sign-in
     /// that still works is kept, as `fob login` keeps it.
@@ -530,12 +717,9 @@ impl App {
             }
             _ => unreachable!("checked above"),
         };
+        link_mode(no_browser);
         eprintln!("fob: approve the sign-in for '{name}' on any device");
-        eprintln!("     {url}");
-        eprintln!("     code: {code}");
-        if !no_browser && let Err(e) = crate::browser::open(&self.config, name, &url) {
-            eprintln!("fob: could not open a browser ({e}); open the URL above");
-        }
+        self.open_or_copy(name, &url, Some(&code), no_browser);
         eprintln!(
             "fob: then run `fob login {name} --wait`, before the code expires at {}",
             expires_at.strftime("%H:%M UTC")
