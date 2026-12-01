@@ -553,6 +553,15 @@ How the helper behaves, set against Git Credential Manager 3.1.0 ([providers/git
 - `store` is ignored: tokens come only from `fob login`. `erase` is ignored too. git sends it after a refused request, and a refused request does not prove a bad token: a valid one is refused for an organisation whose SAML single sign-on has not authorised it, which Git Credential Manager works around by storing a token before it is known to work. `fob check` says whether a token works.
 - `gist.github.com` uses the github.com accounts. GitHub Enterprise Server and GitHub Enterprise Cloud with data residency (`*.ghe.com`) are left for a `host` key when someone needs them. An Enterprise Managed User (`name_shortcode`) is one more account, picked by username like any other, so the domain hint Git Credential Manager filters accounts by is not needed.
 
+The shim chooses the account for the repository gh will act on, not for the directory it runs in, since an agent often works on a repository in one account's tree from a directory in another's. git needs no help here: `includeIf "gitdir:..."` matches the repository git operates on, so `git -C ~/tree/repo push` already asks for that tree's account. gh acts on the current directory's repository unless told otherwise, so the shim decides in this order:
+
+1. A profile named with `fob exec <github profile> -- gh ...`.
+2. A repository the command names (`-R owner/repo`, `GH_REPO`, or a github.com URL argument): the account that owns it or belongs to its organisation. `fob login` records each account's login and organisations (`GET /user`, `GET /user/orgs`, which is what `read:org` allows), so no mapping is configured.
+3. The current directory's repository, through git's username, as the wrapper did.
+4. Otherwise, outside a repository or for an owner several accounts belong to, a refusal that names the directory to run from or the `-R` to pass.
+
+A public repository none of the accounts belongs to (an issue upstream) uses the current repository's account, the tree the contribution comes from. The wrapper used the directory's account even with `-R`, so a command for another tree's repository failed or acted as the wrong person.
+
 Azure Repos and GitLab come later, through the same helper chosen by host, when a client needs them. Git Credential Manager signs in to Azure Repos through Microsoft Entra ID with the Azure DevOps resource (`499b84ac-1321-427f-aa17-267ca6975798`), finding the tenant from the organisation's `X-VSS-ResourceTenant` header, which omnifob's `azure` sign-in can do with hour-long tokens. It signs in to gitlab.com with its own OAuth app and needs an app per self-hosted instance, or a personal access token; omnifob would register its own app or take a token.
 
 The order: this record, then the `github` integration with `fob git-credential`, then `fob shim gh`, after which the maintainer's machine drops the wrapper and Git Credential Manager.
