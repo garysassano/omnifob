@@ -2744,3 +2744,127 @@ async fn agents_get_a_shorter_copy_of_a_long_session() {
         .unwrap();
     assert_eq!(same.env["AWS_ACCESS_KEY_ID"], "ASIALONG");
 }
+
+/// The portal's account and role lists are followed through `nextToken`.
+#[tokio::test]
+async fn discovery_follows_the_portals_pages() {
+    let (_guard, server) = setup().await;
+    device_login(&server, "paged", 3600).await;
+    Mock::given(method("GET"))
+        .and(path("/assignment/accounts"))
+        .and(query_param("next_token", "accounts-2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "accountList": [{ "accountId": "222222222222", "accountName": "Dev" }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/assignment/accounts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "accountList": [{ "accountId": "111111111111", "accountName": "Prod" }],
+            "nextToken": "accounts-2",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/assignment/roles"))
+        .respond_with(|r: &Request| {
+            let query: HashMap<String, String> = r.url.query_pairs().into_owned().collect();
+            let account = &query["account_id"];
+            let body = match query.get("next_token").map(String::as_str) {
+                None => json!({
+                    "roleList": [{ "roleName": "Admin", "accountId": account }],
+                    "nextToken": format!("roles-{account}"),
+                }),
+                Some(_) => json!({
+                    "roleList": [{ "roleName": "ReadOnly", "accountId": account }],
+                }),
+            };
+            ResponseTemplate::new(200).set_body_json(body)
+        })
+        .mount(&server)
+        .await;
+    let profiles = aws::sso::discover("paged", &config()).await.unwrap();
+    let ids: Vec<_> = profiles.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "paged/dev/Admin",
+            "paged/dev/ReadOnly",
+            "paged/prod/Admin",
+            "paged/prod/ReadOnly"
+        ]
+    );
+}
+
+/// The simulator takes at most 100 resources a call, so 150 candidate
+/// roles are asked about in two calls, and an allowed role in the second
+/// is found.
+#[tokio::test]
+async fn discovery_asks_the_simulator_100_roles_at_a_time() {
+    use omnifob_core::providers::aws::discover::{Source, discover};
+
+    let (_guard, server) = setup().await;
+    device_login(&server, "chunks", 3600).await;
+    Mock::given(method("GET"))
+        .and(path("/federation/credentials"))
+        .respond_with(role_credentials())
+        .mount(&server)
+        .await;
+    let root = r#"{"AWS":"arn:aws:iam::111111111111:root"}"#;
+    let names: Vec<String> = (0..150).map(|i| format!("role-{i:03}")).collect();
+    let sso = "/aws-reserved/sso.amazonaws.com/eu-west-1/";
+    let mut roles: Vec<(&str, &str, &str)> =
+        vec![(sso, "AWSReservedSSO_pe_0123456789abcdef", root)];
+    roles.extend(names.iter().map(|n| ("/", n.as_str(), root)));
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=ListRoles"))
+        .respond_with(iam_roles(&roles))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=SimulatePrincipalPolicy"))
+        .respond_with(|r: &Request| {
+            let body = String::from_utf8_lossy(&r.body).into_owned();
+            let asked: Vec<String> = body
+                .split('&')
+                .filter(|p| p.starts_with("ResourceArns.member."))
+                .map(|p| p.rsplit("%2F").next().unwrap().to_string())
+                .collect();
+            assert!(asked.len() <= 100, "{} resources in one call", asked.len());
+            let results: String = asked
+                .iter()
+                .map(|name| {
+                    let decision = if name == "role-142" { "allowed" } else { "implicitDeny" };
+                    format!(
+                        "<member><EvalResourceName>arn:aws:iam::111111111111:role/{name}</EvalResourceName>\
+                         <EvalResourceDecision>{decision}</EvalResourceDecision></member>"
+                    )
+                })
+                .collect();
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/xml")
+                .set_body_string(format!(
+                    r#"<SimulatePrincipalPolicyResponse xmlns="https://iam.amazonaws.com/doc/2010-05-08/"><SimulatePrincipalPolicyResult><IsTruncated>false</IsTruncated><EvaluationResults><member><EvalActionName>sts:AssumeRole</EvalActionName><EvalResourceName>*</EvalResourceName><EvalDecision>implicitDeny</EvalDecision><ResourceSpecificResults>{results}</ResourceSpecificResults></member></EvaluationResults></SimulatePrincipalPolicyResult><ResponseMetadata><RequestId>1</RequestId></ResponseMetadata></SimulatePrincipalPolicyResponse>"#
+                ))
+        })
+        .expect(2)
+        .mount(&server)
+        .await;
+    let source = Source {
+        account_id: "111111111111".into(),
+        segment: "dev".into(),
+        via_role: "pe".into(),
+        profile_id: "chunks/dev/pe".into(),
+    };
+    let discovery = discover("chunks", &config(), vec![source]).await.unwrap();
+    assert!(discovery.skipped.is_empty(), "{:?}", discovery.skipped);
+    let found: Vec<_> = discovery
+        .found
+        .iter()
+        .map(|f| f.role.role_arn.as_str())
+        .collect();
+    assert_eq!(found, ["arn:aws:iam::111111111111:role/role-142"]);
+}

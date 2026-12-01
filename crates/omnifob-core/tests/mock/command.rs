@@ -222,3 +222,46 @@ async fn credential_process_output_makes_an_aws_profile() {
         "2100-01-01T00:00:00Z"
     );
 }
+
+/// `check` runs the program once and names what it printed and until when,
+/// never the values; `console_url` is the configured page, if any.
+#[tokio::test]
+async fn check_names_what_the_program_printed_and_the_console_is_configured() {
+    let scratch = Scratch::new("omnifob-command-check", Endpoints::default());
+    let dir = scratch.state.join("bin");
+    let counter = dir.join("runs");
+    let helper = script(
+        &dir,
+        "helper",
+        &format!(
+            "echo run >> '{}'\nprintf '{{\"env\":{{\"TOKEN\":\"very-secret\",\"OTHER\":\"x\"}},\"expires_at\":\"2100-01-01T00:00:00Z\"}}'",
+            counter.display()
+        ),
+    );
+    let (config, _) = helper_config(
+        &["/bin/sh", helper.to_str().unwrap()],
+        "console = \"https://console.example.com\"",
+    );
+    let omnifob_core::Integration::Command(c) = &config.integrations["helper"] else {
+        unreachable!()
+    };
+    let said = providers::command::check("helper", c).await.unwrap();
+    assert_eq!(
+        said,
+        "/bin/sh printed OTHER, TOKEN, expiring 2100-01-01 00:00 UTC"
+    );
+    assert!(!said.contains("very-secret"));
+    assert_eq!(runs(&counter), 1);
+    assert_eq!(
+        providers::command::console_url(c).as_deref(),
+        Some("https://console.example.com")
+    );
+
+    let failing = script(&dir, "failing", "echo nope >&2\nexit 3");
+    let (config, _) = helper_config(&["/bin/sh", failing.to_str().unwrap()], "");
+    let omnifob_core::Integration::Command(c) = &config.integrations["helper"] else {
+        unreachable!()
+    };
+    assert!(providers::command::check("helper", c).await.is_err());
+    assert_eq!(providers::command::console_url(c), None);
+}
