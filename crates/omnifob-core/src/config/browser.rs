@@ -8,6 +8,10 @@ use serde::Deserialize;
 
 use crate::Profile;
 
+mod system;
+
+pub use system::{DefaultConsole, default_console};
+
 /// A browser, or one profile of a browser, that integrations open their
 /// sign-ins and consoles in, so that each integration's sessions stay where
 /// they belong.
@@ -838,7 +842,9 @@ fn wsl_windows_root(root: WindowsRoot) -> Option<PathBuf> {
         ProgramFilesX86 => Some(wsl_c_drive().join("Program Files (x86)")),
         LocalAppData => {
             static LOCAL_APP_DATA: OnceLock<Option<PathBuf>> = OnceLock::new();
-            LOCAL_APP_DATA.get_or_init(wsl_local_app_data).clone()
+            LOCAL_APP_DATA
+                .get_or_init(|| wsl_windows_folder("LOCALAPPDATA"))
+                .clone()
         }
     }
 }
@@ -868,14 +874,16 @@ fn automount_root(conf: &str) -> Option<String> {
     None
 }
 
-fn wsl_local_app_data() -> Option<PathBuf> {
+/// The folder a Windows environment variable such as `LOCALAPPDATA` names,
+/// as WSL sees it.
+fn wsl_windows_folder(var: &str) -> Option<PathBuf> {
     use std::process::{Command, Stdio};
     if !crate::platform::wsl_interop() {
         return None;
     }
     // cmd.exe warns about a Linux working directory, so start it in C:.
     let output = Command::new("cmd.exe")
-        .args(["/d", "/c", "echo %LOCALAPPDATA%"])
+        .args(["/d", "/c", &format!("echo %{var}%")])
         .current_dir(wsl_c_drive())
         .stdin(Stdio::null())
         .stderr(Stdio::null())

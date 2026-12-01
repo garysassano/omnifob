@@ -3,6 +3,7 @@
 use std::process::{Command, Stdio};
 
 use anyhow::Context;
+use omnifob_core::config::{DefaultConsole, default_console};
 use omnifob_core::{Config, Profile};
 
 /// Opens `url` in the browser that integration `name` names in `[browsers]`,
@@ -16,15 +17,30 @@ pub(crate) fn open(config: &Config, name: &str, url: &str) -> anyhow::Result<()>
 
 /// Opens `url`, the console of `profile`, in its integration's browser,
 /// isolated from other profiles' consoles as that browser's `isolate` says,
-/// or in the system's default browser.
+/// or in the system's default browser, isolated where fob can.
 pub(crate) fn open_console(config: &Config, profile: &Profile, url: &str) -> anyhow::Result<()> {
     if !omnifob_core::providers::console_signs_in(config, profile) {
         return open(config, &profile.integration, url);
     }
     match config.browser_for(&profile.integration)? {
         Some(browser) => run(browser.console_command_for(url, profile)?),
-        None => open_default(url),
+        None => open_default_console(profile, url),
     }
+}
+
+/// Opens an AWS console in the system's default browser, kept apart from
+/// other profiles' consoles when fob recognises the browser and can, and
+/// through the opener otherwise, with a hint when one would help.
+fn open_default_console(profile: &Profile, url: &str) -> anyhow::Result<()> {
+    match default_console() {
+        DefaultConsole::Apart(browser) => match browser.console_command_for(url, profile) {
+            Ok(command) => return run(command),
+            Err(e) => tracing::debug!("{e:#}; opening the console through the opener"),
+        },
+        DefaultConsole::Shared { hint: Some(hint) } => eprintln!("fob: {hint}"),
+        DefaultConsole::Shared { hint: None } => {}
+    }
+    open_default(url)
 }
 
 /// Opens `url` in the system's default browser without waiting for it. On
