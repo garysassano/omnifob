@@ -1,6 +1,6 @@
 //! The keys of the `github` integration.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// One GitHub account, whose token gh, git and other tools get.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -35,7 +35,7 @@ pub struct GitHubConfig {
 }
 
 /// How a `github` integration signs in.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum GitHubSignIn {

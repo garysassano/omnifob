@@ -124,14 +124,6 @@ pub(super) fn lock_name(integration: &str) -> String {
 
 pub(super) const RENEW_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn sign_in_name(sign_in: GitHubSignIn) -> &'static str {
-    match sign_in {
-        GitHubSignIn::Oauth => "oauth",
-        GitHubSignIn::Token => "token",
-        GitHubSignIn::App => "app",
-    }
-}
-
 fn pending_key(integration: &str) -> String {
     format!("github/{integration}/pending")
 }
@@ -553,10 +545,9 @@ pub(super) struct Stored {
     pub(super) refresh_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) refresh_expires_at: Option<jiff::Timestamp>,
-    /// How this token was obtained (`oauth`, `token`, `app`), if recorded.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) sign_in: Option<String>,
-    /// The OAuth app `client_id` used for `sign_in = "oauth"`, if recorded.
+    /// How this token was obtained (`oauth`, `token`, or `app`).
+    pub(super) sign_in: GitHubSignIn,
+    /// The OAuth app `client_id` used for `sign_in = "oauth"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) client_id: Option<String>,
 }
@@ -804,7 +795,7 @@ pub(crate) async fn keep_token(
             expires_at: account.expires_at,
             refresh_token,
             refresh_expires_at,
-            sign_in: Some(sign_in_name(config.sign_in).to_string()),
+            sign_in: config.sign_in,
             client_id: (config.sign_in == GitHubSignIn::Oauth)
                 .then(|| config.client_id.clone())
                 .flatten(),
@@ -833,24 +824,18 @@ pub fn is_signed_in(integration: &str) -> anyhow::Result<bool> {
 }
 
 /// Whether the stored sign-in matches `config`: same account, same `sign_in`
-/// method (when recorded), same `client_id` for OAuth (when recorded), and
-/// still usable.
+/// method, same `client_id` for OAuth, and still usable.
 pub fn session_matches(integration: &str, config: &GitHubConfig) -> anyhow::Result<bool> {
     let Some(stored) = store::get::<Stored>(&token_key(integration))? else {
         return Ok(false);
     };
-    if !usable_stored(&stored) || !config.username.eq_ignore_ascii_case(&stored.login) {
-        return Ok(false);
-    }
-    if let Some(sign_in) = &stored.sign_in
-        && sign_in != sign_in_name(config.sign_in)
+    if !usable_stored(&stored)
+        || !config.username.eq_ignore_ascii_case(&stored.login)
+        || stored.sign_in != config.sign_in
     {
         return Ok(false);
     }
-    if config.sign_in == GitHubSignIn::Oauth
-        && let Some(id) = &stored.client_id
-        && config.client_id.as_deref() != Some(id.as_str())
-    {
+    if config.sign_in == GitHubSignIn::Oauth && stored.client_id != config.client_id {
         return Ok(false);
     }
     Ok(true)
