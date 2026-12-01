@@ -275,7 +275,7 @@ struct Failure {
 impl From<omnifob_core::Error> for Failure {
     fn from(e: omnifob_core::Error) -> Self {
         let e = anyhow::Error::from(e);
-        let (code, details) = omnifob_core::classify(&e);
+        let (code, details) = crate::classify(&e);
         Self {
             message: format!("{e:#}"),
             code,

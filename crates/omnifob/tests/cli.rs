@@ -980,9 +980,23 @@ async fn failures_carry_a_code_for_agents_and_scripts() {
     assert_eq!(error["code"], "login_required", "{error}");
     assert_eq!(error["integration"], "acme", "{error}");
     assert_eq!(error["run"], "fob login acme", "{error}");
+    // Identity Center signs in in two steps, which an agent can start.
+    assert_eq!(error["two_step"], true, "{error}");
+    assert_eq!(error["start"], "fob login acme --start --json", "{error}");
+    assert_eq!(error["wait"], "fob login acme --wait", "{error}");
     let (stdout, _) = texts(&fob.run(&["check", "--json"]));
     let rows: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(rows[0]["code"], "login_required", "{rows}");
+    assert_eq!(rows[0]["two_step"], true, "{rows}");
+    // A token only the user can paste cannot.
+    let mut config = portal_config("acme");
+    config.push_str("\n[integrations.tok]\ntype = \"token\"\npreset = \"hetzner\"\n");
+    fob.write_config(&config);
+    let (stdout, _) = texts(&fob.run(&["check", "--integration", "tok", "--json"]));
+    let rows: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(rows[0]["code"], "login_required", "{rows}");
+    assert_eq!(rows[0]["two_step"], false, "{rows}");
+    assert!(rows[0].get("start").is_none(), "{rows}");
 
     fob.write_config("[integrations.acme\nbroken");
     let error = error_line(&fob.run_as_agent(&["list"]));

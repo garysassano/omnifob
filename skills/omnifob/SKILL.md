@@ -24,7 +24,7 @@ fob keeps the user's sign-ins and hands out short-lived credentials per profile.
 
    Azure and Google profiles also give the command a local endpoint their SDKs use (`DefaultAzureCredential`, Google's Application Default Credentials), so code that uses those SDKs works under `fob exec` without `az login` or `gcloud auth application-default login`. For a long-running AWS command (a dev server), `fob exec <profile> --server -- <command>` serves renewed credentials to the SDKs.
 
-3. Pick the least-privileged profile that does the job (a read-only role to look, a deploy role to deploy). Ask before using an admin or production profile the user did not name. `fob list` shows each profile's environment and access level (`fob list --json`: `env`, `access`); a trailing `?` (`"env_source": "name"`) is fob's guess from the id, so treat an unlabelled or guessed profile with care rather than as safe. A profile noted `(signed out)` needs `fob login` first.
+3. Pick the least-privileged profile that does the job (a read-only role to look, a deploy role to deploy). Ask before using an admin or production profile the user did not name. `fob list` shows each profile's environment and access level (`fob list --json`: `env`, `access`); a trailing `?` (`"env_source": "name"`) is fob's guess from the id, so treat an unlabelled or guessed profile with care rather than as safe. A profile noted `(signed out)` needs `fob login` first; one noted `(sign-in may have ended)` has an expired token that renews only while the portal session lasts, so run `fob check --integration <integration>` before relying on it.
 
 For GitHub, run `gh` and `git` as usual when the user has set fob up for them (a `gh` from `fob shim gh`, git's `credential.helper` set to `fob git-credential`): each picks the account for the repository it acts on, so run gh in that repository or pass `-R owner/repo`. `gh auth` other than `status` is refused there; never work around it with `gh auth login` or a token of your own.
 
@@ -34,27 +34,27 @@ For AWS, profiles exported with `fob export aws-config` work without fob in the 
 
 ## Never
 
-- Print credentials: no `fob creds` (except `--format credential-process`, `fnox`, `k8s-exec` or `gcp-executable` inside the config of a tool that reads it), `fob env`, `fob use` or `fob console --print`, and no `env`, `printenv` or `echo $AWS_SECRET_ACCESS_KEY` inside `fob exec`. Under an agent, fob refuses the first ones; that refusal is not something to work around.
+- Print credentials: no `fob creds` (except `--format credential-process`, `fnox`, `k8s-exec` or `gcp-executable` inside the config of a tool that reads it), `fob env`, `fob use`, `fob console --print` or (over SSH, where copying goes through the terminal) `fob console --copy`, and no `env`, `printenv` or `echo $AWS_SECRET_ACCESS_KEY` inside `fob exec`. Under an agent, fob refuses the first ones; that refusal is not something to work around.
 - Change the user's setup unprompted: `fob login --force`, `fob logout`, `fob revoke`, `fob rename`, `fob add`, `fob shim`, `fob import ... --write`, `fob discover ... --write`, `fob export ... --write`, `fob cf add-template`, or edits to `~/.config/omnifob/config.toml` (including its `[agent]` section).
 
 ## When fob says no
 
 When fob fails, the last line of its stderr is `fob-error: ` followed by JSON: a `code`, the `message`, and the values that go with the code. Act on the code, not the wording:
 
-- `login_required` (`integration`, `run`): the sign-in lapsed. Either ask the user to run `fob login <integration>`, or sign in yourself:
-  - Identity Center (`aws-sso`), Azure, and GitHub with `sign_in = "oauth"` (the default) and a `client_id`: run `fob login <integration> --start`. It opens the approval page on the user's screen, prints the URL and code, and returns at once; add `--json` to read them from stdout. Tell the user both, then run `fob login <integration> --wait` with a 15-minute timeout; it returns once they approve.
-  - Google Cloud, Cloudflare OAuth and `aws-login`: run `fob login <integration>` with a 15-minute timeout and tell the user to approve the sign-in in the browser window that opens on their screen. Where fob cannot open a browser (over SSH, in a container) it prints a URL instead; pass it to the user.
+- `login_required` (`integration`, `run`, `two_step`, and with `two_step` true `start` and `wait`): the sign-in lapsed. Either ask the user to run `fob login <integration>`, or sign in yourself:
+  - `two_step` true (Identity Center `aws-sso`, Azure, and GitHub with `sign_in = "oauth"`, the default, and a `client_id`): run `start` (`fob login <integration> --start --json`). It opens the approval page on the user's screen, prints the URL and code (as JSON on stdout with `--json`), and returns at once. Tell the user both, then run `wait` (`fob login <integration> --wait`) with a 15-minute timeout; it returns once they approve.
+  - Google Cloud, Cloudflare OAuth and `aws-login` (`two_step` false, signed in through a browser): run `fob login <integration>` with a 15-minute timeout and tell the user to approve the sign-in in the browser window that opens on their screen. Where fob cannot open a browser (over SSH, in a container) it prints a URL instead; pass it to the user.
   - Tokens, IAM users' keys and Cloudflare bootstrap tokens (`token`, `aws-iam`, `cloudflare-token`, `github` with `sign_in = "token"`, where `--start` says so; a `github` integration with `sign_in = "app"`, which signs in through a local browser redirect; and a `github` integration with no `client_id` yet, whose first sign-in registers the OAuth app in the user's terminal) and `command` helpers: fob cannot complete these under an agent. Ask the user to run `fob login <integration>` themselves.
 
   Either returns at once, without opening anything, while the sign-in still works.
 - `profile_ambiguous` (`candidates`, `matches`, `query`): name the profile by one of the full ids in `candidates`. With a single candidate from "this directory's default", the user mapped the working directory to that profile; name it in full.
 - `profile_not_found` (`query`): no profile matches; look in `fob list`. When the query came from `[directories]`, the user's entry is stale; tell them.
-- `not_open_to_agents` (`profile`): the user limited agents to some profiles. Use an allowed one, or ask the user to run the command.
+- `not_open_to_agents` (`profile`, or `integration` from `fob discover aws`, or `account` from `fob gh`): the user limited agents to some profiles. Use an allowed one, or ask the user to run the command.
 - `mfa_required` (`profile`, `run`): ask the user to run the `run` command (`fob exec <profile> -- true`) in their terminal, then retry.
-- `vault_locked`: the user keeps secrets in an encrypted vault that has not been unlocked since boot. Ask them to run any `fob` command (`fob status`) in their terminal to enter the passphrase, then retry; never ask for the passphrase or set `OMNIFOB_VAULT_PASSPHRASE` yourself.
-- `use_exec` (`run`): the command would print credentials or change a shell you do not keep; run what you need as `fob exec <profile> -- <command>`, or, for a console URL, what `run` says (`fob console <profile>`, which opens the user's browser).
+- `vault_locked` (`vault`): the user keeps secrets in an encrypted vault that has not been unlocked since boot. Ask them to run any `fob` command (`fob status`) in their terminal to enter the passphrase, then retry; never ask for the passphrase or set `OMNIFOB_VAULT_PASSPHRASE` yourself.
+- `use_exec` (`run`, `profile`): the command would print credentials or change a shell you do not keep; run what you need as `fob exec <profile> -- <command>`, or, for a console URL, what `run` says (`fob console <profile>`, which opens the user's browser).
 - `config_invalid` (`path`): the message names the key and why (`chained.prod: duration must be...`). Tell the user; do not edit the config yourself.
-- `integration_not_found` (`configured`): use one of the configured names.
+- `integration_not_found` (`integration`, `configured`): use one of the configured names.
 - `other`: read the message. Some it may be:
   - "would both be the profile" or "two profiles of '...' would both be": two accounts or configured roles would share a profile id. Report it; the user renames one.
   - "could not check the token ... try again later" or "could not reach": the provider is down or unreachable, and the token may be fine; retry later. "the token was rejected" means the token itself is refused and the user must replace it.
