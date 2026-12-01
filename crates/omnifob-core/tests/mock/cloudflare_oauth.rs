@@ -101,7 +101,7 @@ async fn browser_login(
             let mut s = std::net::TcpStream::connect(("127.0.0.1", 8977)).unwrap();
             write!(
                 s,
-                "GET /callback?code=code-1&state={state} HTTP/1.1\r\nHost: x\r\n\r\n"
+                "GET /callback?code=code-1&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
             )
             .unwrap();
             let mut reply = String::new();

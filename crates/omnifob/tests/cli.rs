@@ -2717,7 +2717,7 @@ fn browser_sign_in(fob: &Fob, args: &[&str], extra: &str) -> SignedInThroughBrow
     let mut socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     write!(
         socket,
-        "GET /{callback}?code=code-1&state={}{extra} HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET /{callback}?code=code-1&state={}{extra} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
         query["state"]
     )
     .unwrap();
