@@ -334,11 +334,91 @@ async fn a_server_error_during_renewal_keeps_the_session() {
         .await
         .unwrap_err();
     assert!(matches!(err, Error::Other(_)), "{err}");
+    let message = format!("{err:#}");
     assert!(
-        format!("{err:#}").contains("could not renew the sign-in for 'outage'"),
-        "{err:#}"
+        message.contains("could not renew the sign-in for 'outage'")
+            && message.contains("InternalServerException: InternalServerException"),
+        "{message}"
+    );
+    // One line, not the SDK's dump of the response.
+    assert!(
+        !message.contains("SdkBody") && !message.contains("headers"),
+        "{message}"
     );
     assert!(aws::sso::session("outage").unwrap().unwrap().1, "kept");
+}
+
+/// How Identity Center answers a refresh for a session that ended hours
+/// ago, seen live: `InvalidRequestException` with no reason.
+fn ended_session_error() -> ResponseTemplate {
+    ResponseTemplate::new(400)
+        .insert_header("x-amzn-errortype", "InvalidRequestException")
+        .insert_header("x-amzn-requestid", "req-1")
+        .set_body_json(json!({
+            "error": "invalid_request",
+            "error_description": "Invalid request",
+            "location": null,
+            "reason": null,
+        }))
+}
+
+/// `InvalidRequestException` because of the portal's KMS key.
+fn kms_error() -> ResponseTemplate {
+    ResponseTemplate::new(400)
+        .insert_header("x-amzn-errortype", "InvalidRequestException")
+        .set_body_json(json!({
+            "error": "invalid_request",
+            "error_description": "The KMS key is disabled",
+            "reason": "KMS_DisabledException",
+        }))
+}
+
+#[tokio::test]
+async fn a_renewal_answered_invalid_request_asks_for_sign_in() {
+    let (_guard, server) = setup().await;
+    device_login(&server, "ended", 0).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .and(body_partial_json(json!({ "grantType": "refresh_token" })))
+        .respond_with(ended_session_error())
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = aws::sso::credentials("ended", &config(), "111111111111", "Admin")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NeedsLogin { .. }), "{err}");
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("the IAM Identity Center session for 'ended' has ended"),
+        "{message}"
+    );
+    assert!(aws::sso::session("ended").unwrap().is_none(), "forgotten");
+}
+
+#[tokio::test]
+async fn a_renewal_refused_over_the_kms_key_keeps_the_session() {
+    let (_guard, server) = setup().await;
+    device_login(&server, "kms", 0).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .and(body_partial_json(json!({ "grantType": "refresh_token" })))
+        .respond_with(kms_error())
+        .mount(&server)
+        .await;
+
+    let err = aws::sso::credentials("kms", &config(), "111111111111", "Admin")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::Other(_)), "{err}");
+    let message = format!("{err:#}");
+    assert!(
+        message
+            .contains("InvalidRequestException: The KMS key is disabled (KMS_DisabledException)"),
+        "{message}"
+    );
+    assert!(aws::sso::session("kms").unwrap().is_some(), "kept");
 }
 
 #[tokio::test]
@@ -565,11 +645,12 @@ async fn signing_out_renews_an_expired_token_to_end_the_session() {
 async fn signing_out_reports_a_renewal_that_fails_for_now() {
     let (_guard, server) = setup().await;
     device_login(&server, "later", 0).await;
-    // A request error not documented as final, which the SDK does not retry.
+    // A request error the portal's KMS key causes, which its administrator
+    // can fix and the SDK does not retry.
     Mock::given(method("POST"))
         .and(path("/token"))
         .and(body_partial_json(json!({ "grantType": "refresh_token" })))
-        .respond_with(aws_error(400, "InvalidRequestException"))
+        .respond_with(kms_error())
         .mount(&server)
         .await;
     Mock::given(method("POST"))

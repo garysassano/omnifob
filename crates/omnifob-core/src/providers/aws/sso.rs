@@ -186,20 +186,67 @@ fn network_controls_denied<E>(e: &SdkError<E, HttpResponse>) -> bool {
         .is_some_and(|body| body.windows(needle.len()).any(|w| w == needle))
 }
 
-/// An SDK error as the user sees it, saying so when network controls refused
-/// the call, since connecting to the right network fixes it and signing in
-/// again does not.
+/// The JSON body of an error answer, when it has one.
+fn error_body<E>(e: &SdkError<E, HttpResponse>) -> Option<serde_json::Value> {
+    serde_json::from_slice(e.raw_response()?.body().bytes()?).ok()
+}
+
+/// The `reason` an IAM Identity Center error answer gives, if any: KMS
+/// trouble with a customer managed key (`KMS_DisabledException` and the
+/// like), or [`NETWORK_CONTROLS_DENIED`].
+fn error_reason<E>(e: &SdkError<E, HttpResponse>) -> Option<String> {
+    error_body(e)?
+        .get("reason")?
+        .as_str()
+        .filter(|r| !r.is_empty())
+        .map(str::to_string)
+}
+
+/// An SDK error as the user sees it: for an answer from the service, its
+/// code, description, reason and request ID on one line rather than the
+/// SDK's dump of the whole response; saying so when network controls
+/// refused the call, since connecting to the right network fixes it and
+/// signing in again does not.
 fn describe<E>(e: &SdkError<E, HttpResponse>) -> String
 where
-    E: std::error::Error + 'static,
+    E: std::error::Error + ProvideErrorMetadata + 'static,
 {
+    let text = match e {
+        SdkError::ServiceError(service) => {
+            let body = error_body(e);
+            let field = |key: &str| {
+                body.as_ref()
+                    .and_then(|b| b.get(key))
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            };
+            let mut text = service.err().code().unwrap_or("an error").to_string();
+            if let Some(description) = service
+                .err()
+                .message()
+                .map(str::to_string)
+                .or_else(|| field("error_description"))
+                .or_else(|| field("message"))
+            {
+                text.push_str(&format!(": {description}"));
+            }
+            if let Some(reason) = field("reason") {
+                text.push_str(&format!(" ({reason})"));
+            }
+            if let Some(id) = aws_sdk_ssooidc::operation::RequestId::request_id(e) {
+                text.push_str(&format!(" [request ID {id}]"));
+            }
+            text
+        }
+        _ => DisplayErrorContext(e).to_string(),
+    };
     if network_controls_denied(e) {
         format!(
-            "IAM Identity Center's network controls refused the request, which has to come through a network or VPC endpoint your organization allows; connect to it (for example through the VPN) and try again ({})",
-            DisplayErrorContext(e)
+            "IAM Identity Center's network controls refused the request, which has to come through a network or VPC endpoint your organization allows; connect to it (for example through the VPN) and try again ({text})"
         )
     } else {
-        DisplayErrorContext(e).to_string()
+        text
     }
 }
 
@@ -804,16 +851,22 @@ async fn refresh(token: &SsoToken) -> std::result::Result<SsoToken, RefreshError
                 // at Identity Center is intact.
                 return RefreshError::Transient(anyhow!("{}", describe(&e)));
             }
-            let refused = matches!(
-                e.as_service_error(),
+            // `InvalidRequestException` without a reason is final too: the
+            // same refresh token and client get the same answer however often
+            // they are sent, as Identity Center answers a session that ended
+            // hours ago. With a KMS reason the key is at fault, which its
+            // administrator can fix, so the session is kept.
+            let refused = match e.as_service_error() {
                 Some(
                     CreateTokenError::InvalidGrantException(_)
-                        | CreateTokenError::ExpiredTokenException(_)
-                        | CreateTokenError::InvalidClientException(_)
-                        | CreateTokenError::UnauthorizedClientException(_)
-                        | CreateTokenError::AccessDeniedException(_)
-                )
-            );
+                    | CreateTokenError::ExpiredTokenException(_)
+                    | CreateTokenError::InvalidClientException(_)
+                    | CreateTokenError::UnauthorizedClientException(_)
+                    | CreateTokenError::AccessDeniedException(_),
+                ) => true,
+                Some(CreateTokenError::InvalidRequestException(_)) => error_reason(&e).is_none(),
+                _ => false,
+            };
             let client_refused = matches!(
                 e.as_service_error(),
                 Some(
@@ -821,7 +874,7 @@ async fn refresh(token: &SsoToken) -> std::result::Result<SsoToken, RefreshError
                         | CreateTokenError::UnauthorizedClientException(_)
                 )
             );
-            let source = anyhow!("{}", DisplayErrorContext(&e));
+            let source = anyhow!("{}", describe(&e));
             if refused {
                 RefreshError::Refused {
                     client_refused,
