@@ -460,8 +460,8 @@ async fn is_installed(token: &str, app_id: u64) -> anyhow::Result<bool> {
 
 /// Renews the token of a GitHub App or OAuth app sign-in with its refresh
 /// token (an OAuth app's device-flow token without the client secret, as
-/// GitHub documents), under a lock so two processes do not spend the same refresh token; another one
-/// that renewed meanwhile wins.
+/// GitHub documents), under a lock so two processes do not spend the same
+/// refresh token; another one that renewed meanwhile wins.
 ///
 /// The rotated token and refresh token are stored immediately without an
 /// extra `GET /user` call, so a transient error after rotation cannot discard
@@ -474,7 +474,7 @@ pub(super) async fn renew(integration: &str, config: &GitHubConfig) -> Result<St
     if !super::due(&current) {
         return Ok(current);
     }
-    let app = match config.sign_in {
+    let app = match current.sign_in {
         GitHubSignIn::App => match store::get::<App>(&app_key(integration))? {
             Some(app) => Some(app),
             None => {
@@ -484,16 +484,13 @@ pub(super) async fn renew(integration: &str, config: &GitHubConfig) -> Result<St
                 ));
             }
         },
-        _ => None,
+        GitHubSignIn::Oauth | GitHubSignIn::Token => None,
     };
-    let client_id = config
-        .client_id
-        .clone()
-        .or_else(|| current.client_id.clone());
-    let client = match (&app, client_id.as_deref()) {
-        (Some(app), _) => Client::App(app),
-        (None, Some(id)) => Client::OAuth(id),
-        (None, None) => {
+    // The app that issued the refresh token, which only it accepts.
+    let client = match (current.sign_in, &app, current.client_id.as_deref()) {
+        (GitHubSignIn::App, Some(app), _) => Client::App(app),
+        (GitHubSignIn::Oauth, _, Some(id)) => Client::OAuth(id),
+        _ => {
             return Err(Error::needs_login(
                 integration,
                 format!("'{integration}' has no client_id to renew its sign-in through"),
