@@ -325,10 +325,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             force,
             start,
             wait,
+            json,
         } => {
             let integration = app.pick_integration(integration.as_deref(), "login")?;
             if start {
-                app.login_start(&integration, no_browser, force).await?;
+                app.login_start(&integration, no_browser, force, json)
+                    .await?;
                 return Ok(ExitCode::SUCCESS);
             }
             if wait {

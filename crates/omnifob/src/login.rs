@@ -681,21 +681,26 @@ impl App {
 
     /// `fob login --start`: starts a device sign-in, shows where to approve
     /// it, and returns, leaving `fob login --wait` to finish it. A sign-in
-    /// that still works is kept, as `fob login` keeps it.
+    /// that still works is kept, as `fob login` keeps it, and a sign-in
+    /// started earlier is forgotten then, so `--wait` does not wait on it.
+    /// With `json`, what to show the person also goes to stdout as JSON.
     pub(crate) async fn login_start(
         &self,
         name: &str,
         no_browser: bool,
         force: bool,
+        json: bool,
     ) -> anyhow::Result<()> {
         let integration = self.config.integration(name)?;
-        if !matches!(
-            integration,
-            Integration::AwsSso(_) | Integration::Azure(_) | Integration::GitHub(_)
-        ) {
-            bail!(two_step_only(name));
+        if !is_two_step(integration) {
+            bail!(two_step_only(name, integration));
         }
         if !force && self.keeps_sign_in(name, integration).await {
+            forget_pending_login(name, integration)?;
+            if json {
+                let kept = serde_json::json!({ "integration": name, "status": "kept" });
+                println!("{}", serde_json::to_string_pretty(&kept)?);
+            }
             return Ok(());
         }
         let (url, code, expires_at) = match integration {
@@ -724,6 +729,17 @@ impl App {
             "fob: then run `fob login {name} --wait`, before the code expires at {}",
             expires_at.strftime("%H:%M UTC")
         );
+        if json {
+            let started = serde_json::json!({
+                "integration": name,
+                "status": "started",
+                "url": url,
+                "code": code,
+                "expires_at": expires_at.to_string(),
+                "wait": format!("fob login {name} --wait"),
+            });
+            println!("{}", serde_json::to_string_pretty(&started)?);
+        }
         Ok(())
     }
 
@@ -731,14 +747,19 @@ impl App {
     /// person approves it.
     pub(crate) async fn login_wait(&self, name: &str) -> anyhow::Result<()> {
         let integration = self.config.integration(name)?;
+        if !is_two_step(integration) {
+            bail!(two_step_only(name, integration));
+        }
         let pending = match integration {
             Integration::AwsSso(_) => aws::sso::has_pending_login(name)?,
             Integration::Azure(_) => azure::has_pending_login(name)?,
             Integration::GitHub(_) => github::has_pending_login(name)?,
-            _ => bail!(two_step_only(name)),
+            _ => unreachable!("checked above"),
         };
-        // `--start` kept a sign-in that works, so there is nothing to wait for.
+        // `--start` kept a sign-in that works, so there is nothing to wait
+        // for; a sign-in started before it, its code expired, goes too.
         if !pending && self.keeps_sign_in(name, integration).await {
+            forget_pending_login(name, integration)?;
             return Ok(());
         }
         match integration {
@@ -857,10 +878,51 @@ impl App {
     }
 }
 
-/// Why `--start` and `--wait` do not apply to integration `name`.
-fn two_step_only(name: &str) -> String {
+/// Whether `fob login --start` and `--wait` apply to `integration`.
+fn is_two_step(integration: &Integration) -> bool {
+    match integration {
+        Integration::AwsSso(_) | Integration::Azure(_) => true,
+        Integration::GitHub(c) => c.sign_in == GitHubSignIn::Oauth,
+        _ => false,
+    }
+}
+
+/// Forgets the device sign-in `--start` began for `name`, if any.
+fn forget_pending_login(name: &str, integration: &Integration) -> anyhow::Result<()> {
+    match integration {
+        Integration::AwsSso(_) => aws::sso::forget_pending_login(name),
+        Integration::Azure(_) => azure::forget_pending_login(name),
+        Integration::GitHub(_) => github::forget_pending_login(name),
+        _ => Ok(()),
+    }
+}
+
+/// Why `--start` and `--wait` do not apply to integration `name`, and how
+/// it signs in instead.
+fn two_step_only(name: &str, integration: &Integration) -> String {
+    let instead = match integration {
+        Integration::AwsIam(_) => format!(
+            "`fob login {name}` asks for the IAM user's access key, or reads it from --token-stdin"
+        ),
+        Integration::Token(_) => format!(
+            "`fob login {name}` asks for the token, or reads it from --token-stdin or --from-clipboard"
+        ),
+        Integration::Cloudflare(c) if !c.uses_oauth() => format!(
+            "`fob login {name}` asks for the bootstrap token, or reads it from --token-stdin or --from-clipboard"
+        ),
+        Integration::GitHub(c) if c.sign_in == GitHubSignIn::Token => format!(
+            "'{name}' signs in with a pasted token (`fob login {name}`, or --token-stdin / --from-clipboard)"
+        ),
+        Integration::Command(_) => {
+            format!("`fob login {name}` runs the integration's configured command")
+        }
+        Integration::AwsLogin(_) | Integration::Gcp(_) => format!(
+            "`fob login {name}` signs in to '{name}' through a browser on this machine, or with --device-code through a code pasted back here"
+        ),
+        _ => format!("`fob login {name}` signs in to '{name}' through a browser on this machine"),
+    };
     format!(
-        "--start and --wait apply to device sign-ins (AWS IAM Identity Center, Azure, and GitHub with an OAuth app); `fob login {name}` signs in to '{name}' through a browser on this machine instead"
+        "--start and --wait apply to device sign-ins (AWS IAM Identity Center, Azure, and GitHub with an OAuth app); {instead}"
     )
 }
 

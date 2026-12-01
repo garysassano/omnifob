@@ -72,6 +72,10 @@ pub(crate) enum Command {
             conflicts_with_all = ["token_stdin", "from_clipboard", "device_code", "force", "no_browser"]
         )]
         wait: bool,
+        /// With --start: also print the link, the code, when it expires and
+        /// the command that finishes the sign-in as JSON on stdout, for agents
+        #[arg(long, requires = "start")]
+        json: bool,
     },
     /// Add an integration to the config: pick a type and answer a few
     /// questions, or give everything as options

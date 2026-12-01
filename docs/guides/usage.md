@@ -17,7 +17,8 @@ fob login                 # pick the integration from a fuzzy list (fob logout t
 fob login acme --force    # sign in again even though the stored sign-in works
 fob login acme --no-browser    # print the links to open yourself instead of asking (automatic over SSH)
 fob login acme --device-code   # approve with a code on another device (automatic over SSH and without a display)
-fob login acme --start    # print the device code and return (Identity Center, Azure) ...
+fob login acme --start    # print the device code and return (Identity Center, Azure, GitHub) ...
+fob login acme --start --json  # the same, with the link, code and expiry as JSON on stdout
 fob login acme --wait     # ... then finish once it is approved, in another process
 fob list                  # acme/prod/AdministratorAccess  prod?  admin?, cf/personal/workers  write, ...
 fob list prod admin       # only the profiles those words match
