@@ -247,8 +247,11 @@ async fn start_device(client_id: &str) -> anyhow::Result<(PendingDevice, DeviceS
             .unwrap_or_else(|_| "an answer omnifob does not understand".to_string());
         anyhow::anyhow!("GitHub refused to start the sign-in: {detail}")
     })?;
+    check_verification_uri(&device.verification_uri)?;
     let expires_at = jiff::Timestamp::now()
-        .saturating_add(jiff::SignedDuration::from_secs(device.expires_in as i64))
+        .saturating_add(jiff::SignedDuration::from_secs(
+            i64::try_from(device.expires_in).unwrap_or(i64::MAX),
+        ))
         .unwrap_or(jiff::Timestamp::MAX);
     Ok((
         PendingDevice {
@@ -264,6 +267,31 @@ async fn start_device(client_id: &str) -> anyhow::Result<(PendingDevice, DeviceS
             expires_at,
         },
     ))
+}
+
+/// Checks that a device sign-in's `verification_uri` is a web URL pointing at
+/// github.com (or the configured `github_web` origin in tests), so a tampered
+/// response cannot send the OS opener to another scheme or host.
+fn check_verification_uri(uri: &str) -> anyhow::Result<()> {
+    crate::config::check_web_url(uri)?;
+    let parsed = reqwest::Url::parse(uri)?;
+    let is_github = parsed.scheme() == "https"
+        && parsed.host_str().is_some_and(|h| {
+            h.eq_ignore_ascii_case("github.com") || h.eq_ignore_ascii_case("www.github.com")
+        });
+    if is_github {
+        return Ok(());
+    }
+    if let Ok(base) = reqwest::Url::parse(&web_base())
+        && parsed.origin() == base.origin()
+    {
+        return Ok(());
+    }
+    bail!(
+        "GitHub returned an unexpected verification URL: {}://{}",
+        parsed.scheme(),
+        parsed.host_str().unwrap_or_default()
+    )
 }
 
 #[derive(Deserialize)]
@@ -976,5 +1004,19 @@ mod tests {
     #[test]
     fn profile_ids_name_the_login() {
         assert_eq!(profile_id("work", "Octo-Cat"), "work/octo-cat/github");
+    }
+
+    #[test]
+    fn verification_uri_must_be_github_web_url() {
+        assert!(check_verification_uri("https://github.com/login/device").is_ok());
+        for bad in [
+            "http://github.com/login/device",
+            "https://evil.example/login/device",
+            "file:///etc/passwd",
+            "ms-msdt:/id",
+            "--gpu-launcher=calc",
+        ] {
+            assert!(check_verification_uri(bad).is_err(), "{bad:?}");
+        }
     }
 }

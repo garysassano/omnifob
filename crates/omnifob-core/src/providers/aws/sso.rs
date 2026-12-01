@@ -471,6 +471,7 @@ async fn browser_sign_in(
         Some(endpoint) if service_endpoint(OIDC_ENDPOINT_VARIABLE).is_none() => endpoint.clone(),
         _ => authorization_endpoint(&config.sso_region).await?,
     };
+    crate::config::check_web_url(&endpoint).context("invalid authorization endpoint")?;
     let pkce = oauth::Pkce::new()?;
     prompt(&SignInPrompt {
         url: authorize_url(
@@ -560,12 +561,14 @@ async fn start_device(
         .send()
         .await
         .map_err(|e| anyhow!("starting device sign-in: {}", describe(&e)))?;
+    let url = device
+        .verification_uri_complete()
+        .or(device.verification_uri())
+        .context("no verification URL returned")?
+        .to_string();
+    crate::config::check_web_url(&url).context("invalid verification URL")?;
     let prompt = SignInPrompt {
-        url: device
-            .verification_uri_complete()
-            .or(device.verification_uri())
-            .context("no verification URL returned")?
-            .to_string(),
+        url,
         user_code: device.user_code().map(str::to_string),
     };
     let pending = PendingDevice {

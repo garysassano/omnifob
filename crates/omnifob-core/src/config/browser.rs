@@ -432,6 +432,23 @@ struct Location {
     bundle: Option<PathBuf>,
 }
 
+/// Checks that `url` is an `http://` or `https://` URL safe to hand to a
+/// browser or OS opener: no `file://`, custom URI handlers, control
+/// characters, or `-`-prefixed values that a browser would read as options.
+pub fn check_web_url(url: &str) -> anyhow::Result<()> {
+    if url.chars().any(|c| c.is_control()) {
+        anyhow::bail!("refusing to open a URL with control characters");
+    }
+    let parsed = reqwest::Url::parse(url).with_context(|| format!("invalid URL '{url}'"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
+        anyhow::bail!(
+            "refusing to open '{}': only http:// and https:// URLs may be opened in a browser",
+            parsed.scheme()
+        );
+    }
+    Ok(())
+}
+
 impl Browser {
     /// The kinds of isolation this browser supports, the default first.
     pub fn isolations(&self) -> &'static [Isolation] {
@@ -451,6 +468,7 @@ impl Browser {
 
     /// The program and its arguments for opening `url`.
     pub fn command_for(&self, url: &str) -> anyhow::Result<(String, Vec<String>)> {
+        check_web_url(url)?;
         if self.kind == BrowserType::Command {
             return Ok(self.custom_command(url));
         }
@@ -468,6 +486,7 @@ impl Browser {
         url: &str,
         profile: &Profile,
     ) -> anyhow::Result<(String, Vec<String>)> {
+        check_web_url(url)?;
         let isolation = if profile.target.is_aws() {
             self.isolation()
         } else {
