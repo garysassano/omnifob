@@ -70,6 +70,10 @@ impl Pkce {
 pub struct Loopback {
     listener: TcpListener,
     port: u16,
+    /// A page served at a path while waiting, as `(path, html)`: one that
+    /// sends the browser on to the provider with a form it cannot get from a
+    /// link (GitHub's app manifest is posted).
+    start: Option<(String, String)>,
 }
 
 impl Loopback {
@@ -85,7 +89,19 @@ impl Loopback {
             }
         })?;
         let port = listener.local_addr()?.port();
-        Ok(Self { listener, port })
+        Ok(Self {
+            listener,
+            port,
+            start: None,
+        })
+    }
+
+    /// Serves `html` at `path` (a GET without a query) while waiting for the
+    /// callback, so the browser can be sent to `http://127.0.0.1:<port><path>`
+    /// first.
+    pub fn serve_page(mut self, path: &str, html: String) -> Self {
+        self.start = Some((path.to_string(), html));
+        self
     }
 
     /// The port listened on, for the redirect URI.
@@ -109,6 +125,7 @@ impl Loopback {
                 CALLBACK_TIMEOUT,
                 &provider,
                 &cancelled,
+                self.start.as_ref(),
             )
         })
         .await?;
@@ -219,6 +236,7 @@ pub fn wait_for_code(
         timeout,
         provider,
         &AtomicBool::new(false),
+        None,
     )
 }
 
@@ -230,6 +248,7 @@ fn wait(
     timeout: Duration,
     provider: &str,
     cancelled: &AtomicBool,
+    start: Option<&(String, String)>,
 ) -> anyhow::Result<String> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + timeout;
@@ -294,7 +313,7 @@ fn wait(
                 Progress::Request(line) => {
                     busy = true;
                     let conn = pending.swap_remove(i);
-                    if let Some(result) = answer(conn.stream, &line, path, state, provider) {
+                    if let Some(result) = answer(conn.stream, &line, path, state, provider, start) {
                         return result;
                     }
                 }
@@ -384,8 +403,19 @@ fn answer(
     path: &str,
     state: &str,
     provider: &str,
+    start: Option<&(String, String)>,
 ) -> Option<anyhow::Result<String>> {
+    let target = request_line
+        .strip_prefix("GET ")
+        .and_then(|r| r.split(' ').next());
+    let start_page = start.filter(|(page, _)| target == Some(page.as_str()));
     let (status, content_type, body, result) = match callback_query(request_line, path) {
+        None if start_page.is_some() => (
+            "200 OK",
+            "text/html",
+            start_page.map(|(_, html)| html.clone()).unwrap_or_default(),
+            None,
+        ),
         None => ("404 Not Found", "text/plain", String::new(), None),
         Some(query) => match parse_callback(&query, state, provider) {
             None => (
@@ -486,7 +516,7 @@ p {{ margin: 0; color: var(--muted); }}
     )
 }
 
-fn escape_html(text: &str) -> String {
+pub(crate) fn escape_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {

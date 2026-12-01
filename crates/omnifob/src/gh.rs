@@ -458,7 +458,7 @@ impl App {
         let Integration::GitHub(c) = self.config.integration(&profile.integration)? else {
             bail!("{id} is not a GitHub account; run `fob sync`");
         };
-        let creds = github::credentials(&profile.integration, c)?;
+        let creds = github::credentials(&profile.integration, c).await?;
         tracing::debug!("gh runs as {id}");
         let mut cmd = Command::new(&gh);
         cmd.args(args);

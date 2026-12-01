@@ -13,8 +13,10 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, GitHubConfig, GitHubTokenKind, Integration};
+use crate::config::{Config, GitHubConfig, GitHubSignIn, GitHubTokenKind, Integration};
 use crate::{Credentials, Error, Profile, Result, Target, store};
+
+pub mod app;
 
 const API: &str = "https://api.github.com";
 const WEB: &str = "https://github.com";
@@ -84,7 +86,7 @@ pub fn new_token_url(integration: &str, config: &GitHubConfig) -> String {
 const LEAF: &str = "github";
 
 /// The REST API's base URL; the context's `github_api` endpoint replaces it.
-fn api_base() -> String {
+pub(super) fn api_base() -> String {
     crate::Context::current()
         .endpoints()
         .github_api
@@ -93,7 +95,7 @@ fn api_base() -> String {
 }
 
 /// github.com's base URL for OAuth; the context's `github_web` replaces it.
-fn web_base() -> String {
+pub(super) fn web_base() -> String {
     crate::Context::current()
         .endpoints()
         .github_web
@@ -109,9 +111,15 @@ fn pending_key(integration: &str) -> String {
     format!("github/{integration}/pending")
 }
 
-/// The keychain keys of an integration's sign-in, the sign-in first.
+/// The keychain keys of an integration's sign-in, the sign-in first: the
+/// token, a device sign-in waiting to be approved, and the GitHub App fob
+/// created for it.
 pub fn keys(integration: &str) -> Vec<String> {
-    vec![token_key(integration), pending_key(integration)]
+    vec![
+        token_key(integration),
+        pending_key(integration),
+        app::app_key(integration),
+    ]
 }
 
 /// The OAuth app `fob login` signs in through: the integration's
@@ -292,6 +300,11 @@ pub async fn start_device_login(
     integration: &str,
     config: &GitHubConfig,
 ) -> anyhow::Result<DeviceStart> {
+    if config.sign_in == GitHubSignIn::App {
+        bail!(
+            "'{integration}' signs in through its GitHub App in a browser on this machine; run `fob login {integration}`, which waits for you there"
+        );
+    }
     let client_id = client_id(config).context(
         "no OAuth app to sign in through; set client_id, or paste a token with `fob login --token-stdin`",
     )?;
@@ -338,7 +351,7 @@ pub async fn finish_device_login(
 
 /// Not `Debug`: it holds the token.
 #[derive(Serialize, Deserialize)]
-struct Stored {
+pub(super) struct Stored {
     token: String,
     login: String,
     /// The OAuth scopes GitHub reported for the token; none for a
@@ -349,6 +362,12 @@ struct Stored {
     /// without an expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<jiff::Timestamp>,
+    /// A GitHub App sign-in's refresh token, which renews the token and is
+    /// replaced each time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refresh_expires_at: Option<jiff::Timestamp>,
 }
 
 /// Who a token acts as.
@@ -359,6 +378,20 @@ pub struct Account {
     pub scopes: Option<Vec<String>>,
     /// When the token expires, when it does and GitHub says so.
     pub expires_at: Option<jiff::Timestamp>,
+    /// What kind of token it is, from its prefix: "fine-grained token",
+    /// "GitHub App token", ...
+    pub kind: &'static str,
+}
+
+/// The kind of a GitHub token, from the prefix GitHub gives each kind.
+fn token_kind(token: &str) -> &'static str {
+    match token {
+        t if t.starts_with("github_pat_") => "fine-grained token",
+        t if t.starts_with("ghu_") => "GitHub App token",
+        t if t.starts_with("gho_") => "OAuth token",
+        t if t.starts_with("ghp_") => "classic token",
+        _ => "token",
+    }
 }
 
 impl Account {
@@ -367,7 +400,7 @@ impl Account {
         let what = match &self.scopes {
             Some(scopes) if scopes.is_empty() => format!("{} with no scopes", self.login),
             Some(scopes) => format!("{} with scopes {}", self.login, scopes.join(", ")),
-            None => format!("{} (fine-grained token)", self.login),
+            None => format!("{} ({})", self.login, self.kind),
         };
         match self.expires_at {
             Some(at) => format!("{what}, until {}", at.strftime("%Y-%m-%d %H:%M UTC")),
@@ -383,7 +416,7 @@ enum Answer {
     Rejected,
 }
 
-fn request(url: &str, token: &str) -> reqwest::RequestBuilder {
+pub(super) fn request(url: &str, token: &str) -> reqwest::RequestBuilder {
     crate::http::client()
         .get(url)
         .bearer_auth(token)
@@ -412,12 +445,17 @@ async fn whoami(token: &str) -> anyhow::Result<Answer> {
         .headers()
         .get("x-oauth-scopes")
         .and_then(|v| v.to_str().ok())
-        .map(|v| {
+        .map(|v| -> Vec<String> {
             v.split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect()
+        })
+        // GitHub App and fine-grained tokens send the header empty: they
+        // have permissions, not scopes.
+        .filter(|scopes| {
+            !scopes.is_empty() || matches!(token_kind(token), "classic token" | "OAuth token")
         });
     let expires_at = response
         .headers()
@@ -436,6 +474,7 @@ async fn whoami(token: &str) -> anyhow::Result<Answer> {
         login: user.login,
         scopes,
         expires_at,
+        kind: token_kind(token),
     }))
 }
 
@@ -457,9 +496,16 @@ fn parse_expiration(value: &str) -> Option<jiff::Timestamp> {
         .ok()
 }
 
-/// When `integration`'s stored token expires, if it does.
-pub fn expires_at(integration: &str) -> anyhow::Result<Option<jiff::Timestamp>> {
-    Ok(store::get::<Stored>(&token_key(integration))?.and_then(|s| s.expires_at))
+/// When `integration`'s sign-in ends, if it does, and whether it renews
+/// until then: a GitHub App sign-in lasts as long as its refresh token, a
+/// token with an expiry until that.
+pub fn sign_in_ends(integration: &str) -> anyhow::Result<Option<(jiff::Timestamp, bool)>> {
+    Ok(
+        store::get::<Stored>(&token_key(integration))?.and_then(|s| match s.refresh_token {
+            Some(_) => s.refresh_expires_at.map(|at| (at, true)),
+            None => s.expires_at.map(|at| (at, false)),
+        }),
+    )
 }
 
 /// The organisations the token's account belongs to (`GET /user/orgs`):
@@ -503,11 +549,29 @@ pub async fn login(
     config: &GitHubConfig,
     token: &str,
 ) -> anyhow::Result<Account> {
+    keep_token(integration, config, token, None).await
+}
+
+/// A GitHub App sign-in's refresh token and when it expires.
+pub(crate) struct Refresh {
+    pub(crate) token: String,
+    pub(crate) expires_at: Option<jiff::Timestamp>,
+}
+
+/// Checks `token` and stores it as [`login`] does, with the expiry and
+/// refresh token a GitHub App sign-in gave (`app`), which win over what
+/// `GET /user` reports.
+pub(crate) async fn keep_token(
+    integration: &str,
+    config: &GitHubConfig,
+    token: &str,
+    app: Option<(Option<jiff::Timestamp>, Refresh)>,
+) -> anyhow::Result<Account> {
     let token = token.trim();
     if token.is_empty() {
         bail!("no token given");
     }
-    let account = match whoami(token).await? {
+    let mut account = match whoami(token).await? {
         Answer::Account(account) => account,
         Answer::Rejected => bail!("the token was rejected (401 from GitHub)"),
     };
@@ -519,6 +583,13 @@ pub async fn login(
             account.login
         );
     }
+    let (refresh_token, refresh_expires_at) = match app {
+        Some((expires_at, refresh)) => {
+            account.expires_at = expires_at.or(account.expires_at);
+            (Some(refresh.token), refresh.expires_at)
+        }
+        None => (None, None),
+    };
     store::set(
         &token_key(integration),
         &Stored {
@@ -526,6 +597,8 @@ pub async fn login(
             login: account.login.clone(),
             scopes: account.scopes.clone(),
             expires_at: account.expires_at,
+            refresh_token,
+            refresh_expires_at,
         },
     )?;
     Ok(account)
@@ -542,7 +615,7 @@ pub fn is_signed_in(integration: &str) -> anyhow::Result<bool> {
 
 /// The stored token and its login, refused when the config now names
 /// another account than the token's.
-fn stored(integration: &str, config: &GitHubConfig) -> Result<Stored> {
+pub(super) fn stored(integration: &str, config: &GitHubConfig) -> Result<Stored> {
     let Some(stored) = store::get::<Stored>(&token_key(integration))? else {
         return Err(Error::not_signed_in(integration));
     };
@@ -600,8 +673,8 @@ pub async fn discover(integration: &str, config: &GitHubConfig) -> Result<Vec<Pr
     )])
 }
 
-pub fn credentials(integration: &str, config: &GitHubConfig) -> Result<Credentials> {
-    let stored = stored(integration, config)?;
+pub async fn credentials(integration: &str, config: &GitHubConfig) -> Result<Credentials> {
+    let stored = fresh(integration, config).await?;
     let env: BTreeMap<String, String> = TOKEN_VARS
         .iter()
         .map(|var| (var.to_string(), stored.token.clone()))
@@ -613,9 +686,28 @@ pub fn credentials(integration: &str, config: &GitHubConfig) -> Result<Credentia
     })
 }
 
+/// Whether a stored GitHub App token has five minutes or less left.
+pub(super) fn due(stored: &Stored) -> bool {
+    stored.refresh_token.is_some()
+        && stored.expires_at.is_some_and(|at| {
+            at <= jiff::Timestamp::now()
+                .saturating_add(jiff::SignedDuration::from_mins(5))
+                .unwrap_or(at)
+        })
+}
+
+/// The stored token, renewed first when it is a GitHub App's and is due.
+async fn fresh(integration: &str, config: &GitHubConfig) -> Result<Stored> {
+    let stored = stored(integration, config)?;
+    if !due(&stored) {
+        return Ok(stored);
+    }
+    app::renew(integration, config).await
+}
+
 /// Checks the stored token with GitHub; says whom it acts as.
 pub async fn check(integration: &str, config: &GitHubConfig) -> Result<String> {
-    let stored = stored(integration, config)?;
+    let stored = fresh(integration, config).await?;
     match whoami(&stored.token).await? {
         Answer::Rejected => Err(Error::needs_login(
             integration,
@@ -721,8 +813,8 @@ pub fn choose_for_git(config: &Config, username: Option<&str>) -> anyhow::Result
 }
 
 /// The token of `integration`, for answering git.
-pub fn git_token(integration: &str, config: &GitHubConfig) -> Result<String> {
-    Ok(stored(integration, config)?.token)
+pub async fn git_token(integration: &str, config: &GitHubConfig) -> Result<String> {
+    Ok(fresh(integration, config).await?.token)
 }
 
 #[cfg(test)]
@@ -735,6 +827,7 @@ mod tests {
             login: "octocat".to_string(),
             scopes: scopes.map(|s| s.iter().map(|s| s.to_string()).collect()),
             expires_at: None,
+            kind: "fine-grained token",
         };
         assert_eq!(
             account(Some(&["repo", "read:org"])).describe(),

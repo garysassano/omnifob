@@ -81,7 +81,7 @@ async fn a_sign_in_stores_the_token_with_its_account() {
         Some("Octocat")
     );
 
-    let creds = github::credentials("gh", &gh).unwrap();
+    let creds = github::credentials("gh", &gh).await.unwrap();
     assert_eq!(creds.env["GH_TOKEN"], "tok-1");
     assert_eq!(creds.env["GITHUB_TOKEN"], "tok-1");
     assert_eq!(creds.expires_at, None);
@@ -92,7 +92,7 @@ async fn a_sign_in_stores_the_token_with_its_account() {
     );
     assert!(github::logout("gh").unwrap());
     assert!(matches!(
-        github::credentials("gh", &gh),
+        github::credentials("gh", &gh).await,
         Err(Error::NeedsLogin { .. })
     ));
 }
@@ -124,7 +124,9 @@ async fn a_changed_login_asks_for_a_new_sign_in() {
         .unwrap();
 
     let after = config("[integrations.gh]\ntype = \"github\"\nlogin = \"monalisa\"\n");
-    let error = github::credentials("gh", &github(&after, "gh")).unwrap_err();
+    let error = github::credentials("gh", &github(&after, "gh"))
+        .await
+        .unwrap_err();
     assert!(
         error.to_string().contains(
             "the token stored for 'gh' belongs to octocat, but its config now names monalisa"
@@ -296,7 +298,9 @@ async fn git_gets_the_account_it_names() {
         GitChoice::NotOurs
     );
     assert_eq!(
-        github::git_token("client", &github(&config, "client")).unwrap(),
+        github::git_token("client", &github(&config, "client"))
+            .await
+            .unwrap(),
         "tok-client"
     );
 }
@@ -380,7 +384,7 @@ async fn the_device_flow_signs_in_through_the_oauth_app() {
     );
     assert_eq!(account.login, "octocat");
     assert_eq!(
-        github::credentials("gh", &gh).unwrap().env["GH_TOKEN"],
+        github::credentials("gh", &gh).await.unwrap().env["GH_TOKEN"],
         "gho-1"
     );
 }
@@ -513,7 +517,7 @@ async fn an_expiring_token_shows_when_it_ends() {
         "jdoe-client (fine-grained token), until 2099-01-31 08:00 UTC"
     );
     let ends: jiff::Timestamp = "2099-01-31T08:00:00Z".parse().unwrap();
-    assert_eq!(github::expires_at("client").unwrap(), Some(ends));
+    assert_eq!(github::sign_in_ends("client").unwrap(), Some((ends, false)));
     let Integration::GitHub(_) = config.integration("client").unwrap() else {
         unreachable!()
     };
@@ -521,4 +525,241 @@ async fn an_expiring_token_shows_when_it_ends() {
         omnifob_core::providers::sign_in("client", config.integration("client").unwrap()).unwrap(),
         omnifob_core::providers::SignIn::Session { expires_at, refreshable: false } if expires_at == ends
     ));
+}
+
+/// Acts as the browser: a GET of `url` on fob's loopback listener, from
+/// another thread so the sign-in can wait for it. Returns the body.
+fn browse(url: &str) -> std::thread::JoinHandle<String> {
+    use std::io::{Read, Write};
+    let rest = url.strip_prefix("http://").unwrap().to_string();
+    std::thread::spawn(move || {
+        let (host, path) = rest.split_once('/').unwrap();
+        let mut stream = std::net::TcpStream::connect(host).unwrap();
+        write!(
+            stream,
+            "GET /{path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    })
+}
+
+fn url_param(url: &str, name: &str) -> String {
+    let parsed = reqwest::Url::parse(url).unwrap();
+    parsed
+        .query_pairs()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+        .unwrap()
+}
+
+/// GitHub's side of creating the app, the web sign-in and its renewal:
+/// the first token lasts `first_lifetime` seconds.
+async fn mount_app(server: &MockServer, first_lifetime: i64) {
+    use wiremock::matchers::body_string_contains;
+    Mock::given(method("POST"))
+        .and(path("/app-manifests/manifest-code/conversions"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "id": 42, "slug": "fob-me-abc123", "client_id": "Iv23app",
+            "client_secret": "app-secret", "pem": "-----BEGIN RSA PRIVATE KEY-----",
+            "webhook_secret": null, "owner": { "login": "octocat" }
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("client_secret=app-secret"))
+        .and(body_string_contains("code=auth-code"))
+        .and(body_string_contains("code_verifier="))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ghu_first", "expires_in": first_lifetime,
+            "refresh_token": "ghr_first", "refresh_token_expires_in": 15897600,
+            "token_type": "bearer", "scope": ""
+        })))
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .and(body_string_contains("refresh_token=ghr_first"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ghu_second", "expires_in": 28800,
+            "refresh_token": "ghr_second", "refresh_token_expires_in": 15897600,
+            "token_type": "bearer", "scope": ""
+        })))
+        .mount(server)
+        .await;
+    // GitHub sends app tokens an empty scopes header.
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("X-OAuth-Scopes", "")
+                .set_body_json(serde_json::json!({ "login": "octocat" })),
+        )
+        .mount(server)
+        .await;
+}
+
+/// Runs `fob login` for an app sign-in, answering each browser step.
+async fn app_login(name: &str, gh: &GitHubConfig) -> (github::Account, Vec<String>) {
+    let mut steps = Vec::new();
+    let mut browsers = Vec::new();
+    let account = github::app::login(name, gh, |step| match step {
+        github::app::Step::Create(url) => {
+            steps.push("create".to_string());
+            let url = url.to_string();
+            browsers.push(std::thread::spawn(move || {
+                let page = browse(&url).join().unwrap();
+                // The page posts the manifest to GitHub; GitHub sends the
+                // browser back with a code and the state.
+                assert!(page.contains("name=\"manifest\""), "{page}");
+                let action = page
+                    .split("action=\"")
+                    .nth(1)
+                    .unwrap()
+                    .split('"')
+                    .next()
+                    .unwrap();
+                let state = action.rsplit("state=").next().unwrap().to_string();
+                let port = url
+                    .trim_start_matches("http://127.0.0.1:")
+                    .trim_end_matches('/');
+                browse(&format!(
+                    "http://127.0.0.1:{port}/created?code=manifest-code&state={state}"
+                ))
+                .join()
+                .unwrap();
+            }));
+        }
+        github::app::Step::Authorize(url) => {
+            steps.push("authorize".to_string());
+            assert_eq!(url_param(url, "client_id"), "Iv23app");
+            assert_eq!(url_param(url, "code_challenge_method"), "S256");
+            let redirect = url_param(url, "redirect_uri");
+            let state = url_param(url, "state");
+            browsers.push(std::thread::spawn(move || {
+                browse(&format!("{redirect}?code=auth-code&state={state}"))
+                    .join()
+                    .unwrap();
+            }));
+        }
+        github::app::Step::Install(url) => steps.push(format!("install {url}")),
+    })
+    .await
+    .unwrap();
+    for browser in browsers {
+        browser.join().unwrap();
+    }
+    (account, steps)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_own_app_is_created_installed_and_signed_in_through() {
+    let (_scratch, server) = setup_web().await;
+    mount_app(&server, 28800).await;
+    // Not installed at first; installed once the person has done it.
+    Mock::given(method("GET"))
+        .and(path("/user/installations"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "total_count": 0, "installations": [] })),
+        )
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/user/installations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1, "installations": [{ "id": 7, "app_id": 42 }]
+        })))
+        .mount(&server)
+        .await;
+    let config =
+        config("[integrations.me]\ntype = \"github\"\nsign_in = \"app\"\nlogin = \"octocat\"\n");
+    let gh = github(&config, "me");
+
+    let (account, steps) = app_login("me", &gh).await;
+    assert_eq!(account.login, "octocat");
+    assert!(
+        account
+            .describe()
+            .starts_with("octocat (GitHub App token), until "),
+        "{}",
+        account.describe()
+    );
+    assert_eq!(steps.len(), 3, "{steps:?}");
+    assert_eq!(steps[0], "create");
+    assert_eq!(steps[1], "authorize");
+    assert!(
+        steps[2].ends_with("/apps/fob-me-abc123/installations/new"),
+        "{steps:?}"
+    );
+    assert!(github::app::has_app("me").unwrap());
+    let (_, refreshable) = github::sign_in_ends("me").unwrap().unwrap();
+    assert!(refreshable);
+    assert_eq!(
+        github::credentials("me", &gh).await.unwrap().env["GH_TOKEN"],
+        "ghu_first"
+    );
+
+    // Signing in again reuses the app.
+    let (_, steps) = app_login("me", &gh).await;
+    assert_eq!(steps, ["authorize"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_token_renews_itself_when_due() {
+    let (_scratch, server) = setup_web().await;
+    // A first token with a minute left: due for renewal at once.
+    mount_app(&server, 60).await;
+    Mock::given(method("GET"))
+        .and(path("/user/installations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1, "installations": [{ "id": 7, "app_id": 42 }]
+        })))
+        .mount(&server)
+        .await;
+    let config = config("[integrations.me]\ntype = \"github\"\nsign_in = \"app\"\n");
+    let gh = github(&config, "me");
+    app_login("me", &gh).await;
+
+    assert_eq!(
+        github::credentials("me", &gh).await.unwrap().env["GH_TOKEN"],
+        "ghu_second"
+    );
+    // Renewed: the new token is not due, and the old refresh token is spent.
+    assert_eq!(github::git_token("me", &gh).await.unwrap(), "ghu_second");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deleted_app_is_forgotten_and_asks_for_a_new_sign_in() {
+    let (_scratch, server) = setup_web().await;
+    mount_app(&server, 60).await;
+    Mock::given(method("GET"))
+        .and(path("/user/installations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1, "installations": [{ "id": 7, "app_id": 42 }]
+        })))
+        .mount(&server)
+        .await;
+    let config = config("[integrations.me]\ntype = \"github\"\nsign_in = \"app\"\n");
+    let gh = github(&config, "me");
+    app_login("me", &gh).await;
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "error": "incorrect_client_credentials",
+            "error_description": "The client_id and/or client_secret passed are incorrect."
+        })))
+        .mount(&server)
+        .await;
+
+    let error = github::credentials("me", &gh).await.unwrap_err();
+    assert!(matches!(error, Error::NeedsLogin { .. }), "{error}");
+    assert!(error.to_string().contains("to create a new one"), "{error}");
+    assert!(!github::app::has_app("me").unwrap());
 }
