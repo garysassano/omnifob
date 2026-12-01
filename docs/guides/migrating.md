@@ -152,7 +152,7 @@ Then remove the token from the CLI's own file (`hcloud context delete`, `doctl a
 Each GitHub account becomes a `github` integration, and git asks fob for its tokens instead of Git Credential Manager:
 
 ```sh
-fob add github client            # one per account; `login = "..."` pins the account
+fob add github client            # one per account, named by its username
 fob login client                 # paste a fine-grained token; the page opens filled in
 git config --global --add credential.https://github.com.helper ''
 git config --global --add credential.https://github.com.helper '!fob git-credential'

@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use anyhow::bail;
 use jiff::Timestamp;
-use omnifob_core::providers::{self, SignIn, azure, gcp, github};
+use omnifob_core::providers::{self, SignIn, azure, gcp};
 use omnifob_core::{Integration, paths};
 use serde_json::json;
 
@@ -128,7 +128,7 @@ impl App {
             let account = match (sign_in, integration) {
                 (SignIn::Token, Integration::Gcp(_)) => gcp::account(name)?,
                 (SignIn::Token, Integration::Azure(_)) => azure::account(name)?,
-                (SignIn::Token, Integration::GitHub(c)) => github::login_of(name, c)?,
+                (SignIn::Token, Integration::GitHub(c)) => Some(c.username.clone()),
                 _ => None,
             };
             let synced = self.cache.integrations.get(name);

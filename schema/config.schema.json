@@ -1195,10 +1195,6 @@
               "description": "The client ID of the OAuth app `fob login` signs in through, with\nGitHub's device flow. Without it, `fob login` takes a pasted token.",
               "type": "string"
             },
-            "login": {
-              "description": "The account this integration signs in as. A token for another\naccount is refused at sign-in. Without it, the account is whichever\nthe token belongs to.",
-              "type": "string"
-            },
             "owner": {
               "description": "The account or organisation a fine-grained token is for; by default\nyour own account.",
               "type": "string"
@@ -1222,10 +1218,15 @@
             "type": {
               "const": "github",
               "type": "string"
+            },
+            "username": {
+              "description": "The GitHub account this integration signs in as: its username, as\ngit's `credential.https://github.com.username` names it. A token for\nanother account is refused, and git and gh pick the integration by it.",
+              "type": "string"
             }
           },
           "required": [
-            "type"
+            "type",
+            "username"
           ],
           "type": "object"
         }

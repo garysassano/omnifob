@@ -80,25 +80,19 @@ pub async fn login(
 }
 
 /// The app's name, which must be unique across GitHub and at most 34
-/// characters: `fob-<login>-<6 random characters>` when the integration
-/// names its account (shortened to fit), else `fob-<6 random characters>`,
-/// since the account is not known before the app exists. The random part
-/// keeps a name someone else took first from blocking the creation.
-fn app_name(login: Option<&str>) -> anyhow::Result<String> {
+/// characters: `fob-<login>-<6 random characters>`, the login shortened to
+/// fit. The random part keeps a name someone else took first from blocking
+/// the creation.
+fn app_name(login: &str) -> anyhow::Result<String> {
     let suffix: String = crate::oauth::random_string(12)?
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .take(6)
         .collect();
-    Ok(match login {
-        Some(login) => {
-            let room = 34 - "fob--".len() - suffix.len();
-            let login: String = login.to_ascii_lowercase().chars().take(room).collect();
-            format!("fob-{}-{suffix}", login.trim_end_matches('-'))
-        }
-        None => format!("fob-{suffix}"),
-    })
+    let room = 34 - "fob--".len() - suffix.len();
+    let login: String = login.to_ascii_lowercase().chars().take(room).collect();
+    Ok(format!("fob-{}-{suffix}", login.trim_end_matches('-')))
 }
 
 /// The manifest of the app fob creates: private, no webhook, and the
@@ -152,7 +146,7 @@ async fn create(
     let loopback = Loopback::bind(0)?;
     let port = loopback.port();
     let state = crate::oauth::random_string(16)?;
-    let name = app_name(config.login.as_deref())?;
+    let name = app_name(&config.username)?;
     let action = format!("{}/settings/apps/new?state={state}", web_base());
     let page = manifest_page(&action, &manifest(&name, port).to_string());
     let loopback = loopback.serve_page("/", page);
@@ -192,7 +186,8 @@ async fn create(
         .json()
         .await
         .context("reading the new app's credentials")?;
-    if let (Some(expected), Some(owner)) = (&config.login, &created.owner)
+    let expected = &config.username;
+    if let Some(owner) = &created.owner
         && !expected.eq_ignore_ascii_case(&owner.login)
     {
         bail!(
@@ -307,9 +302,8 @@ async fn authorize(
         percent_encode(&pkce.state),
         percent_encode(&pkce.challenge)
     );
-    if let Some(login) = &config.login {
-        url.push_str(&format!("&login={}", percent_encode(login)));
-    }
+    // GitHub's sign-in page suggests this account.
+    url.push_str(&format!("&login={}", percent_encode(&config.username)));
     open(Step::Authorize(&url));
     let code = loopback.code("/callback", &pkce.state, "GitHub").await?;
     let (token, expires_at, refresh) = exchange(
@@ -446,14 +440,12 @@ mod tests {
 
     #[test]
     fn apps_are_named_after_their_account() {
-        let named = app_name(Some("Octo-Cat")).unwrap();
+        let named = app_name("Octo-Cat").unwrap();
         assert!(named.starts_with("fob-octo-cat-"), "{named}");
         assert_eq!(named.len(), "fob-octo-cat-".len() + 6, "{named}");
-        assert_ne!(named, app_name(Some("Octo-Cat")).unwrap());
-        let long = app_name(Some(&"a".repeat(39))).unwrap();
+        assert_ne!(named, app_name("Octo-Cat").unwrap());
+        let long = app_name(&"a".repeat(39)).unwrap();
         assert_eq!(long.len(), 34, "{long}");
-        let unknown = app_name(None).unwrap();
-        assert_eq!(unknown.len(), "fob-".len() + 6, "{unknown}");
     }
 
     #[test]

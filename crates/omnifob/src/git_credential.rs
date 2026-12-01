@@ -148,7 +148,8 @@ mod tests {
     #[tokio::test]
     async fn other_hosts_and_protocols_pass_to_the_next_helper() {
         let config =
-            Config::parse("[integrations.gh]\ntype = \"github\"\nlogin = \"octocat\"\n").unwrap();
+            Config::parse("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n")
+                .unwrap();
         for (protocol, host) in [
             ("https", "gitlab.com"),
             ("http", "github.com"),

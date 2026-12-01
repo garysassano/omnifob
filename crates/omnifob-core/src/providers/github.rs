@@ -575,11 +575,10 @@ pub(crate) async fn keep_token(
         Answer::Account(account) => account,
         Answer::Rejected => bail!("the token was rejected (401 from GitHub)"),
     };
-    if let Some(expected) = &config.login
-        && !expected.eq_ignore_ascii_case(&account.login)
-    {
+    let expected = &config.username;
+    if !expected.eq_ignore_ascii_case(&account.login) {
         bail!(
-            "the token belongs to {}, but '{integration}' signs in as {expected}; sign in as {expected}, or change `login`",
+            "the token belongs to {}, but '{integration}' signs in as {expected}; sign in as {expected}, or change `username`",
             account.login
         );
     }
@@ -619,9 +618,8 @@ pub(super) fn stored(integration: &str, config: &GitHubConfig) -> Result<Stored>
     let Some(stored) = store::get::<Stored>(&token_key(integration))? else {
         return Err(Error::not_signed_in(integration));
     };
-    if let Some(expected) = &config.login
-        && !expected.eq_ignore_ascii_case(&stored.login)
-    {
+    let expected = &config.username;
+    if !expected.eq_ignore_ascii_case(&stored.login) {
         return Err(Error::needs_login(
             integration,
             format!(
@@ -633,27 +631,16 @@ pub(super) fn stored(integration: &str, config: &GitHubConfig) -> Result<Stored>
     Ok(stored)
 }
 
-/// The account an integration signs in as: its `login`, else the stored
-/// token's.
-pub fn login_of(integration: &str, config: &GitHubConfig) -> anyhow::Result<Option<String>> {
-    if let Some(login) = &config.login {
-        return Ok(Some(login.clone()));
-    }
-    Ok(store::get::<Stored>(&token_key(integration))?.map(|s| s.login))
-}
-
 /// The profile id of the account `login` in `integration`.
 pub fn profile_id(integration: &str, login: &str) -> String {
     Profile::new(integration, login, LEAF, Target::Token {}).id
 }
 
-/// One profile per integration, `<integration>/<login>/github`, once the
-/// account is known from `login` or a sign-in. The organisations are listed
-/// while signed in; a failure leaves them out rather than failing the sync.
+/// One profile per integration, `<integration>/<login>/github`. The
+/// organisations are listed while signed in; a failure leaves them out
+/// rather than failing the sync.
 pub async fn discover(integration: &str, config: &GitHubConfig) -> Result<Vec<Profile>> {
-    let Some(login) = login_of(integration, config)? else {
-        return Ok(Vec::new());
-    };
+    let login = config.username.clone();
     let orgs = match stored(integration, config) {
         Ok(stored) => match orgs(&stored.token).await {
             Ok(orgs) => orgs,
@@ -750,7 +737,7 @@ pub enum GitChoice {
 pub fn choose_for_git(config: &Config, username: Option<&str>) -> anyhow::Result<GitChoice> {
     struct Candidate {
         integration: String,
-        login: Option<String>,
+        login: String,
         signed_in: bool,
     }
     let mut candidates = Vec::new();
@@ -758,7 +745,7 @@ pub fn choose_for_git(config: &Config, username: Option<&str>) -> anyhow::Result
         if let Integration::GitHub(c) = integration {
             candidates.push(Candidate {
                 integration: name.clone(),
-                login: login_of(name, c)?,
+                login: c.username.clone(),
                 signed_in: is_signed_in(name)?,
             });
         }
@@ -773,17 +760,13 @@ pub fn choose_for_git(config: &Config, username: Option<&str>) -> anyhow::Result
         Some(username) => {
             let matching: Vec<&Candidate> = candidates
                 .iter()
-                .filter(|c| {
-                    c.login
-                        .as_deref()
-                        .is_some_and(|l| l.eq_ignore_ascii_case(username))
-                })
+                .filter(|c| c.login.eq_ignore_ascii_case(username))
                 .collect();
             Ok(match matching.as_slice() {
                 [] => GitChoice::NotOurs,
                 [one] if one.signed_in => GitChoice::Use {
                     integration: one.integration.clone(),
-                    login: one.login.clone().unwrap_or_default(),
+                    login: one.login.clone(),
                 },
                 [one] => GitChoice::Refuse(format!(
                     "'{}' signs in as {username} but is signed out; run `fob login {}`",
@@ -801,7 +784,7 @@ pub fn choose_for_git(config: &Config, username: Option<&str>) -> anyhow::Result
                 [] => GitChoice::NotOurs,
                 [one] => GitChoice::Use {
                     integration: one.integration.clone(),
-                    login: one.login.clone().unwrap_or_default(),
+                    login: one.login.clone(),
                 },
                 several => GitChoice::Refuse(format!(
                     "several GitHub accounts are signed in ({}) and git named none; set `credential.https://github.com.username` for this repository, as an `includeIf` section of your git config can per directory",
@@ -856,7 +839,7 @@ mod tests {
     #[test]
     fn the_token_page_comes_filled_in() {
         let config = |text: &str| match Config::parse(&format!(
-            "[integrations.client]\ntype = \"github\"\n{text}"
+            "[integrations.client]\ntype = \"github\"\nusername = \"jdoe-client\"\n{text}"
         ))
         .unwrap()
         .integration("client")

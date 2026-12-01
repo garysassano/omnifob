@@ -395,9 +395,7 @@ impl App {
                     eprintln!("fob: approve the sign-in for '{name}' on GitHub");
                     eprintln!("     {}", start.url);
                     eprintln!("     code: {}", start.user_code);
-                    if let Some(login) = &config.login {
-                        eprintln!("     Sign in to GitHub as {login} there first.");
-                    }
+                    eprintln!("     Sign in to GitHub as {} there first.", config.username);
                     if !no_browser
                         && let Err(e) = crate::browser::open(&self.config, name, &start.url)
                     {
@@ -421,11 +419,7 @@ impl App {
                         );
                     }
                     let url = github::new_token_url(name, config);
-                    let account = config
-                        .login
-                        .as_deref()
-                        .map(|l| format!(" as {l}"))
-                        .unwrap_or_default();
+                    let account = format!(" as {}", config.username);
                     if config.token == GitHubTokenKind::Classic {
                         eprintln!(
                             "fob: create a classic personal access token{account} on GitHub; the page opens with the scopes gh and git need ticked:"
