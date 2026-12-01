@@ -66,7 +66,7 @@ Someone who controls your machine during a session can still create long-lived t
 
 ## Templates
 
-Cloudflare comes with built-in templates; `fob cf templates <integration>` lists them and `fob cf permissions <integration> [filter]` lists every permission name your account offers. Names can be written as the API does ("Workers Scripts Write") or as the dashboard does ("Workers Scripts Edit").
+Cloudflare comes with built-in templates; `fob cf templates <integration>` lists them and `fob cf permissions <integration> [filter]` lists every permission name your account offers; both take `--json` for scripts and agents (each permission with its ID and scope, each template with its permissions, lifetime, buckets, zones and IPs, and whether it is built in). Names can be written as the API does ("Workers Scripts Write") or as the dashboard does ("Workers Scripts Edit").
 
 - `workers`: everything a Worker and its usual bindings need. The dashboard's "Edit Cloudflare Workers" template plus what it never caught up with: D1, Queues, Workers AI, Vectorize, Hyperdrive, Containers, Pipelines, and when your account offers them Browser Run, AI Gateway, Observability, Workers CI, Agents, Agent Memory, Artifacts, Flagship, Secrets Store and more.
 - `dns-read`, `dns-edit`, `read`.

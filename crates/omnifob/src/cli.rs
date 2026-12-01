@@ -524,12 +524,19 @@ pub(crate) enum CloudflareCommand {
         integration: String,
         /// Only show permissions whose name contains this
         filter: Option<String>,
+        /// Print the permissions as JSON, with their IDs and scopes, for scripts
+        /// and agents
+        #[arg(long)]
+        json: bool,
     },
     /// List templates and their permissions
     Templates {
         /// The Cloudflare integration
         #[arg(add = ArgValueCandidates::new(cloudflare_candidates))]
         integration: String,
+        /// Print the templates as JSON, for scripts and agents
+        #[arg(long)]
+        json: bool,
     },
     /// Create a template: pick services and their access level from the
     /// account's permissions, or name the permissions with --permission
