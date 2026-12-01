@@ -145,7 +145,20 @@ fob login hetzner                 # paste the token (or --from-clipboard); check
 fob exec hetzner -- hcloud server list
 ```
 
-Then remove the token from the CLI's own file (`hcloud context delete`, `doctl auth remove`, `vercel logout`, `fly auth logout`, ...). Presets exist for Hetzner, DigitalOcean, Vultr, Akamai, Upstash, Scaleway, Modal, Unikraft, Vercel, Netlify, Fly.io, Neon, Supabase and GitHub; [providers](../providers/README.md) lists the variables each sets, and [`token`](configuration.md#token-only-providers-token) covers any other provider.
+Then remove the token from the CLI's own file (`hcloud context delete`, `doctl auth remove`, `vercel logout`, `fly auth logout`, ...). Presets exist for Hetzner, DigitalOcean, Vultr, Akamai, Upstash, Scaleway, Modal, Unikraft, Vercel, Netlify, Fly.io, Neon and Supabase; [providers](../providers/README.md) lists the variables each sets, and [`token`](configuration.md#token-only-providers-token) covers any other provider.
+
+## gh and Git Credential Manager
+
+Each GitHub account becomes a `github` integration, and git asks fob for its tokens instead of Git Credential Manager:
+
+```sh
+fob add github client            # one per account; `login = "..."` pins the account
+fob login client                 # paste a classic token; the page opens with the scopes ticked
+git config --global --add credential.https://github.com.helper ''
+git config --global --add credential.https://github.com.helper '!fob git-credential'
+```
+
+Keep setting `credential.https://github.com.username` per directory through `includeIf`, as Git Credential Manager needed: git sends it, and fob answers for that account. `fob exec client/<login>/github -- gh pr list` gives gh the account's token; a `type = "token"` integration with `preset = "github"` from an earlier version is refused with a pointer to `type = "github"`. Then remove the accounts from Git Credential Manager (`git credential-manager github logout <login>`) and from gh (`gh auth logout`).
 
 ## direnv and per-project `AWS_PROFILE`
 

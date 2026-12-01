@@ -21,6 +21,7 @@ pub(crate) const KINDS: &[(&str, &str)] = &[
     ("azure", "Azure (Entra ID)"),
     ("cloudflare-token", "Cloudflare, with a bootstrap token"),
     ("cloudflare-oauth", "Cloudflare, with a browser sign-in"),
+    ("github", "GitHub account, for gh, git and other tools"),
 ];
 
 /// The options of `fob add`, as the command line gave them.
@@ -94,6 +95,7 @@ impl Kind {
             Kind::Type("aws-iam") => "iam".into(),
             Kind::Type("gcp") => "google".into(),
             Kind::Type("azure") => "azure".into(),
+            Kind::Type("github") => "github".into(),
             Kind::Type(_) => "cloudflare".into(),
             Kind::Token(preset) => preset.name.into(),
         }
@@ -305,6 +307,8 @@ fn keys(
             }
         }
         Kind::Type("azure") => push("tenant", args.tenant.take()),
+        // The account comes from the token at sign-in.
+        Kind::Type("github") => {}
         Kind::Type("cloudflare-oauth") => {
             if args.client_id.is_none() && ask.interactive {
                 eprintln!(
@@ -535,6 +539,10 @@ mod tests {
             Kind::Type("aws-sso")
         ));
         assert!(matches!(Kind::parse("hetzner").unwrap(), Kind::Token(p) if p.name == "hetzner"));
+        assert!(matches!(
+            Kind::parse("github").unwrap(),
+            Kind::Type("github")
+        ));
         for (kind, hint) in [
             ("token", "name the provider's preset"),
             ("command", "by hand"),

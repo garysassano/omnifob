@@ -6,6 +6,7 @@ pub mod azure;
 pub mod cloudflare;
 pub mod command;
 pub mod gcp;
+pub mod github;
 pub mod token;
 
 use anyhow::Context;
@@ -47,6 +48,7 @@ async fn discover_unchecked(name: &str, integration: &Integration) -> Result<Vec
         }
         Integration::Token(config) => Ok(token::discover(name, config)),
         Integration::Command(config) => Ok(command::discover(name, config)),
+        Integration::GitHub(config) => github::discover(name, config).await,
     }
 }
 
@@ -123,6 +125,7 @@ pub fn logout(name: &str, integration: &Integration) -> anyhow::Result<bool> {
         Integration::Azure(_) => azure::logout(name),
         Integration::Cloudflare(_) => cloudflare::logout(name),
         Integration::Token(_) => token::logout(name),
+        Integration::GitHub(_) => github::logout(name),
         // Nothing is stored but cached credentials, which logout clears.
         Integration::Command(_) => Ok(false),
     }
@@ -182,6 +185,13 @@ pub fn sign_in(name: &str, integration: &Integration) -> anyhow::Result<SignIn> 
         Integration::Command(_) => SignIn::Token,
         Integration::Token(_) => {
             if token::has_secrets(name)? {
+                SignIn::Token
+            } else {
+                SignIn::SignedOut
+            }
+        }
+        Integration::GitHub(_) => {
+            if github::is_signed_in(name)? {
                 SignIn::Token
             } else {
                 SignIn::SignedOut
@@ -262,7 +272,7 @@ pub async fn credentials(
                 "--ttl does not apply to IAM Identity Center roles: the permission set sets the session length"
             )
             .into()),
-            Target::Token {} => return Err(anyhow::anyhow!(
+            Target::Token {} | Target::GitHub { .. } => return Err(anyhow::anyhow!(
                 "--ttl does not apply to stored tokens; they do not expire"
             )
             .into()),
@@ -293,6 +303,11 @@ pub async fn credentials(
         (config.integration(&profile.integration)?, &profile.target)
     {
         return token::credentials(&profile.integration, c);
+    }
+    if let (Integration::GitHub(c), Target::GitHub { .. }) =
+        (config.integration(&profile.integration)?, &profile.target)
+    {
+        return github::credentials(&profile.integration, c);
     }
 
     let key = store::credentials_key(&profile.id);
@@ -944,6 +959,7 @@ pub async fn console_url(
                 profile.integration
             )
         })?,
+        (Integration::GitHub(_), Target::GitHub { .. }) => "https://github.com".to_string(),
         _ => {
             return Err(anyhow::anyhow!(
                 "profile '{}' does not match integration type '{}'; run `fob sync`",
@@ -1015,6 +1031,8 @@ pub async fn keepable_sign_in(name: &str, integration: &Integration) -> Option<S
                 })
             })
         }
+        // A pasted token has the scopes it was made with.
+        Integration::GitHub(_) => Ok(true),
         _ => return None,
     };
     if !scopes_match.unwrap_or(false) {
@@ -1048,6 +1066,7 @@ pub async fn check_sign_in(name: &str, integration: &Integration) -> Result<Stri
         Integration::Cloudflare(config) => cloudflare::check(name, config).await,
         Integration::Token(config) => token::check(name, config).await,
         Integration::Command(config) => command::check(name, config).await,
+        Integration::GitHub(config) => github::check(name, config).await,
     }
 }
 
@@ -1126,7 +1145,8 @@ pub async fn check_profile(config: &Config, profile: &Profile) -> Result<String>
             cloudflare::check_token(c, account_id, token).await?;
             Ok("minted token active".to_string())
         }
-        (Integration::Token(_), Target::Token {}) => {
+        (Integration::Token(_), Target::Token {})
+        | (Integration::GitHub(_), Target::GitHub { .. }) => {
             check_sign_in(&profile.integration, integration).await
         }
         _ => Err(anyhow::anyhow!(
@@ -1213,6 +1233,7 @@ pub fn rename_sign_in(old: &str, new: &str, integration: &Integration) -> anyhow
             &format!("token/{old}/secrets"),
             &format!("token/{new}/secrets"),
         ),
+        Integration::GitHub(_) => store::rename(&github::keys(old)[0], &github::keys(new)[0]),
         Integration::Command(_) => Ok(false),
     }
 }

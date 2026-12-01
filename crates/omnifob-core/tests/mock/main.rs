@@ -12,4 +12,5 @@ mod cloudflare_mint;
 mod cloudflare_oauth;
 mod command;
 mod gcp;
+mod github;
 mod token;

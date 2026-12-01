@@ -218,9 +218,49 @@ ttl = "30m"
 
 If you know IAM Identity Center through granted, the Cloudflare integrations work the same way: the browser sign-in or bootstrap token plays the part of the sign-in, templates the part of permission sets, and each `account × template` profile the part of an `account × role`; `fob exec` mints a short-lived token the way granted fetches role credentials. Unlike permission sets, templates live in your config, not in Cloudflare; built-in ones (`workers`, `dns-read`, `dns-edit`, `read`) are there from the start. A browser sign-in can only mint the permissions you approved on the consent page; a bootstrap token can mint any permission, so treat it like an administrator credential.
 
+## GitHub (`github`)
+
+Each GitHub account is a `github` integration. Its token goes to gh and other tools as `GH_TOKEN` and `GITHUB_TOKEN`, and to git through `fob git-credential`.
+
+```toml
+[integrations.me]
+type = "github"                # profile id me/<login>/github
+
+[integrations.client]
+type = "github"
+login = "jdoe-client"          # optional: refuse a token for any other account
+```
+
+`fob login <name>` opens GitHub's page for a new classic personal access token with the scopes gh and git need ticked (`repo`, `read:org`, `gist`, `workflow`), and asks for the token; `--from-clipboard` and `--token-stdin` take it without asking. omnifob asks GitHub which account the token belongs to, refuses it when `login` names another, and shows the token's scopes. A fine-grained token works too, for what its permissions allow. Each sync records the account's organisations; without `read:org` GitHub lists only those whose membership is public.
+
+`fob check` asks GitHub again and reports a revoked token as needing a new sign-in.
+
+### git
+
+`fob git-credential` is a git credential helper. In your git config, replace the helper you use for github.com:
+
+```ini
+[credential "https://github.com"]
+	helper =
+	helper = !fob git-credential
+```
+
+The empty `helper =` drops helpers set before, such as Git Credential Manager. git names the account in `credential.https://github.com.username`, which an `includeIf` section can set per directory, next to `user.name` and `user.email`:
+
+```ini
+[includeIf "gitdir:~/git-client/"]
+	path = ~/git-client/.gitconfig     # credential.https://github.com.username = jdoe-client
+```
+
+- With a username, the integration that signs in as that account answers. One signed out is refused with `fob login <name>` as the fix, rather than leaving git to another helper.
+- Without one, the only signed-in account answers; with several, git is refused and told to set the username.
+- An account no integration signs in as, and other hosts, are left to the next helper. `gist.github.com` uses the github.com accounts.
+- `store` and `erase` change nothing: tokens come only from `fob login`.
+- Under a coding agent, an account `[agent] profiles` leaves out is refused.
+
 ## Token-only providers (`token`)
 
-Providers that only have long-lived tokens use `type = "token"`, usually with a preset. Presets: `hetzner`, `digitalocean`, `vultr`, `linode` (Akamai Cloud), `upstash`, `akamai-edgegrid`, `scaleway`, `modal`, `unikraft`, `vercel`, `netlify`, `fly`, `neon`, `supabase`, `github`; [docs/providers](../providers/README.md) lists the variables each sets.
+Providers that only have long-lived tokens use `type = "token"`, usually with a preset. Presets: `hetzner`, `digitalocean`, `vultr`, `linode` (Akamai Cloud), `upstash`, `akamai-edgegrid`, `scaleway`, `modal`, `unikraft`, `vercel`, `netlify`, `fly`, `neon`, `supabase`; [docs/providers](../providers/README.md) lists the variables each sets.
 
 ```toml
 [integrations.hetzner-prod]
@@ -252,7 +292,7 @@ A `secrets` table replaces the preset's secrets and the fixed variables that com
 `fob login` and `fob check` check the token with the provider where it has a call for that: a bearer token for most presets, Scaleway's secret key in `X-Auth-Token` (looking up its own access key, as `scw init` does), and Upstash's API key with `UPSTASH_EMAIL` as HTTP Basic credentials.
 
 - A token the provider refuses (401, or 403 where any valid token may make the call) is reported as rejected.
-- For Scaleway, GitHub, Neon and DigitalOcean a 403 still proves the token, since their narrowly scoped tokens (a GitHub Actions or app token, a Neon organization key, a DigitalOcean token without `account:read`) may not read the URL checked.
+- For Scaleway, Neon and DigitalOcean a 403 still proves the token, since their narrowly scoped tokens (a Neon organization key, a DigitalOcean token without `account:read`) may not read the URL checked.
 - A provider that cannot be reached or answers 5xx is reported as not checked, so try again later.
 - Fly.io tokens are not checked, since Fly.io has no call that every token, app-scoped deploy tokens included, may make.
 

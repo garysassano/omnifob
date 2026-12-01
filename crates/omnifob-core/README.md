@@ -11,7 +11,7 @@ use omnifob_core::{Config, Context};
 fn main() -> anyhow::Result<()> {
     let context = Context::builder().keychain(Keychain::Memory).build();
     let _entered = context.enter();
-    let config = Config::parse("[integrations.gh]\ntype = \"token\"\npreset = \"github\"\n")?;
+    let config = Config::parse("[integrations.gh]\ntype = \"github\"\n")?;
     println!("{} integration(s)", config.integrations.len());
     Ok(())
 }

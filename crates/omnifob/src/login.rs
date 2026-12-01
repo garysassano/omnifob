@@ -6,7 +6,7 @@ use anyhow::{Context, bail};
 use dialoguer::console::Term;
 use omnifob_core::config::CloudflareTokenType;
 use omnifob_core::history::{self, History};
-use omnifob_core::providers::{self, aws, azure, cloudflare, gcp, token};
+use omnifob_core::providers::{self, aws, azure, cloudflare, gcp, github, token};
 use omnifob_core::{Error, Integration};
 
 use crate::{App, agent, clipboard, interactive};
@@ -350,6 +350,45 @@ impl App {
                 };
                 let arn = aws::iam::login(name, config, &key_id, &secret).await?;
                 eprintln!("fob: the access key belongs to {arn}; it stays in the keychain");
+            }
+            Integration::GitHub(config) => {
+                let token = if token_stdin {
+                    let mut token = String::new();
+                    std::io::stdin().read_to_string(&mut token)?;
+                    token
+                } else if from_clipboard {
+                    clipboard::read_token()?
+                } else {
+                    if !interactive() {
+                        bail!(
+                            "no terminal to prompt for the token; copy it and use --from-clipboard, or pipe it to --token-stdin"
+                        );
+                    }
+                    let url = github::NEW_TOKEN_URL;
+                    let account = config
+                        .login
+                        .as_deref()
+                        .map(|l| format!(" as {l}"))
+                        .unwrap_or_default();
+                    eprintln!(
+                        "fob: create a classic personal access token{account} on GitHub; the page opens with the scopes gh and git need ticked:"
+                    );
+                    eprintln!("     {url}");
+                    if !no_browser && let Err(e) = crate::browser::open(&self.config, name, url) {
+                        eprintln!("fob: could not open a browser ({e}); open the URL above");
+                    }
+                    let typed = dialoguer::Password::new()
+                        .with_prompt("Paste the token, or copy it and press Enter")
+                        .allow_empty_password(true)
+                        .interact_on(&Term::stderr())?;
+                    if typed.trim().is_empty() {
+                        clipboard::read_token()?
+                    } else {
+                        typed
+                    }
+                };
+                let account = github::login(name, config, &token).await?;
+                eprintln!("fob: the token acts as {}", account.describe());
             }
             Integration::Token(config) => {
                 let names: Vec<String> = token::secrets(config)?

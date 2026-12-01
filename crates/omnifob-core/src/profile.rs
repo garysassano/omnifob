@@ -93,6 +93,14 @@ pub enum Target {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         project_id: Option<String>,
     },
+    /// A GitHub account: its login, and the organisations it belongs to as
+    /// of the last sync, which the `gh` shim picks the account by.
+    #[serde(rename = "github")]
+    GitHub {
+        login: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        orgs: Vec<String>,
+    },
 }
 
 impl Target {
@@ -113,6 +121,7 @@ impl Target {
                 subscription_id, ..
             } => Some(subscription_id),
             Target::GcpServiceAccount { project_id, .. } => project_id.as_deref(),
+            Target::GitHub { login, .. } => Some(login),
             Target::Token {} | Target::Command { .. } => None,
         }
     }

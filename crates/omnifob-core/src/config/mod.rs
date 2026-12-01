@@ -11,6 +11,7 @@ mod cloudflare;
 mod command;
 mod edit;
 mod gcp;
+mod github;
 mod labels;
 mod token;
 
@@ -22,6 +23,7 @@ pub use self::cloudflare::*;
 pub use self::command::*;
 pub use self::edit::*;
 pub use self::gcp::*;
+pub use self::github::*;
 pub use self::labels::*;
 pub use self::token::*;
 
@@ -74,6 +76,7 @@ pub enum Integration {
     Cloudflare(CloudflareConfig),
     Token(TokenConfig),
     Command(CommandConfig),
+    GitHub(GitHubConfig),
 }
 
 impl Integration {
@@ -90,6 +93,7 @@ impl Integration {
             },
             Integration::Token(_) => "token",
             Integration::Command(_) => "command",
+            Integration::GitHub(_) => "github",
         }
     }
 
@@ -104,6 +108,7 @@ impl Integration {
             Integration::Cloudflare(c) => c.browser.as_deref(),
             Integration::Token(c) => c.browser.as_deref(),
             Integration::Command(c) => c.browser.as_deref(),
+            Integration::GitHub(c) => c.browser.as_deref(),
         }
     }
 }
@@ -136,6 +141,8 @@ enum RawIntegration {
     CloudflareOauth(CloudflareConfig),
     Token(TokenConfig),
     Command(CommandConfig),
+    #[serde(rename = "github")]
+    GitHub(GitHubConfig),
 }
 
 impl TryFrom<RawIntegration> for Integration {
@@ -170,6 +177,10 @@ impl TryFrom<RawIntegration> for Integration {
             RawIntegration::Command(c) => {
                 c.validate()?;
                 Integration::Command(c)
+            }
+            RawIntegration::GitHub(c) => {
+                c.validate()?;
+                Integration::GitHub(c)
             }
             RawIntegration::CloudflareToken(c) => {
                 if c.client_id.is_some() || c.scopes.is_some() {

@@ -1,0 +1,80 @@
+//! The keys of the `github` integration.
+
+use serde::Deserialize;
+
+/// One GitHub account, whose token gh, git and other tools get.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct GitHubConfig {
+    /// The account this integration signs in as. A token for another
+    /// account is refused at sign-in. Without it, the account is whichever
+    /// the token belongs to.
+    #[serde(default)]
+    pub login: Option<String>,
+    /// The browser in `[browsers]` that this integration's sign-ins and
+    /// consoles open in; by default the system's.
+    #[serde(default)]
+    pub browser: Option<String>,
+}
+
+impl GitHubConfig {
+    pub(super) fn validate(&self) -> Result<(), String> {
+        if let Some(login) = &self.login {
+            check_login(login).map_err(|e| format!("login: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+/// Fails unless `login` is shaped like a GitHub login: letters, digits and
+/// hyphens, at most 39 characters, not starting with a hyphen. An
+/// Enterprise Managed User's login adds `_<shortcode>`.
+pub fn check_login(login: &str) -> Result<(), String> {
+    let (name, shortcode) = match login.rsplit_once('_') {
+        Some((name, code)) => (name, Some(code)),
+        None => (login, None),
+    };
+    let word = |s: &str| {
+        !s.is_empty()
+            && !s.starts_with('-')
+            && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    };
+    if login.len() > 39 + 1 + 39 || !word(name) || shortcode.is_some_and(|c| !word(c)) {
+        return Err(format!(
+            "'{login}' is not a GitHub login (letters, digits and hyphens, as in your profile's URL)"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::config::*;
+
+    #[test]
+    fn github_keys_are_checked() {
+        let github = |extra: &str| {
+            Config::parse(&format!("[integrations.g]\ntype = \"github\"\n{extra}\n"))
+                .map_err(|e| format!("{e:#}"))
+        };
+        assert!(github("").is_ok());
+        assert!(github("login = \"octo-cat\"").is_ok());
+        assert!(github("login = \"jdoe_acme\"").is_ok());
+        for bad in ["", "-x", "a b", "a/b", "x_", "_x"] {
+            let error = github(&format!("login = \"{bad}\"")).unwrap_err();
+            assert!(error.contains("is not a GitHub login"), "{bad}: {error}");
+        }
+        let error = github("host = \"ghe.example.com\"").unwrap_err();
+        assert!(error.contains("unknown field `host`"), "{error}");
+    }
+
+    #[test]
+    fn logins_are_shaped_like_githubs() {
+        assert!(check_login("a").is_ok());
+        assert!(check_login("octocat").is_ok());
+        assert!(check_login("Octo-Cat-2").is_ok());
+        assert!(check_login("mona_octo").is_ok());
+        assert!(check_login("a.b").is_err());
+    }
+}

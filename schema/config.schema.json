@@ -1058,8 +1058,7 @@
                 "netlify",
                 "fly",
                 "neon",
-                "supabase",
-                "github"
+                "supabase"
               ],
               "type": "string"
             },
@@ -1151,6 +1150,28 @@
           "required": [
             "type",
             "command"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "One GitHub account, whose token gh, git and other tools get.",
+          "properties": {
+            "browser": {
+              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
+              "type": "string"
+            },
+            "login": {
+              "description": "The account this integration signs in as. A token for another\naccount is refused at sign-in. Without it, the account is whichever\nthe token belongs to.",
+              "type": "string"
+            },
+            "type": {
+              "const": "github",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
           ],
           "type": "object"
         }

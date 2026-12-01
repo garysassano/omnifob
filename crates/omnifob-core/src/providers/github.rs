@@ -1,0 +1,434 @@
+//! GitHub accounts: one token per account, which gh and other tools get as
+//! `GH_TOKEN` and `GITHUB_TOKEN`, and git through `fob git-credential`.
+//!
+//! GitHub's user tokens do not expire (except a GitHub App's, which act only
+//! where the app is installed), so the token is stored like any other and
+//! handed out as is. The account's login comes from the token at sign-in,
+//! and its organisations from each sync, for choosing an account by the
+//! repository a command names.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+
+use crate::config::{Config, GitHubConfig, Integration};
+use crate::{Credentials, Error, Profile, Result, Target, store};
+
+const API: &str = "https://api.github.com";
+
+/// The hosts whose git credentials are a github.com account's: gists are
+/// git repositories too.
+const GIT_HOSTS: &[&str] = &["github.com", "gist.github.com"];
+
+/// The variables the token is exported as: gh prefers `GH_TOKEN`, most
+/// other tools read `GITHUB_TOKEN`.
+const TOKEN_VARS: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN"];
+
+/// GitHub's page for a new classic personal access token, with the scopes
+/// gh asks for at sign-in (`repo`, `read:org`, `gist`) and `workflow`, which
+/// pushing a change to a workflow file needs, already ticked.
+pub const NEW_TOKEN_URL: &str =
+    "https://github.com/settings/tokens/new?scopes=repo,read:org,gist,workflow&description=omnifob";
+
+/// The profile leaf of every GitHub account.
+const LEAF: &str = "github";
+
+/// The REST API's base URL; the context's `github_api` endpoint replaces it.
+fn api_base() -> String {
+    crate::Context::current()
+        .endpoints()
+        .github_api
+        .clone()
+        .unwrap_or_else(|| API.to_string())
+}
+
+fn token_key(integration: &str) -> String {
+    format!("github/{integration}/token")
+}
+
+/// The keychain keys of an integration's sign-in, the sign-in first.
+pub fn keys(integration: &str) -> Vec<String> {
+    vec![token_key(integration)]
+}
+
+/// Not `Debug`: it holds the token.
+#[derive(Serialize, Deserialize)]
+struct Stored {
+    token: String,
+    login: String,
+    /// The OAuth scopes GitHub reported for the token; none for a
+    /// fine-grained token, which has permissions instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scopes: Option<Vec<String>>,
+}
+
+/// Who a token acts as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Account {
+    pub login: String,
+    /// `None` for a fine-grained token.
+    pub scopes: Option<Vec<String>>,
+}
+
+impl Account {
+    /// "octocat with scopes repo, read:org", for messages.
+    pub fn describe(&self) -> String {
+        match &self.scopes {
+            Some(scopes) if scopes.is_empty() => format!("{} with no scopes", self.login),
+            Some(scopes) => format!("{} with scopes {}", self.login, scopes.join(", ")),
+            None => format!("{} (fine-grained token)", self.login),
+        }
+    }
+}
+
+/// What GitHub said about a token.
+enum Answer {
+    Account(Account),
+    /// 401: the token is not valid (anymore).
+    Rejected,
+}
+
+fn request(url: &str, token: &str) -> reqwest::RequestBuilder {
+    crate::http::client()
+        .get(url)
+        .bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+}
+
+/// Asks GitHub whom `token` acts as (`GET /user`).
+async fn whoami(token: &str) -> anyhow::Result<Answer> {
+    let url = format!("{}/user", api_base());
+    let response = request(&url, token)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("could not reach GitHub: {}", e.without_url()))?;
+    let status = response.status();
+    match status.as_u16() {
+        _ if status.is_success() => {}
+        401 => return Ok(Answer::Rejected),
+        403 => bail!(
+            "the token may not read its own account (403 from GitHub): it is not a user's token, such as a GitHub App's installation token; sign in with a user's token"
+        ),
+        500.. => bail!("could not check the token: GitHub answered {status}; try again later"),
+        _ => bail!("could not check the token: GitHub answered {status}"),
+    }
+    let scopes = response
+        .headers()
+        .get("x-oauth-scopes")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        });
+    #[derive(Deserialize)]
+    struct User {
+        login: String,
+    }
+    let user: User = response
+        .json()
+        .await
+        .context("reading GitHub's answer about the token's account")?;
+    Ok(Answer::Account(Account {
+        login: user.login,
+        scopes,
+    }))
+}
+
+/// The organisations the token's account belongs to (`GET /user/orgs`):
+/// all of them with `read:org`, else only those whose membership is public.
+async fn orgs(token: &str) -> anyhow::Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Org {
+        login: String,
+    }
+    const PER_PAGE: usize = 100;
+    let mut all = Vec::new();
+    // Ten pages are a thousand organisations: more than anyone belongs to.
+    for page in 1..=10 {
+        let url = format!("{}/user/orgs?per_page={PER_PAGE}&page={page}", api_base());
+        let response = request(&url, token)
+            .send()
+            .await
+            .map_err(|e| anyhow::anyhow!("could not reach GitHub: {}", e.without_url()))?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("GitHub answered {status} when listing the account's organisations");
+        }
+        let orgs: Vec<Org> = response
+            .json()
+            .await
+            .context("reading the account's organisations")?;
+        let last = orgs.len() < PER_PAGE;
+        all.extend(orgs.into_iter().map(|o| o.login));
+        if last {
+            break;
+        }
+    }
+    Ok(all)
+}
+
+/// Checks `token` with GitHub and stores it for `integration`; returns whom
+/// it acts as. A token for another account than the configured `login` is
+/// refused, so a browser signed in to the wrong account cannot slip one in.
+pub async fn login(
+    integration: &str,
+    config: &GitHubConfig,
+    token: &str,
+) -> anyhow::Result<Account> {
+    let token = token.trim();
+    if token.is_empty() {
+        bail!("no token given");
+    }
+    let account = match whoami(token).await? {
+        Answer::Account(account) => account,
+        Answer::Rejected => bail!("the token was rejected (401 from GitHub)"),
+    };
+    if let Some(expected) = &config.login
+        && !expected.eq_ignore_ascii_case(&account.login)
+    {
+        bail!(
+            "the token belongs to {}, but '{integration}' signs in as {expected}; sign in as {expected}, or change `login`",
+            account.login
+        );
+    }
+    store::set(
+        &token_key(integration),
+        &Stored {
+            token: token.to_string(),
+            login: account.login.clone(),
+            scopes: account.scopes.clone(),
+        },
+    )?;
+    Ok(account)
+}
+
+pub fn logout(integration: &str) -> anyhow::Result<bool> {
+    store::delete(&token_key(integration))
+}
+
+pub fn is_signed_in(integration: &str) -> anyhow::Result<bool> {
+    Ok(store::get::<Stored>(&token_key(integration))?.is_some())
+}
+
+/// The stored token and its login, refused when the config now names
+/// another account than the token's.
+fn stored(integration: &str, config: &GitHubConfig) -> Result<Stored> {
+    let Some(stored) = store::get::<Stored>(&token_key(integration))? else {
+        return Err(Error::not_signed_in(integration));
+    };
+    if let Some(expected) = &config.login
+        && !expected.eq_ignore_ascii_case(&stored.login)
+    {
+        return Err(Error::needs_login(
+            integration,
+            format!(
+                "the token stored for '{integration}' belongs to {}, but its config now names {expected}",
+                stored.login
+            ),
+        ));
+    }
+    Ok(stored)
+}
+
+/// The account an integration signs in as: its `login`, else the stored
+/// token's.
+pub fn login_of(integration: &str, config: &GitHubConfig) -> anyhow::Result<Option<String>> {
+    if let Some(login) = &config.login {
+        return Ok(Some(login.clone()));
+    }
+    Ok(store::get::<Stored>(&token_key(integration))?.map(|s| s.login))
+}
+
+/// The profile id of the account `login` in `integration`.
+pub fn profile_id(integration: &str, login: &str) -> String {
+    Profile::new(integration, login, LEAF, Target::Token {}).id
+}
+
+/// One profile per integration, `<integration>/<login>/github`, once the
+/// account is known from `login` or a sign-in. The organisations are listed
+/// while signed in; a failure leaves them out rather than failing the sync.
+pub async fn discover(integration: &str, config: &GitHubConfig) -> Result<Vec<Profile>> {
+    let Some(login) = login_of(integration, config)? else {
+        return Ok(Vec::new());
+    };
+    let orgs = match stored(integration, config) {
+        Ok(stored) => match orgs(&stored.token).await {
+            Ok(orgs) => orgs,
+            Err(e) => {
+                tracing::warn!("could not list the organisations of {login}: {e:#}");
+                Vec::new()
+            }
+        },
+        Err(_) => Vec::new(),
+    };
+    let account = login.clone();
+    Ok(vec![Profile::new(
+        integration,
+        &account,
+        LEAF,
+        Target::GitHub { login, orgs },
+    )])
+}
+
+pub fn credentials(integration: &str, config: &GitHubConfig) -> Result<Credentials> {
+    let stored = stored(integration, config)?;
+    let env: BTreeMap<String, String> = TOKEN_VARS
+        .iter()
+        .map(|var| (var.to_string(), stored.token.clone()))
+        .collect();
+    Ok(Credentials {
+        env,
+        expires_at: None,
+        ..Default::default()
+    })
+}
+
+/// Checks the stored token with GitHub; says whom it acts as.
+pub async fn check(integration: &str, config: &GitHubConfig) -> Result<String> {
+    let stored = stored(integration, config)?;
+    match whoami(&stored.token).await? {
+        Answer::Rejected => Err(Error::needs_login(
+            integration,
+            "GitHub rejected the stored token (revoked, or expired)",
+        )),
+        Answer::Account(account) if !account.login.eq_ignore_ascii_case(&stored.login) => {
+            Err(Error::needs_login(
+                integration,
+                format!(
+                    "the stored token now acts as {}, not {} as when it was stored",
+                    account.login, stored.login
+                ),
+            ))
+        }
+        Answer::Account(account) => Ok(format!("signed in as {}", account.describe())),
+    }
+}
+
+/// Whether git's credentials for `host` are a github.com account's.
+pub fn serves_git_host(host: &str) -> bool {
+    GIT_HOSTS.iter().any(|h| h.eq_ignore_ascii_case(host))
+}
+
+/// Which account answers git.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GitChoice {
+    /// No GitHub integration is for this; another helper may answer.
+    NotOurs,
+    /// The integration and login to answer with.
+    Use { integration: String, login: String },
+    /// omnifob holds GitHub accounts but cannot pick one, or the one picked
+    /// is signed out; git must not fall through to another helper.
+    Refuse(String),
+}
+
+/// Picks the account for a git request: the one whose login is `username`
+/// (git sends what `credential.https://github.com.username` says, which
+/// `includeIf` sets per directory), else the only signed-in account. A
+/// username no integration signs in as is left to other helpers.
+pub fn choose_for_git(config: &Config, username: Option<&str>) -> anyhow::Result<GitChoice> {
+    struct Candidate {
+        integration: String,
+        login: Option<String>,
+        signed_in: bool,
+    }
+    let mut candidates = Vec::new();
+    for (name, integration) in &config.integrations {
+        if let Integration::GitHub(c) = integration {
+            candidates.push(Candidate {
+                integration: name.clone(),
+                login: login_of(name, c)?,
+                signed_in: is_signed_in(name)?,
+            });
+        }
+    }
+    let names = |cs: &[&Candidate]| {
+        cs.iter()
+            .map(|c| format!("'{}'", c.integration))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match username {
+        Some(username) => {
+            let matching: Vec<&Candidate> = candidates
+                .iter()
+                .filter(|c| {
+                    c.login
+                        .as_deref()
+                        .is_some_and(|l| l.eq_ignore_ascii_case(username))
+                })
+                .collect();
+            Ok(match matching.as_slice() {
+                [] => GitChoice::NotOurs,
+                [one] if one.signed_in => GitChoice::Use {
+                    integration: one.integration.clone(),
+                    login: one.login.clone().unwrap_or_default(),
+                },
+                [one] => GitChoice::Refuse(format!(
+                    "'{}' signs in as {username} but is signed out; run `fob login {}`",
+                    one.integration, one.integration
+                )),
+                several => GitChoice::Refuse(format!(
+                    "several integrations sign in as {username}: {}; keep one",
+                    names(several)
+                )),
+            })
+        }
+        None => {
+            let signed_in: Vec<&Candidate> = candidates.iter().filter(|c| c.signed_in).collect();
+            Ok(match signed_in.as_slice() {
+                [] => GitChoice::NotOurs,
+                [one] => GitChoice::Use {
+                    integration: one.integration.clone(),
+                    login: one.login.clone().unwrap_or_default(),
+                },
+                several => GitChoice::Refuse(format!(
+                    "several GitHub accounts are signed in ({}) and git named none; set `credential.https://github.com.username` for this repository, as an `includeIf` section of your git config can per directory",
+                    names(several)
+                )),
+            })
+        }
+    }
+}
+
+/// The token of `integration`, for answering git.
+pub fn git_token(integration: &str, config: &GitHubConfig) -> Result<String> {
+    Ok(stored(integration, config)?.token)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accounts_describe_their_scopes() {
+        let account = |scopes: Option<&[&str]>| Account {
+            login: "octocat".to_string(),
+            scopes: scopes.map(|s| s.iter().map(|s| s.to_string()).collect()),
+        };
+        assert_eq!(
+            account(Some(&["repo", "read:org"])).describe(),
+            "octocat with scopes repo, read:org"
+        );
+        assert_eq!(account(Some(&[])).describe(), "octocat with no scopes");
+        assert_eq!(account(None).describe(), "octocat (fine-grained token)");
+    }
+
+    #[test]
+    fn git_hosts_are_github_com_and_its_gists() {
+        assert!(serves_git_host("github.com"));
+        assert!(serves_git_host("GitHub.com"));
+        assert!(serves_git_host("gist.github.com"));
+        assert!(!serves_git_host("ghe.example.com"));
+        assert!(!serves_git_host("github.com.evil.example"));
+    }
+
+    #[test]
+    fn profile_ids_name_the_login() {
+        assert_eq!(profile_id("work", "Octo-Cat"), "work/octo-cat/github");
+    }
+}
