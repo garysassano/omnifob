@@ -1082,7 +1082,7 @@ mod tests {
         assert_eq!(role.account_id(), "222222222222");
         assert_eq!(role.partition().unwrap(), Partition::UsGov);
 
-        // The source Region: source_region, else default_region, else the portal's.
+        // The source Region: source_region, else region, else sso_region.
         let portal = |extra: &str| {
             let text = format!(
                 "[integrations.acme]\ntype = \"aws-sso\"\nstart_url = \"https://acme.awsapps.com/start\"\n\

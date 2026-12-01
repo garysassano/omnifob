@@ -893,8 +893,14 @@ fn wsl_windows_folder(var: &str) -> Option<PathBuf> {
     if windows.is_empty() || windows.starts_with('%') {
         return None;
     }
+    wsl_linux_path(&windows)
+}
+
+/// A Windows path such as `C:\Users\me`, as WSL sees it.
+pub(super) fn wsl_linux_path(windows: &str) -> Option<PathBuf> {
+    use std::process::{Command, Stdio};
     let output = Command::new("wslpath")
-        .args(["-u", &windows])
+        .args(["-u", windows])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
