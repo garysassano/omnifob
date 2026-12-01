@@ -21,6 +21,11 @@
           "description": "Whether `fob exec` mints a Cloudflare token for each command an\nagent runs and deletes it when the command ends, as `--revoke` does.",
           "type": "boolean"
         },
+        "mark": {
+          "default": false,
+          "description": "Whether to mark sessions and tokens an agent gets on the provider's\nside: AWS session name `omnifob-agent`, shortened-session description\n`fob exec (agent)`, Cloudflare token name `omnifob-agent <template>`,\nand Entra ID `client_session` under Copilot. Off by default, so an\nagent looks like the user in cloud audit trails unless opted in.",
+          "type": "boolean"
+        },
         "max_ttl": {
           "description": "The longest lifetime of credentials an agent gets, e.g. \"15m\".\nWhere omnifob chooses the lifetime (Cloudflare tokens, chained and IAM\nusers' roles, cross-partition roles, Google service accounts, and\n`command` integrations that set `ttl`), longer ones are asked for\nwith this lifetime; AWS sessions whose length the provider sets are\nshortened with STS `GetScopedCredentials`. Neither is cached. At\nleast 15 minutes, the shortest AWS session.",
           "type": "string"

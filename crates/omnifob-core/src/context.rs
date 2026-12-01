@@ -74,6 +74,7 @@ struct Inner {
     vault: VaultUnlock,
     endpoints: Endpoints,
     agent: Option<Agent>,
+    mark_agent: std::sync::atomic::AtomicBool,
 }
 
 /// How the encrypted file vault gets its key: a passphrase given up front
@@ -96,15 +97,19 @@ impl Default for VaultUnlock {
     }
 }
 
-/// The coding agent whose command uses the library, which marks what it
-/// gets on the provider's side: AWS sessions named `omnifob-agent` where
-/// the config names none, Cloudflare tokens named `omnifob-agent
-/// <template>`, and Entra ID tokens tagged with the agent's session.
+/// The coding agent whose command uses the library. When `mark` is set,
+/// what it gets is marked on the provider's side: AWS sessions named
+/// `omnifob-agent` where the config names none, shortened-session
+/// descriptions noting `(agent)`, Cloudflare tokens named `omnifob-agent
+/// <template>`, and Entra ID tokens tagged with `session_id`. Off by
+/// default.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Agent {
+    /// Whether to mark sessions and tokens on the provider's side.
+    pub mark: bool,
     /// The agent's session, which Entra ID records in its tokens'
     /// `xms_cli_sid` claim as the Azure CLI asks it to:
-    /// `COPILOT_AGENT_SESSION_ID`.
+    /// `COPILOT_AGENT_SESSION_ID`. Sent only when `mark` is true.
     pub session_id: Option<String>,
 }
 
@@ -315,6 +320,9 @@ impl ContextBuilder {
             mfa: self.mfa,
             vault: self.vault,
             endpoints: self.endpoints,
+            mark_agent: std::sync::atomic::AtomicBool::new(
+                self.agent.as_ref().is_some_and(|a| a.mark),
+            ),
             agent: self.agent,
         }))
     }
@@ -461,6 +469,22 @@ impl Context {
     /// The coding agent the library works for, if any.
     pub fn agent(&self) -> Option<&Agent> {
         self.0.agent.as_ref()
+    }
+
+    /// Whether to mark sessions and tokens on the provider's side as
+    /// belonging to a coding agent. False unless an agent is active and
+    /// marking was opted in (`Agent::mark` or `[agent] mark = true`).
+    pub fn mark_agent(&self) -> bool {
+        self.0.agent.is_some() && self.0.mark_agent.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Turns provider-side agent marking on or off for this context (only
+    /// takes effect when an agent is active).
+    pub fn set_agent_mark(&self, mark: bool) {
+        self.0.mark_agent.store(
+            mark && self.0.agent.is_some(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// The keychain this context chose, for another context to share: the

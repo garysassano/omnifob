@@ -96,4 +96,4 @@ Checked live with a private client, two to four accounts approved on one consent
 
 ## Agents (2026-11-25)
 
-Tokens minted for a coding agent are named `omnifob-agent <template>` instead of `omnifob <template>`, so the dashboard's token list shows which ones agents got. Cleanup and revocation go by the catalog's IDs, not names, so both kinds are cleaned up alike. `[agent] auto_revoke = true` mints a token per agent command and deletes it when the command ends.
+When `[agent] mark = true` is set, tokens minted for a coding agent are named `omnifob-agent <template>` instead of `omnifob <template>`, so the dashboard's token list shows which ones agents got; by default (`mark = false`) they are named `omnifob <template>`. Cleanup and revocation go by the catalog's IDs, not names, so both kinds are cleaned up alike. `[agent] auto_revoke = true` mints a token per agent command and deletes it when the command ends.

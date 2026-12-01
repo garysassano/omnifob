@@ -28,7 +28,7 @@ fob recognises agents by the variables they set: `AI_AGENT`, which several agent
 - **Does not print credentials**: `fob creds` (JSON), `fob env` and `fob console --print` refuse and point to `fob exec`. `--format credential-process`, `fnox`, `k8s-exec` and `gcp-executable` still work, because the AWS SDKs, fnox, kubectl and Google's libraries run them inside the agent's commands and read the output themselves.
 - **Never prompts, and takes a profile only by its full id**, so a command does what it says and permission rules can match it. `fob list` shows the ids, marking those `[agent] profiles` keeps from agents with `(not open to agents)`, or `"open_to_agents": false` with `--json`.
 - **Hands out only the profiles `[agent] profiles` allows**, when it is set.
-- **Marks what agents get on the provider's side**: AWS roles whose config names no `session_name` get the session name `omnifob-agent` (instead of `omnifob`), so CloudTrail tells them apart; minted Cloudflare tokens are named `omnifob-agent <template>`; and under GitHub Copilot's agent, Entra ID tokens carry its session (`COPILOT_AGENT_SESSION_ID`) as the Azure CLI sends it, which Entra ID records in the token. Credentials cached before the agent asked keep their original marks.
+- **Optionally marks what agents get on the provider's side (`mark = true`, off by default)**: when opted in, AWS roles whose config names no `session_name` get the session name `omnifob-agent` (instead of `omnifob`), shortened AWS sessions are described as `fob exec (agent)`, minted Cloudflare tokens are named `omnifob-agent <template>`, and under GitHub Copilot's agent, Entra ID tokens carry its session (`COPILOT_AGENT_SESSION_ID`). By default (`mark = false`), fob discloses no more to cloud audit trails than the AWS CLI does. Credentials cached before the agent asked keep their original marks.
 - **Optionally shortens and revokes what agents get**, with `max_ttl` and `auto_revoke` (below).
 - **Fails with a code** agents can act on (below).
 
@@ -44,7 +44,7 @@ When a sign-in lapses, the agent can ask you to run `fob login <integration>`, o
 
 `max_ttl` applies to Cloudflare tokens, chained, cross-partition, IAM users' and console sign-ins' roles, IAM user sessions and Google service accounts, except where each new session asks for an MFA code (IAM user sessions with `mfa_serial`, `no_session` roles of such a user, and chained and console sign-ins' roles with `mfa_serial`), whose cached credentials agents get as they are. It also caps what `fob exec`'s endpoints and `--token-file` serve.
 
-AWS sessions whose length the provider sets (Identity Center roles, console sign-ins) are shortened instead with STS `GetScopedCredentials`, a copy of the session that ends sooner and keeps its identity, logged in CloudTrail as `fob exec (agent)`; the role needs `sts:GetScopedCredentials`, and fob fails rather than hand out the full session when it is refused. Google accounts' and Azure tokens keep the provider's lifetime.
+AWS sessions whose length the provider sets (Identity Center roles, console sign-ins) are shortened instead with STS `GetScopedCredentials`, a copy of the session that ends sooner and keeps its identity, logged in CloudTrail as `fob exec` (or `fob exec (agent)` with `mark = true`); the role needs `sts:GetScopedCredentials`, and fob fails rather than hand out the full session when it is refused. Google accounts' and Azure tokens keep the provider's lifetime.
 
 ## Error codes
 

@@ -36,10 +36,9 @@ use crate::{Credentials, Error, Profile, Result, Target, store};
 const TOKEN_NAME_PREFIX: &str = "omnifob";
 
 /// A minted token's name: `omnifob <template>`, or `omnifob-agent
-/// <template>` for a coding agent, so the dashboard and the audit log tell
-/// them apart.
+/// <template>` when `[agent] mark = true` is opted in for a coding agent.
 fn token_name(template: &str) -> String {
-    if crate::Context::current().agent().is_some() {
+    if crate::Context::current().mark_agent() {
         format!("{TOKEN_NAME_PREFIX}-agent {template}")
     } else {
         format!("{TOKEN_NAME_PREFIX} {template}")

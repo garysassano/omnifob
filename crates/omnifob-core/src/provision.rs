@@ -172,14 +172,12 @@ impl Served {
         // variables' credentials.
         let creds = match agent_max {
             Some(max) => {
-                providers::scoped_for_agent(
-                    config,
-                    profile,
-                    creds,
-                    max,
-                    "fob exec endpoint (agent)",
-                )
-                .await?
+                let description = if crate::Context::current().mark_agent() {
+                    "fob exec endpoint (agent)"
+                } else {
+                    "fob exec endpoint"
+                };
+                providers::scoped_for_agent(config, profile, creds, max, description).await?
             }
             None => creds,
         };

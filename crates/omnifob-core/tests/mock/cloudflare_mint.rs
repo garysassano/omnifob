@@ -285,28 +285,59 @@ async fn account_tokens_use_account_endpoints() {
 }
 
 #[tokio::test]
-async fn tokens_minted_for_an_agent_say_so_in_their_name() {
+async fn tokens_minted_for_an_agent_are_unmarked_by_default_and_marked_when_opted_in() {
     let server = MockServer::start().await;
-    let _scratch = Scratch::with(
-        "omnifob-cf-agent-name",
-        omnifob_core::Context::builder().agent(Some(omnifob_core::Agent::default())),
-    );
     let base = format!("/accounts/{ACCOUNT}/tokens");
     Mock::given(method("GET"))
         .and(path(format!("{base}/permission_groups")))
         .respond_with(ok(permission_groups()))
         .mount(&server)
         .await;
+    Mock::given(method("GET"))
+        .and(path(base.clone()))
+        .respond_with(ok(json!([])))
+        .mount(&server)
+        .await;
+    // Default (`mark: false`): looks like the user's own token.
+    {
+        let _scratch = Scratch::with(
+            "omnifob-cf-agent-default",
+            omnifob_core::Context::builder().agent(Some(omnifob_core::Agent::default())),
+        );
+        let mock = Mock::given(method("POST"))
+            .and(path(base.clone()))
+            .and(body_partial_json(json!({ "name": "omnifob t" })))
+            .respond_with(ok(json!({ "value": "acct-secret" })))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let client = Client::new(server.uri(), "bootstrap");
+        mint(
+            &client,
+            &config("account", r#""Zone Read""#),
+            "cf/a/t",
+            ACCOUNT,
+            "t",
+            now(),
+            &mut Catalog::default(),
+        )
+        .await
+        .unwrap();
+        drop(mock);
+    }
+    // Opt-in (`mark: true`): carries `omnifob-agent`.
+    let _scratch = Scratch::with(
+        "omnifob-cf-agent-name",
+        omnifob_core::Context::builder().agent(Some(omnifob_core::Agent {
+            mark: true,
+            ..Default::default()
+        })),
+    );
     Mock::given(method("POST"))
         .and(path(base.clone()))
         .and(body_partial_json(json!({ "name": "omnifob-agent t" })))
         .respond_with(ok(json!({ "value": "acct-secret" })))
         .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(base.clone()))
-        .respond_with(ok(json!([])))
         .mount(&server)
         .await;
     let client = Client::new(server.uri(), "bootstrap");

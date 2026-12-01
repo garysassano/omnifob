@@ -127,15 +127,16 @@ impl App {
         // role's, a console sign-in's) is shortened for an agent instead.
         // `fob console` signs in with them, which needs the session itself.
         let creds = match self.agent_max_ttl() {
-            Some(max) if self.command != "console" => providers::scoped_for_agent(
-                &self.config,
-                profile,
-                creds,
-                max,
-                &format!("fob {} (agent)", self.command),
-            )
-            .await
-            .with_context(|| format!("getting credentials for {}", profile.id))?,
+            Some(max) if self.command != "console" => {
+                let description = if self.config.agent.mark {
+                    format!("fob {} (agent)", self.command)
+                } else {
+                    format!("fob {}", self.command)
+                };
+                providers::scoped_for_agent(&self.config, profile, creds, max, &description)
+                    .await
+                    .with_context(|| format!("getting credentials for {}", profile.id))?
+            }
             _ => creds,
         };
         if use_cache && ttl.is_none() && creds.wants_renewal(Timestamp::now()) {

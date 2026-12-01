@@ -29,6 +29,13 @@ pub struct AgentConfig {
     /// agent runs and deletes it when the command ends, as `--revoke` does.
     #[serde(default)]
     pub auto_revoke: bool,
+    /// Whether to mark sessions and tokens an agent gets on the provider's
+    /// side: AWS session name `omnifob-agent`, shortened-session description
+    /// `fob exec (agent)`, Cloudflare token name `omnifob-agent <template>`,
+    /// and Entra ID `client_session` under Copilot. Off by default, so an
+    /// agent looks like the user in cloud audit trails unless opted in.
+    #[serde(default)]
+    pub mark: bool,
 }
 
 impl AgentConfig {
