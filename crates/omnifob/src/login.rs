@@ -911,7 +911,7 @@ fn two_step_only(name: &str, integration: &Integration) -> String {
             "`fob login {name}` asks for the bootstrap token, or reads it from --token-stdin or --from-clipboard"
         ),
         Integration::GitHub(c) if c.sign_in == GitHubSignIn::Token => format!(
-            "`fob login {name}` asks for the GitHub token, or reads it from --token-stdin or --from-clipboard"
+            "'{name}' signs in with a pasted token (`fob login {name}`, or --token-stdin / --from-clipboard)"
         ),
         Integration::Command(_) => {
             format!("`fob login {name}` runs the integration's configured command")

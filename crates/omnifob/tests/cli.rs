@@ -582,7 +582,7 @@ async fn a_device_sign_in_starts_and_finishes_in_two_steps() {
         let stderr = fob.fails(args);
         assert!(
             stderr.contains("--start and --wait apply to device sign-ins")
-                && stderr.contains("`fob login gh-pat` asks for the GitHub token"),
+                && stderr.contains("signs in with a pasted token"),
             "{args:?}: {stderr}"
         );
     }
