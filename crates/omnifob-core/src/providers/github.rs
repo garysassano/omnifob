@@ -144,18 +144,35 @@ pub const NEW_OAUTH_APP_URL: &str = "https://github.com/settings/applications/ne
 /// GitHub shows an app's name and owner when someone approves it, and
 /// organisations list the apps their members use, so the suggestions name
 /// only the account itself, and nothing ties it to the user's other
-/// accounts or to omnifob. The device flow never uses the callback URL, but
-/// the form requires one.
-pub fn oauth_app_fields(username: &str) -> [(&'static str, String); 4] {
+/// accounts or to omnifob. The device flow never uses the redirect URI, but
+/// the form requires one. Tokens must not expire: the OAuth sign-in keeps no
+/// refresh token, so an expiring one would end the sign-in after 8 hours.
+pub fn oauth_app_fields(username: &str) -> [(&'static str, String); 6] {
     [
         ("Application name", format!("{username} CLI")),
         ("Homepage URL", format!("https://github.com/{username}")),
-        (
-            "Authorization callback URL",
-            "http://127.0.0.1/".to_string(),
-        ),
+        ("Redirect URI", "http://127.0.0.1/".to_string()),
+        ("Allow wildcard matching", "unticked".to_string()),
         ("Enable Device Flow", "ticked".to_string()),
+        ("Expire user access tokens", "unticked".to_string()),
     ]
+}
+
+/// [`NEW_OAUTH_APP_URL`] with [`oauth_app_fields`]' name, homepage and
+/// callback URL as `oauth_application[...]` parameters, the names of the
+/// form's own fields, for GitHub to fill in where it takes them, and Enable
+/// Device Flow ticked. The form cannot be made to untick wildcard matching
+/// and token expiry while keeping the redirect URI it requires
+/// (docs/providers/github.md has what was tried).
+pub fn new_oauth_app_url(username: &str) -> String {
+    use crate::oauth::percent_encode;
+    let [(_, name), (_, homepage), (_, callback), ..] = oauth_app_fields(username);
+    format!(
+        "{NEW_OAUTH_APP_URL}?oauth_application%5Bname%5D={}&oauth_application%5Burl%5D={}&oauth_application%5Bcallback_url%5D={}&oauth_application%5Bdevice_flow_enabled%5D=1",
+        percent_encode(&name),
+        percent_encode(&homepage),
+        percent_encode(&callback)
+    )
 }
 
 /// The client ID of the OAuth app `integration` signs in through, or an
@@ -892,6 +909,14 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn the_oauth_app_page_comes_filled_in() {
+        assert_eq!(
+            new_oauth_app_url("jdoe-client"),
+            "https://github.com/settings/applications/new?oauth_application%5Bname%5D=jdoe-client%20CLI&oauth_application%5Burl%5D=https%3A%2F%2Fgithub.com%2Fjdoe-client&oauth_application%5Bcallback_url%5D=http%3A%2F%2F127.0.0.1%2F&oauth_application%5Bdevice_flow_enabled%5D=1"
+        );
     }
 
     #[test]

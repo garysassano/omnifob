@@ -32,7 +32,9 @@ pub(crate) enum Command {
         /// The integration; without it, pick one from a list
         #[arg(add = ArgValueCandidates::new(integration_candidates))]
         integration: Option<String>,
-        /// Print the sign-in URL instead of opening a browser
+        /// Print the sign-in pages' links to open yourself instead of opening
+        /// a browser; chosen on its own over SSH and in containers. Without
+        /// it, `fob login` asks which at a terminal.
         #[arg(long)]
         no_browser: bool,
         /// Sign in from a browser on any device instead of this machine's:

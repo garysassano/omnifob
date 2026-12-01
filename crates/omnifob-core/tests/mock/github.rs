@@ -492,7 +492,10 @@ async fn a_device_flow_github_refuses_says_why() {
     let error = github::start_device_login("gh", &github(&none, "gh"))
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("has no client_id yet"), "{error}");
+    assert!(
+        error.to_string().contains("has no client_id yet"),
+        "{error}"
+    );
 }
 
 #[tokio::test]
