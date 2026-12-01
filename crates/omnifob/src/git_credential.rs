@@ -23,26 +23,83 @@ pub(crate) struct Request {
     pub(crate) protocol: Option<String>,
     pub(crate) host: Option<String>,
     pub(crate) username: Option<String>,
+    /// Whether git advertised `capability[]=authtype`, allowing `ephemeral=true`.
+    pub(crate) authtype_capable: bool,
 }
 
-/// Reads git's attributes up to the first blank line or the end.
-pub(crate) fn parse_request(input: impl BufRead) -> anyhow::Result<Request> {
+/// Reads git's attributes up to the first blank line or the end. Reads raw
+/// bytes so non-UTF-8 lines (e.g. paths or passwords for unrelated hosts)
+/// never abort the helper, matching `git-credential(1)`.
+pub(crate) fn parse_request(mut input: impl BufRead) -> anyhow::Result<Request> {
     let mut attributes = BTreeMap::new();
-    for line in input.lines() {
-        let line = line?;
-        if line.is_empty() {
+    let mut authtype_capable = false;
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        if input.read_until(b'\n', &mut raw)? == 0 {
             break;
         }
-        if let Some((key, value)) = line.split_once('=')
-            && !value.is_empty()
-        {
+        while raw.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
+            raw.pop();
+        }
+        if raw.is_empty() {
+            break;
+        }
+        let Some(eq) = raw.iter().position(|&b| b == b'=') else {
+            continue;
+        };
+        let Ok(key) = std::str::from_utf8(&raw[..eq]) else {
+            continue;
+        };
+        let value = &raw[eq + 1..];
+        if key == "capability[]" {
+            if value == b"authtype" {
+                authtype_capable = true;
+            }
+            continue;
+        }
+        if !matches!(key, "protocol" | "host" | "username" | "url") {
+            continue;
+        }
+        let Ok(value) = std::str::from_utf8(value) else {
+            continue;
+        };
+        if value.is_empty() {
+            // An empty value clears an earlier attribute of the same name.
+            attributes.remove(key);
+        } else {
             attributes.insert(key.to_string(), value.to_string());
+        }
+    }
+    if let Some(url) = attributes.remove("url")
+        && let Some((scheme, rest)) = url.split_once("://")
+    {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        let (user, host) = match authority.rsplit_once('@') {
+            Some((userinfo, host)) => (userinfo.split(':').next().unwrap_or_default(), host),
+            None => ("", authority),
+        };
+        if !scheme.is_empty() {
+            attributes
+                .entry("protocol".to_string())
+                .or_insert_with(|| scheme.to_string());
+        }
+        if !host.is_empty() {
+            attributes
+                .entry("host".to_string())
+                .or_insert_with(|| host.to_string());
+        }
+        if !user.is_empty() {
+            attributes
+                .entry("username".to_string())
+                .or_insert_with(|| user.to_string());
         }
     }
     Ok(Request {
         protocol: attributes.remove("protocol"),
         host: attributes.remove("host"),
         username: attributes.remove("username"),
+        authtype_capable,
     })
 }
 
@@ -51,14 +108,21 @@ pub(crate) fn parse_request(input: impl BufRead) -> anyhow::Result<Request> {
 pub(crate) enum Reply {
     /// Nothing: another helper may answer.
     Pass,
-    /// The account's login and token.
+    /// The account's login, token, and optional expiry.
     Credential {
         integration: String,
         username: String,
         password: String,
+        expires_at: Option<jiff::Timestamp>,
     },
     /// `quit=1`, with the reason for stderr.
     Refuse(String),
+}
+
+/// Whether `value` is safe to emit on a `key=value` line of git's credential
+/// protocol (no newlines or NUL bytes that could inject attributes).
+fn safe_protocol_value(value: &str) -> bool {
+    !value.contains(['\n', '\r', '\0'])
 }
 
 /// Answers `get` for `request`. `agent_allows` says whether a coding agent
@@ -68,13 +132,20 @@ pub(crate) async fn answer(
     request: &Request,
     agent_allows: Option<&dyn Fn(&str) -> bool>,
 ) -> anyhow::Result<Reply> {
-    let (Some("https"), Some(host)) = (request.protocol.as_deref(), request.host.as_deref()) else {
+    let (Some(protocol), Some(host)) = (request.protocol.as_deref(), request.host.as_deref())
+    else {
         return Ok(Reply::Pass);
     };
-    if !github::serves_git_host(host) {
+    if !protocol.eq_ignore_ascii_case("https") || !github::serves_git_host(host) {
         return Ok(Reply::Pass);
     }
-    let (integration, login) = match github::choose_for_git(config, request.username.as_deref())? {
+    // Fail closed with `quit=1` on keychain/vault errors for github.com
+    // requests so git never silently falls through to another helper.
+    let choice = match github::choose_for_git(config, request.username.as_deref()) {
+        Ok(choice) => choice,
+        Err(e) => return Ok(Reply::Refuse(format!("{e:#}"))),
+    };
+    let (integration, login) = match choice {
         GitChoice::NotOurs => return Ok(Reply::Pass),
         GitChoice::Refuse(why) => return Ok(Reply::Refuse(why)),
         GitChoice::Use { integration, login } => (integration, login),
@@ -90,13 +161,22 @@ pub(crate) async fn answer(
     let Ok(Integration::GitHub(c)) = config.integration(&integration) else {
         unreachable!("choose_for_git picks GitHub integrations");
     };
-    Ok(match github::git_token(&integration, c).await {
-        Ok(password) => Reply::Credential {
-            integration,
-            username: login,
-            password,
-        },
-        Err(e) => Reply::Refuse(format!("{e}")),
+    Ok(match github::git_credential(&integration, c).await {
+        Ok((password, expires_at)) => {
+            if !safe_protocol_value(&login) || !safe_protocol_value(&password) {
+                Reply::Refuse(format!(
+                    "stored GitHub credential for '{integration}' contains a newline or NUL byte"
+                ))
+            } else {
+                Reply::Credential {
+                    integration,
+                    username: login,
+                    password,
+                    expires_at,
+                }
+            }
+        }
+        Err(e) => Reply::Refuse(format!("{e:#}")),
     })
 }
 
@@ -122,6 +202,7 @@ impl App {
                 integration,
                 username,
                 password,
+                expires_at,
             } => {
                 let profile = omnifob_core::Profile::new(
                     &integration,
@@ -133,9 +214,19 @@ impl App {
                     },
                 );
                 crate::record_use(&profile.id);
-                self.audit(&profile, "git-credential", None, None);
+                self.audit(&profile, "git-credential", expires_at, None);
+                // Tell downstream helpers not to persist fob's token (when git
+                // understands `ephemeral`), and bound any helper that still
+                // caches expiring tokens with `password_expiry_utc`.
+                if request.authtype_capable {
+                    writeln!(out, "capability[]=authtype")?;
+                    writeln!(out, "ephemeral=true")?;
+                }
                 writeln!(out, "username={username}")?;
                 writeln!(out, "password={password}")?;
+                if let Some(at) = expires_at {
+                    writeln!(out, "password_expiry_utc={}", at.as_second())?;
+                }
             }
             Reply::Refuse(why) => {
                 eprintln!("fob: {why}");
@@ -153,18 +244,52 @@ mod tests {
 
     #[test]
     fn requests_are_read_up_to_the_blank_line() {
-        let input = "protocol=https\nhost=github.com\nusername=octocat\nwwwauth[]=Basic realm=\"GitHub\"\n\nhost=ignored\n";
+        let input = "capability[]=authtype\nprotocol=https\nhost=github.com\nusername=octocat\nwwwauth[]=Basic realm=\"GitHub\"\n\nhost=ignored\n";
         assert_eq!(
             parse_request(input.as_bytes()).unwrap(),
             Request {
                 protocol: Some("https".into()),
                 host: Some("github.com".into()),
                 username: Some("octocat".into()),
+                authtype_capable: true,
             }
         );
-        let empty_user = "protocol=https\nhost=github.com\nusername=\n";
-        assert_eq!(parse_request(empty_user.as_bytes()).unwrap().username, None);
+        // Empty `username=` clears an earlier `username=...`.
+        let cleared = "protocol=https\nhost=github.com\nusername=octocat\nusername=\n";
+        assert_eq!(parse_request(cleared.as_bytes()).unwrap().username, None);
+        // Non-UTF-8 bytes in unrelated lines do not break parsing.
+        let mut non_utf8 =
+            b"protocol=https\nhost=github.com:443\npath=\xff\xfe\nusername=octocat\n\n".to_vec();
+        assert_eq!(
+            parse_request(non_utf8.as_slice()).unwrap(),
+            Request {
+                protocol: Some("https".into()),
+                host: Some("github.com:443".into()),
+                username: Some("octocat".into()),
+                authtype_capable: false,
+            }
+        );
+        non_utf8.clear();
+        // `url=` populates protocol, host, and username.
+        let from_url = "url=https://octocat@github.com/octocat/repo.git\n\n";
+        assert_eq!(
+            parse_request(from_url.as_bytes()).unwrap(),
+            Request {
+                protocol: Some("https".into()),
+                host: Some("github.com".into()),
+                username: Some("octocat".into()),
+                authtype_capable: false,
+            }
+        );
         assert_eq!(parse_request("".as_bytes()).unwrap(), Request::default());
+    }
+
+    #[test]
+    fn protocol_values_reject_newlines_and_nul() {
+        assert!(safe_protocol_value("gho_valid_token"));
+        assert!(!safe_protocol_value("tok\nquit=1"));
+        assert!(!safe_protocol_value("tok\r\n"));
+        assert!(!safe_protocol_value("tok\0x"));
     }
 
     #[tokio::test]
@@ -181,6 +306,7 @@ mod tests {
                 protocol: Some(protocol.into()),
                 host: Some(host.into()),
                 username: Some("octocat".into()),
+                authtype_capable: false,
             };
             assert_eq!(
                 answer(&config, &request, None).await.unwrap(),
@@ -188,5 +314,13 @@ mod tests {
                 "{protocol}://{host}"
             );
         }
+        // Unrelated username does not touch a locked vault.
+        let request = Request {
+            protocol: Some("HTTPS".into()),
+            host: Some("github.com:443".into()),
+            username: Some("stranger".into()),
+            authtype_capable: false,
+        };
+        assert_eq!(answer(&config, &request, None).await.unwrap(), Reply::Pass);
     }
 }
