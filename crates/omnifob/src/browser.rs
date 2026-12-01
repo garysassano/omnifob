@@ -45,18 +45,35 @@ fn open_default_console(profile: &Profile, url: &str) -> anyhow::Result<()> {
 
 /// Opens `url` in the system's default browser without waiting for it. On
 /// WSL without a Linux opener (`wslview`, `xdg-open`), Windows' default
-/// browser opens it through `explorer.exe`, which takes the URL as one
-/// argument (unlike `cmd.exe /c start`, which reads `&` as a command
-/// separator).
+/// browser opens it through PowerShell's `Start-Process`, as `wslview`
+/// does.
 fn open_default(url: &str) -> anyhow::Result<()> {
     match open::that_detached(url) {
         Ok(()) => Ok(()),
         Err(e) if omnifob_core::platform::is_wsl() => {
-            tracing::debug!("no Linux browser opener ({e}); trying explorer.exe");
-            run(("explorer.exe".to_string(), vec![url.to_string()]))
+            tracing::debug!("no Linux browser opener ({e}); trying powershell.exe");
+            run(windows_start(url))
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// The command that opens `url` in Windows' default browser from WSL. The
+/// script goes base64-encoded (`-EncodedCommand`, UTF-16LE), so no command
+/// line parser sees the URL: `explorer.exe` splits it at commas (a classic
+/// token page's `scopes=repo,read:org` opened the Documents folder), and
+/// `cmd.exe /c start` reads `&` as a command separator.
+fn windows_start(url: &str) -> (String, Vec<String>) {
+    use base64::Engine;
+    let script = format!("Start-Process '{}'", url.replace('\'', "''"));
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    (
+        "powershell.exe".to_string(),
+        ["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]
+            .map(String::from)
+            .to_vec(),
+    )
 }
 
 fn run((program, args): (String, Vec<String>)) -> anyhow::Result<()> {
@@ -84,4 +101,41 @@ fn run((program, args): (String, Vec<String>)) -> anyhow::Result<()> {
         .spawn()
         .with_context(|| format!("running {program}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+
+    fn decoded_script(url: &str) -> String {
+        let (program, args) = windows_start(url);
+        assert_eq!(program, "powershell.exe");
+        assert_eq!(
+            args[..3],
+            ["-NoProfile", "-NonInteractive", "-EncodedCommand"]
+        );
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&args[3])
+            .unwrap();
+        let utf16: Vec<u16> = bytes
+            .chunks(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16(&utf16).unwrap()
+    }
+
+    #[test]
+    fn windows_start_keeps_commas_and_ampersands_in_the_url() {
+        let url = "https://github.com/settings/tokens/new?scopes=repo,read:org&description=omnifob";
+        assert_eq!(decoded_script(url), format!("Start-Process '{url}'"));
+    }
+
+    #[test]
+    fn windows_start_escapes_single_quotes() {
+        assert_eq!(
+            decoded_script("https://example.com/?q=it's"),
+            "Start-Process 'https://example.com/?q=it''s'"
+        );
+    }
 }
