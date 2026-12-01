@@ -14,6 +14,8 @@ First studied on 2026-10-09, when omnifob decided to leave GitHub accounts to gi
 
 Also tried live on 2026-12-01, with the real gh: `fob gh api user` in a repository acted as its account, `fob gh repo view <owner>/<repo>` from outside any repository chose the account by owner, `gh auth status` showed the account (gh masks the token), `gh auth token` was refused, and the shim ran `gh pr list` through fob.
 
+What expiring tokens cannot do yet (contribute to other people's repositories) is tracked in [#123](https://github.com/garysassano/omnifob/issues/123).
+
 Tried live on 2026-12-01 with Git Credential Manager's token for one account, in a scratch config and keyring: the sign-in read the login and the scopes `gist, repo, workflow`, the sync recorded the two organisations whose membership is public (the token has no `read:org`), `fob exec ... -- gh api user` acted as the account, and `git ls-remote` on a private repository authenticated through `fob git-credential`.
 
 ## How the official CLI signs in

@@ -262,7 +262,16 @@ omnifob asks GitHub which account the token belongs to, refuses it when it belon
 	helper = !fob git-credential
 ```
 
-The empty `helper =` drops helpers set before, such as Git Credential Manager. git names the account in `credential.https://github.com.username`, which an `includeIf` section can set per directory, next to `user.name` and `user.email`:
+The empty `helper =` drops helpers set before, such as Git Credential Manager. To keep one for accounts fob does not hold yet, add it after fob's, so fob answers first:
+
+```ini
+[credential "https://github.com"]
+	helper =
+	helper = !fob git-credential
+	helper = /mnt/c/Program\\ Files/Git/mingw64/bin/git-credential-manager.exe
+```
+
+git names the account in `credential.https://github.com.username`, which an `includeIf` section can set per directory, next to `user.name` and `user.email`:
 
 ```ini
 [includeIf "gitdir:~/git-client/"]
@@ -284,6 +293,8 @@ The account comes from, in order:
 1. A GitHub profile `fob exec` or `fob use` named.
 2. The owner of a repository the command names: `-R`/`--repo`, `GH_REPO`, a github.com URL, the repository of `gh repo clone|view|fork|...`, or the `repos/OWNER/...` or `orgs/OWNER/...` path of `gh api`. The account whose login it is, or that belongs to that organisation, is used, so `gh pr list -R client-org/web` uses the client's account from any directory. When several accounts belong to it, the current repository's account is used if it is one of them.
 3. The account git would use here for `git push`: the username `credential.https://github.com.username` gives, from your global git config and its `includeIf` sections (never a repository's own). Inside a tree an `includeIf` section names its account; anywhere else the global value applies, usually your own account. Without one, the only signed-in account.
+
+4. When git names an account no `github` integration signs in as, the token git's other credential helpers hold for it, such as Git Credential Manager's, asked for outside any repository with fob's own helper passing and prompts off, and refused unless it is for that account. An account can so stay with Git Credential Manager while the others move to fob.
 
 Anything else is refused with what to do, such as running gh in the repository it acts on or passing `-R`.
 

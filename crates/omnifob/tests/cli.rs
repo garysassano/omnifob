@@ -4000,6 +4000,47 @@ async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
         "[credential \"https://github.com\"]\n\tusername = octocat\n",
     )
     .unwrap();
+    // An account git names that fob does not hold: its token comes from the
+    // credential helper after fob's, as Git Credential Manager would give it.
+    let other_helper = bin.join("other-helper");
+    std::fs::write(
+        &other_helper,
+        "#!/bin/sh\n[ \"$1\" = get ] || exit 0\ngrep -q '^username=gs1tv$' && printf 'username=gs1tv\\npassword=tok-other\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&other_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        fob.home().join(".gitconfig"),
+        format!(
+            "[credential \"https://github.com\"]\n\tusername = gs1tv\n\thelper =\n\thelper = !fob git-credential\n\thelper = {}\n",
+            other_helper.display()
+        ),
+    )
+    .unwrap();
+    let (ok, stdout, stderr) = gh(&repo, &["pr", "list"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.starts_with("token=tok-other "), "{stdout}");
+    // One the other helpers do not hold either: refused, naming the fixes.
+    std::fs::write(
+        fob.home().join(".gitconfig"),
+        format!(
+            "[credential \"https://github.com\"]\n\tusername = nobody\n\thelper =\n\thelper = !fob git-credential\n\thelper = {}\n",
+            other_helper.display()
+        ),
+    )
+    .unwrap();
+    let (ok, _, stderr) = gh(&repo, &["pr", "list"]);
+    assert!(!ok);
+    assert!(
+        stderr.contains("no other credential helper has its token"),
+        "{stderr}"
+    );
+    std::fs::write(
+        fob.home().join(".gitconfig"),
+        "[credential \"https://github.com\"]\n\tusername = octocat\n",
+    )
+    .unwrap();
+
     // gh auth only for status and help.
     let (ok, stdout, stderr) = gh(&repo, &["auth", "login"]);
     assert!(!ok && stdout.is_empty());

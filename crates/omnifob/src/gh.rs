@@ -223,8 +223,22 @@ impl Account {
 pub(crate) enum Here {
     /// The profile id of the account.
     Account(String),
+    /// git names an account no `github` integration signs in as: another
+    /// credential helper (Git Credential Manager, say) may hold it.
+    Elsewhere(String),
     /// Why there is none, for the message.
     None(String),
+}
+
+/// The account a gh command runs as.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Picked {
+    /// A fob profile, by id.
+    Profile(String),
+    /// An account fob does not hold, whose token git's other credential
+    /// helpers are asked for, as a gh wrapper over Git Credential Manager
+    /// did.
+    Borrowed(String),
 }
 
 /// Picks the account for a gh command: the explicit profile, else the one
@@ -235,24 +249,24 @@ pub(crate) fn pick(
     explicit: Option<&str>,
     owner: Option<&str>,
     here: impl FnOnce() -> Here,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Picked> {
     if let Some(id) = explicit
         && accounts.iter().any(|a| a.profile == id)
     {
-        return Ok(id.to_string());
+        return Ok(Picked::Profile(id.to_string()));
     }
     let owning: Vec<&Account> = owner
         .map(|o| accounts.iter().filter(|a| a.owns(o)).collect())
         .unwrap_or_default();
     if let [one] = owning.as_slice() {
-        return Ok(one.profile.clone());
+        return Ok(Picked::Profile(one.profile.clone()));
     }
     let here = here();
     if !owning.is_empty() {
         if let Here::Account(id) = &here
             && owning.iter().any(|a| &a.profile == id)
         {
-            return Ok(id.clone());
+            return Ok(Picked::Profile(id.clone()));
         }
         let ids: Vec<&str> = owning.iter().map(|a| a.profile.as_str()).collect();
         bail!(
@@ -262,8 +276,60 @@ pub(crate) fn pick(
         );
     }
     match here {
-        Here::Account(id) => Ok(id),
+        Here::Account(id) => Ok(Picked::Profile(id)),
+        Here::Elsewhere(username) => Ok(Picked::Borrowed(username)),
         Here::None(why) => bail!("{why}"),
+    }
+}
+
+/// The variable that makes `fob git-credential` pass every request on, so
+/// that asking git for an account's credential reaches the helpers after
+/// fob.
+pub(crate) const PASS_VAR: &str = "OMNIFOB_GIT_CREDENTIAL_PASS";
+
+/// The token git's other credential helpers hold for `username` on
+/// github.com: `git credential fill` outside any repository (so no
+/// repository's helpers answer), with fob's own helper passing, prompts
+/// off (Git Credential Manager on WSL sees `GCM_INTERACTIVE` only through
+/// `WSLENV`), and the answer refused unless it is for `username`.
+fn borrowed_token(username: &str) -> anyhow::Result<String> {
+    use std::io::Write;
+    let wslenv = match std::env::var("WSLENV") {
+        Ok(v) if !v.is_empty() => format!("{v}:GIT_TERMINAL_PROMPT/w:GCM_INTERACTIVE/w"),
+        _ => "GIT_TERMINAL_PROMPT/w:GCM_INTERACTIVE/w".to_string(),
+    };
+    let mut child = git()
+        .args(["-C", "/", "credential", "fill"])
+        .env(PASS_VAR, "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("WSLENV", wslenv)
+        .env_remove("GIT_ASKPASS")
+        .env_remove("SSH_ASKPASS")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .context("running git credential fill")?;
+    child.stdin.take().context("git's stdin")?.write_all(
+        format!("protocol=https\nhost=github.com\nusername={username}\n\n").as_bytes(),
+    )?;
+    let out = child.wait_with_output()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(&format!("{name}=")))
+            .map(str::to_string)
+    };
+    match (field("username"), field("password")) {
+        (Some(u), Some(token)) if u.eq_ignore_ascii_case(username) && !token.is_empty() => {
+            Ok(token)
+        }
+        (Some(u), Some(_)) => bail!(
+            "git's credential helpers answered for {u} when {username} was asked for; refusing to act as the wrong account"
+        ),
+        _ => bail!(
+            "git names {username} here (credential.https://github.com.username), no github integration signs in as that account, and no other credential helper has its token; add one (`fob add github`), or sign {username} in to your credential helper"
+        ),
     }
 }
 
@@ -397,16 +463,14 @@ impl App {
                     Here::None(OUTSIDE.to_string())
                 }
                 GitChoice::Refuse(why) => Here::None(why),
-                GitChoice::NotOurs => Here::None(match (&username, in_repo) {
-                    (Some(username), _) => format!(
-                        "git names {username} here (credential.https://github.com.username), and no github integration signs in as that account; add one (`fob add github`)"
-                    ),
-                    (None, true) => {
+                GitChoice::NotOurs => match (&username, in_repo) {
+                    (Some(username), _) => Here::Elsewhere(username.clone()),
+                    (None, true) => Here::None(
                         "no GitHub account is signed in; `fob add github`, then `fob login`"
-                            .to_string()
-                    }
-                    (None, false) => OUTSIDE.to_string(),
-                }),
+                            .to_string(),
+                    ),
+                    (None, false) => Here::None(OUTSIDE.to_string()),
+                },
             },
         )
     }
@@ -430,7 +494,7 @@ impl App {
         let explicit = std::env::var("OMNIFOB_PROFILE").ok();
         let owner = named_owner(&checked, std::env::var("GH_REPO").ok().as_deref());
         let mut here_error = None;
-        let id = pick(
+        let picked = pick(
             &accounts,
             explicit.as_deref(),
             owner.as_deref(),
@@ -446,27 +510,41 @@ impl App {
         if let Some(e) = here_error {
             tracing::debug!("finding this repository's account: {e:#}");
         }
-        if crate::agent::active() && !self.config.agent.allows(&id) {
-            return Err(Coded::new(
-                Code::NotOpenToAgents,
-                format!("{id} is not open to agents; ask the user to run the gh command or to give agents access"),
-            )
-            .with("profile", id.as_str())
-            .into());
-        }
-        let profile = self.profile_by_id(&id)?;
-        let Integration::GitHub(c) = self.config.integration(&profile.integration)? else {
-            bail!("{id} is not a GitHub account; run `fob sync`");
+        let (token, profile_id) = match picked {
+            Picked::Profile(id) => {
+                if crate::agent::active() && !self.config.agent.allows(&id) {
+                    return Err(Coded::new(
+                        Code::NotOpenToAgents,
+                        format!("{id} is not open to agents; ask the user to run the gh command or to give agents access"),
+                    )
+                    .with("profile", id.as_str())
+                    .into());
+                }
+                let profile = self.profile_by_id(&id)?;
+                let Integration::GitHub(c) = self.config.integration(&profile.integration)? else {
+                    bail!("{id} is not a GitHub account; run `fob sync`");
+                };
+                let creds = github::credentials(&profile.integration, c).await?;
+                tracing::debug!("gh runs as {id}");
+                (creds.env["GH_TOKEN"].clone(), Some(id))
+            }
+            Picked::Borrowed(username) => {
+                tracing::debug!(
+                    "gh runs as {username}, with a token from git's other credential helpers"
+                );
+                (borrowed_token(&username)?, None)
+            }
         };
-        let creds = github::credentials(&profile.integration, c).await?;
-        tracing::debug!("gh runs as {id}");
         let mut cmd = Command::new(&gh);
         cmd.args(args);
         for var in TOKEN_VARS.iter().chain(GIT_VARS) {
             cmd.env_remove(var);
         }
-        cmd.env("GH_TOKEN", &creds.env["GH_TOKEN"]);
-        cmd.env("OMNIFOB_PROFILE", &id);
+        cmd.env("GH_TOKEN", token);
+        match profile_id {
+            Some(id) => cmd.env("OMNIFOB_PROFILE", id),
+            None => cmd.env_remove("OMNIFOB_PROFILE"),
+        };
         crate::exec::run_replacing(cmd, &gh.display().to_string())
     }
 
@@ -673,16 +751,16 @@ mod tests {
         // -R silver/x from a repository of the other account: silver's.
         assert_eq!(
             pick(&accounts, None, Some("silver"), here_me).unwrap(),
-            "silver/jdoe-silver/github"
+            Picked::Profile("silver/jdoe-silver/github".into())
         );
         assert_eq!(
             pick(&accounts, None, Some("OctoCat"), here_me).unwrap(),
-            "me/octocat/github"
+            Picked::Profile("me/octocat/github".into())
         );
         // An owner both belong to: the current repository's, if it is one.
         assert_eq!(
             pick(&accounts, None, Some("oss-club"), here_me).unwrap(),
-            "me/octocat/github"
+            Picked::Profile("me/octocat/github".into())
         );
         let error = pick(&accounts, None, Some("oss-club"), || {
             Here::None("outside".into())
@@ -696,11 +774,11 @@ mod tests {
         // An owner none belongs to (upstream), or none named: the repository's.
         assert_eq!(
             pick(&accounts, None, Some("rust-lang"), here_me).unwrap(),
-            "me/octocat/github"
+            Picked::Profile("me/octocat/github".into())
         );
         assert_eq!(
             pick(&accounts, None, None, here_me).unwrap(),
-            "me/octocat/github"
+            Picked::Profile("me/octocat/github".into())
         );
         let error = pick(&accounts, None, None, || {
             Here::None("run gh in a repository".into())
@@ -708,6 +786,17 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert_eq!(error, "run gh in a repository");
+        // An account git names that fob does not hold: borrowed from git's
+        // other credential helpers; an owner fob knows still wins.
+        let elsewhere = || Here::Elsewhere("gs1tv".into());
+        assert_eq!(
+            pick(&accounts, None, None, elsewhere).unwrap(),
+            Picked::Borrowed("gs1tv".into())
+        );
+        assert_eq!(
+            pick(&accounts, None, Some("silver"), elsewhere).unwrap(),
+            Picked::Profile("silver/jdoe-silver/github".into())
+        );
         // An explicit profile wins, without asking git.
         assert_eq!(
             pick(
@@ -717,12 +806,12 @@ mod tests {
                 || unreachable!()
             )
             .unwrap(),
-            "silver/jdoe-silver/github"
+            Picked::Profile("silver/jdoe-silver/github".into())
         );
         // One that is not a GitHub account is ignored.
         assert_eq!(
             pick(&accounts, Some("aws/dev/Admin"), None, here_me).unwrap(),
-            "me/octocat/github"
+            Picked::Profile("me/octocat/github".into())
         );
     }
 }

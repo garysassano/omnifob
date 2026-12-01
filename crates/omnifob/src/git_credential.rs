@@ -101,7 +101,9 @@ impl App {
     /// and a refused request does not prove the token bad.
     pub(crate) async fn git_credential(&self, operation: &str) -> anyhow::Result<ExitCode> {
         let request = parse_request(std::io::stdin().lock())?;
-        if operation != "get" {
+        // `fob gh` asking the helpers after this one for an account fob
+        // does not hold.
+        if operation != "get" || std::env::var_os(crate::gh::PASS_VAR).is_some() {
             return Ok(ExitCode::SUCCESS);
         }
         let allows = |id: &str| self.config.agent.allows(id);
