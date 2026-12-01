@@ -10,6 +10,9 @@ updates:
       cargo:
         patterns: ["*"]
         update-types: ["minor", "patch"]
+    commit-message:
+      prefix: build
+      include: scope
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -17,3 +20,5 @@ updates:
     groups:
       github-actions:
         patterns: ["*"]
+    commit-message:
+      prefix: ci

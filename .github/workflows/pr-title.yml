@@ -1,0 +1,27 @@
+name: PR title
+
+# A squash merge takes the PR title as the commit subject on main, so the
+# title is what has to follow Conventional Commits. Editing the title reruns
+# this check alone, without the build matrix in ci.yml.
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  conventional:
+    name: Conventional Commits
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check the title
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          types='feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert'
+          pattern="^($types)(\([a-z0-9][a-z0-9._/-]*\))?!?: [^[:space:]].*$"
+          if [[ ! $TITLE =~ $pattern ]]; then
+            echo "::error::PR title is not a Conventional Commit: $TITLE"
+            echo "Expected <type>[(scope)][!]: <description>, with type one of ${types//|/, }."
+            exit 1
+          fi
