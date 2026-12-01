@@ -128,7 +128,9 @@ impl App {
             let account = match (sign_in, integration) {
                 (SignIn::Token, Integration::Gcp(_)) => gcp::account(name)?,
                 (SignIn::Token, Integration::Azure(_)) => azure::account(name)?,
-                (SignIn::Token, Integration::GitHub(c)) => Some(c.username.clone()),
+                (SignIn::Token | SignIn::Session { .. }, Integration::GitHub(c)) => {
+                    Some(c.username.clone())
+                }
                 _ => None,
             };
             let synced = self.cache.integrations.get(name);

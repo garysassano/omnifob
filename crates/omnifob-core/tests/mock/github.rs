@@ -772,6 +772,100 @@ async fn a_deleted_app_is_forgotten_and_asks_for_a_new_sign_in() {
     assert!(matches!(error, Error::NeedsLogin { .. }), "{error}");
     assert!(error.to_string().contains("to create a new one"), "{error}");
     assert!(!github::app::has_app("me").unwrap());
+    // The dead token is forgotten too so `fob status` does not report signed in.
+    assert!(!github::is_signed_in("me").unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn app_renewal_persists_without_user_call_and_survives_transient_errors() {
+    let (_scratch, server) = setup_web().await;
+    // First token lasts 60 s: still valid, yet due for renewal (<= 5m).
+    mount_app(&server, 60).await;
+    Mock::given(method("GET"))
+        .and(path("/user/installations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "total_count": 1, "installations": [{ "id": 7, "app_id": 42 }]
+        })))
+        .mount(&server)
+        .await;
+    let cfg =
+        config("[integrations.me]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"app\"\n");
+    let gh = github(&cfg, "me");
+    app_login("me", &gh).await;
+
+    // Transient 503 during renewal falls back to the still-valid access token
+    // and keeps the refresh token intact.
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let creds = github::credentials("me", &gh).await.unwrap();
+    assert_eq!(creds.env["GH_TOKEN"], "ghu_first");
+    assert!(creds.expires_at.is_some());
+
+    // Once the token endpoint recovers, renewal succeeds and stores the
+    // rotated refresh token even if `GET /user` is returning 500.
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ghu_second", "expires_in": 28800,
+            "refresh_token": "ghr_second", "refresh_token_expires_in": 15897600,
+            "token_type": "bearer", "scope": ""
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/user/orgs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+            { "login": "acme" }
+        ])))
+        .mount(&server)
+        .await;
+    // `discover()` renews via `fresh()` instead of sending the stale token.
+    let profiles = github::discover("me", &gh).await.unwrap();
+    assert_eq!(profiles.len(), 1);
+    let omnifob_core::Target::GitHub { orgs, .. } = &profiles[0].target else {
+        panic!("expected GitHub profile");
+    };
+    assert_eq!(orgs, &["acme"]);
+    assert_eq!(github::git_token("me", &gh).await.unwrap(), "ghu_second");
+}
+
+#[tokio::test]
+async fn expired_pat_is_refused_and_session_matches_checks_sign_in_and_client() {
+    let (_scratch, server) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "GitHub-Authentication-Token-Expiration",
+                    "2020-01-01 00:00:00 UTC",
+                )
+                .set_body_json(serde_json::json!({ "login": "octocat" })),
+        )
+        .mount(&server)
+        .await;
+    let cfg = config(
+        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"token\"\n",
+    );
+    let gh = github(&cfg, "gh");
+    github::login("gh", &gh, "github_pat_expired")
+        .await
+        .unwrap();
+    assert!(!github::is_signed_in("gh").unwrap());
+    let err = github::credentials("gh", &gh).await.unwrap_err();
+    assert!(matches!(err, Error::NeedsLogin { .. }), "{err}");
+    assert!(!github::session_matches("gh", &gh).unwrap());
 }
 
 #[tokio::test(flavor = "multi_thread")]

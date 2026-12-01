@@ -127,8 +127,8 @@ impl GitHubConfig {
 }
 
 /// Fails unless `login` is shaped like a GitHub login: letters, digits and
-/// hyphens, at most 39 characters, not starting with a hyphen. An
-/// Enterprise Managed User's login adds `_<shortcode>`.
+/// single hyphens, at most 39 characters, not starting or ending with a
+/// hyphen. An Enterprise Managed User's login adds `_<shortcode>`.
 pub fn check_login(login: &str) -> Result<(), String> {
     let (name, shortcode) = match login.rsplit_once('_') {
         Some((name, code)) => (name, Some(code)),
@@ -136,10 +136,13 @@ pub fn check_login(login: &str) -> Result<(), String> {
     };
     let word = |s: &str| {
         !s.is_empty()
+            && s.len() <= 39
             && !s.starts_with('-')
+            && !s.ends_with('-')
+            && !s.contains("--")
             && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
     };
-    if login.len() > 39 + 1 + 39 || !word(name) || shortcode.is_some_and(|c| !word(c)) {
+    if !word(name) || shortcode.is_some_and(|c| !word(c)) {
         return Err(format!(
             "'{login}' is not a GitHub login (letters, digits and hyphens, as in your profile's URL)"
         ));
@@ -237,6 +240,9 @@ mod tests {
         assert!(check_login("octocat").is_ok());
         assert!(check_login("Octo-Cat-2").is_ok());
         assert!(check_login("mona_octo").is_ok());
-        assert!(check_login("a.b").is_err());
+        assert!(check_login(&"a".repeat(39)).is_ok());
+        for bad in ["", "-octo", "octo-", "octo--cat", "a.b", &"a".repeat(40)] {
+            assert!(check_login(bad).is_err(), "{bad:?}");
+        }
     }
 }

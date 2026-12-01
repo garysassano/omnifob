@@ -22,8 +22,8 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Account, FINE_GRAINED_PERMISSIONS, Refresh, Stored, api_base, keep_token, request, stored,
-    web_base,
+    Account, FINE_GRAINED_PERMISSIONS, RENEW_LOCK_TIMEOUT, Refresh, Stored, api_base, keep_token,
+    lock_name, request, stored, token_key, web_base,
 };
 use crate::config::GitHubConfig;
 use crate::oauth::{Loopback, Pkce, percent_encode};
@@ -43,6 +43,9 @@ struct App {
     client_secret: String,
     /// The port of the callback URL registered with the app.
     port: u16,
+    /// The GitHub account that owns the private app, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<String>,
 }
 
 /// What the person does in the browser, in order; each comes with the URL
@@ -62,20 +65,37 @@ pub fn has_app(integration: &str) -> anyhow::Result<bool> {
     Ok(store::get::<App>(&app_key(integration))?.is_some())
 }
 
+/// Removes the stored private GitHub App credentials for `integration`.
+pub fn forget_app(integration: &str) -> anyhow::Result<bool> {
+    store::delete(&app_key(integration))
+}
+
 /// Signs `integration` in through its app, creating the app first when
-/// there is none and asking for it to be installed when it is not yet.
-/// `open` is told each step and its URL.
+/// there is none (or when `username` changed to another account) and asking
+/// for it to be installed when it is not yet. `open` is told each step and
+/// its URL.
 pub async fn login(
     integration: &str,
     config: &GitHubConfig,
     mut open: impl FnMut(Step<'_>),
 ) -> anyhow::Result<Account> {
     let app = match store::get::<App>(&app_key(integration))? {
-        Some(app) => app,
+        Some(app)
+            if app
+                .owner
+                .as_deref()
+                .is_none_or(|owner| owner.eq_ignore_ascii_case(&config.username)) =>
+        {
+            app
+        }
+        Some(_) => {
+            store::delete(&app_key(integration))?;
+            create(integration, config, &mut open).await?
+        }
         None => create(integration, config, &mut open).await?,
     };
-    let account = authorize(integration, config, &app, &mut open).await?;
-    ensure_installed(integration, config, &app, &mut open).await?;
+    let (account, token) = authorize(integration, config, &app, &mut open).await?;
+    ensure_installed(&token, &app, &mut open).await?;
     Ok(account)
 }
 
@@ -206,6 +226,7 @@ async fn create(
         client_id: created.client_id,
         client_secret: created.client_secret,
         port,
+        owner: Some(created.owner.login),
     };
     store::set(&app_key(integration), &app)?;
     Ok(app)
@@ -235,14 +256,34 @@ fn from_now(seconds: Option<i64>) -> Option<jiff::Timestamp> {
         .ok()
 }
 
+enum ExchangeError {
+    /// GitHub refused the client or refresh token itself: retrying will never
+    /// succeed, so the sign-in (and, on `client_refused`, the app) must be
+    /// forgotten.
+    Refused {
+        client_refused: bool,
+        message: String,
+    },
+    /// Transient network, HTTP 5xx, or unexpected response.
+    Other(anyhow::Error),
+}
+
+impl From<ExchangeError> for anyhow::Error {
+    fn from(e: ExchangeError) -> Self {
+        match e {
+            ExchangeError::Refused { message, .. } => anyhow::anyhow!("{message}"),
+            ExchangeError::Other(e) => e,
+        }
+    }
+}
+
 /// Asks GitHub's token endpoint for tokens with the app's credentials and
-/// `params`; returns the token, its expiry and the refresh token. An app
-/// whose credentials GitHub no longer accepts is forgotten.
+/// `params`; returns the token, its expiry and the refresh token.
 async fn exchange(
     integration: &str,
     app: &App,
     params: &[(&str, &str)],
-) -> anyhow::Result<(String, Option<jiff::Timestamp>, Option<Refresh>)> {
+) -> std::result::Result<(String, Option<jiff::Timestamp>, Option<Refresh>), ExchangeError> {
     let mut form = vec![
         ("client_id", app.client_id.as_str()),
         ("client_secret", app.client_secret.as_str()),
@@ -254,43 +295,67 @@ async fn exchange(
         .form(&form)
         .send()
         .await
-        .map_err(|e| anyhow::anyhow!("could not reach GitHub: {}", e.without_url()))?
+        .map_err(|e| {
+            ExchangeError::Other(anyhow::anyhow!(
+                "could not reach GitHub: {}",
+                e.without_url()
+            ))
+        })?
         .error_for_status()
-        .map_err(|e| anyhow::anyhow!("GitHub refused the token request: {}", e.without_url()))?
+        .map_err(|e| {
+            ExchangeError::Other(anyhow::anyhow!(
+                "GitHub refused the token request: {}",
+                e.without_url()
+            ))
+        })?
         .json()
         .await
-        .context("reading GitHub's answer to the token request")?;
+        .map_err(|e| {
+            ExchangeError::Other(
+                anyhow::Error::from(e).context("reading GitHub's answer to the token request"),
+            )
+        })?;
     if let Some(error) = &tokens.error {
         let detail = match &tokens.error_description {
             Some(d) => format!("{d} ({error})"),
             None => error.clone(),
         };
         if error == "incorrect_client_credentials" {
-            store::delete(&app_key(integration))?;
-            bail!(
-                "GitHub no longer accepts the credentials of the app fob created for '{integration}' (deleted, or its secret reset); run `fob login {integration}` to create a new one"
-            );
+            let _ = store::delete(&app_key(integration));
+            return Err(ExchangeError::Refused {
+                client_refused: true,
+                message: format!(
+                    "GitHub no longer accepts the credentials of the app fob created for '{integration}' (deleted, or its secret reset); run `fob login {integration}` to create a new one"
+                ),
+            });
         }
-        bail!("GitHub refused the token request: {detail}");
+        return Err(ExchangeError::Refused {
+            client_refused: false,
+            message: format!("GitHub refused the token request: {detail}"),
+        });
     }
     let token = tokens
         .access_token
         .filter(|t| !t.is_empty())
-        .context("GitHub answered without a token")?;
-    let refresh = tokens.refresh_token.map(|token| Refresh {
-        token,
-        expires_at: from_now(tokens.refresh_token_expires_in),
-    });
+        .ok_or_else(|| ExchangeError::Other(anyhow::anyhow!("GitHub answered without a token")))?;
+    let refresh = tokens
+        .refresh_token
+        .filter(|t| !t.is_empty())
+        .map(|token| Refresh {
+            token,
+            expires_at: from_now(tokens.refresh_token_expires_in),
+        });
     Ok((token, from_now(tokens.expires_in), refresh))
 }
 
-/// GitHub's web flow with PKCE through the app; keeps the tokens.
+/// GitHub's web flow with PKCE through the app; keeps the tokens and returns
+/// the verified account along with the fresh token for [`ensure_installed`].
 async fn authorize(
     integration: &str,
     config: &GitHubConfig,
     app: &App,
     open: &mut impl FnMut(Step<'_>),
-) -> anyhow::Result<Account> {
+) -> anyhow::Result<(Account, String)> {
     let pkce = Pkce::new()?;
     let loopback = Loopback::bind(app.port).with_context(|| {
         format!(
@@ -321,13 +386,8 @@ async fn authorize(
         ],
     )
     .await?;
-    keep_token(
-        integration,
-        config,
-        &token,
-        refresh.map(|r| (expires_at, r)),
-    )
-    .await
+    let account = keep_token(integration, config, &token, expires_at, refresh).await?;
+    Ok((account, token))
 }
 
 /// How often fob looks whether the app has been installed, and for how
@@ -336,18 +396,15 @@ const INSTALL_POLL: Duration = Duration::from_secs(3);
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Opens the app's installation page unless the app is installed where the
-/// signed-in account can see it, then waits until it is.
+/// signed-in account can see it, then waits until it is. Uses `token` in
+/// memory instead of re-reading the keychain on every poll, and retries
+/// transient failures until the timeout.
 async fn ensure_installed(
-    integration: &str,
-    config: &GitHubConfig,
+    token: &str,
     app: &App,
     open: &mut impl FnMut(Step<'_>),
 ) -> anyhow::Result<()> {
-    let installed = || async {
-        let token = stored(integration, config)?.token;
-        is_installed(&token, app.id).await
-    };
-    if installed().await? {
+    if is_installed(token, app.id).await? {
         return Ok(());
     }
     open(Step::Install(&format!(
@@ -358,13 +415,16 @@ async fn ensure_installed(
     let deadline = std::time::Instant::now() + INSTALL_TIMEOUT;
     while std::time::Instant::now() < deadline {
         tokio::time::sleep(INSTALL_POLL).await;
-        if installed().await? {
-            return Ok(());
+        match is_installed(token, app.id).await {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => tracing::debug!("checking app installation failed, retrying: {e:#}"),
         }
     }
     bail!(
-        "the app was not installed within 10 minutes; install it from https://github.com/apps/{}, and gh and git reach the repositories you choose",
-        app.slug
+        "the app was not installed within 10 minutes; install it from {}/apps/{}, and gh and git reach the repositories you choose",
+        web_base(),
+        percent_encode(&app.slug)
     )
 }
 
@@ -398,8 +458,14 @@ async fn is_installed(token: &str, app_id: u64) -> anyhow::Result<bool> {
 /// Renews the token of a GitHub App sign-in with its refresh token, under a
 /// lock so two processes do not spend the same refresh token; another one
 /// that renewed meanwhile wins.
+///
+/// The rotated token and refresh token are stored immediately without an
+/// extra `GET /user` call, so a transient error after rotation cannot discard
+/// the spent refresh token's replacement. On transient failures, a still-valid
+/// access token is returned; on permanent refusals, the dead stored token is
+/// forgotten and `NeedsLogin` is returned.
 pub(super) async fn renew(integration: &str, config: &GitHubConfig) -> Result<Stored> {
-    let _lock = store::lock(&format!("github-{integration}"), Duration::from_secs(30)).await?;
+    let _lock = store::lock(&lock_name(integration), RENEW_LOCK_TIMEOUT).await?;
     let current = stored(integration, config)?;
     if !super::due(&current) {
         return Ok(current);
@@ -420,23 +486,54 @@ pub(super) async fn renew(integration: &str, config: &GitHubConfig) -> Result<St
         ],
     )
     .await;
-    let (token, expires_at, refresh) = match renewed {
-        Ok(renewed) => renewed,
-        Err(e) => {
-            return Err(Error::needs_login(
-                integration,
-                format!("GitHub would not renew the sign-in: {e:#}"),
-            ));
+    match renewed {
+        Ok((token, expires_at, next_refresh)) => {
+            let (refresh_token, refresh_expires_at) = match next_refresh {
+                Some(r) => (Some(r.token), r.expires_at),
+                None => (current.refresh_token, current.refresh_expires_at),
+            };
+            let updated = Stored {
+                token,
+                login: current.login,
+                scopes: current.scopes,
+                expires_at: expires_at.or(current.expires_at),
+                refresh_token,
+                refresh_expires_at,
+                sign_in: current.sign_in.or_else(|| Some("app".to_string())),
+                client_id: None,
+            };
+            store::set(&token_key(integration), &updated)?;
+            Ok(updated)
         }
-    };
-    keep_token(
-        integration,
-        config,
-        &token,
-        refresh.map(|r| (expires_at, r)),
-    )
-    .await?;
-    stored(integration, config)
+        Err(ExchangeError::Refused {
+            client_refused,
+            message,
+        }) => {
+            // Forget the dead sign-in so `fob status` does not claim it is
+            // still valid for months.
+            let _ = store::delete(&token_key(integration));
+            let reason = if client_refused {
+                message
+            } else {
+                format!("GitHub would not renew the sign-in: {message}")
+            };
+            Err(Error::needs_login(integration, reason))
+        }
+        Err(ExchangeError::Other(e)) => {
+            if current
+                .expires_at
+                .is_some_and(|at| at > jiff::Timestamp::now())
+            {
+                tracing::debug!(
+                    "renewing GitHub App token for '{integration}' failed ({e:#}); using the token that is still valid"
+                );
+                return Ok(current);
+            }
+            Err(Error::Other(e.context(format!(
+                "could not renew the GitHub App sign-in for '{integration}'; try again, or run `fob login {integration}` if it persists"
+            ))))
+        }
+    }
 }
 
 #[cfg(test)]

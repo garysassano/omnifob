@@ -125,7 +125,15 @@ pub fn logout(name: &str, integration: &Integration) -> anyhow::Result<bool> {
         Integration::Azure(_) => azure::logout(name),
         Integration::Cloudflare(_) => cloudflare::logout(name),
         Integration::Token(_) => token::logout(name),
-        Integration::GitHub(_) => github::logout(name),
+        Integration::GitHub(c) => {
+            let had_token = github::logout(name)?;
+            let had_app = if c.sign_in != crate::config::GitHubSignIn::App {
+                github::app::forget_app(name)?
+            } else {
+                false
+            };
+            Ok(had_token || had_app)
+        }
         // Nothing is stored but cached credentials, which logout clears.
         Integration::Command(_) => Ok(false),
     }
@@ -1043,8 +1051,9 @@ pub async fn keepable_sign_in(name: &str, integration: &Integration) -> Option<S
         Integration::Cloudflare(config) if config.uses_oauth() => {
             cloudflare::oauth::session_matches(name, config)
         }
-        // A pasted token has the scopes it was made with.
-        Integration::GitHub(_) => Ok(true),
+        Integration::GitHub(config) if config.sign_in != crate::config::GitHubSignIn::Token => {
+            github::session_matches(name, config)
+        }
         _ => return None,
     };
     if !scopes_match.unwrap_or(false) {
@@ -1203,13 +1212,15 @@ pub fn rename_sign_in(old: &str, new: &str, integration: &Integration) -> anyhow
         | Integration::AwsIam(_)
         | Integration::AwsLogin(_)
         | Integration::Gcp(_)
-        | Integration::Azure(_) => {
+        | Integration::Azure(_)
+        | Integration::GitHub(_) => {
             let (from, to) = match integration {
                 Integration::AwsSso(_) => (aws::sso::keys(old), aws::sso::keys(new)),
                 Integration::AwsIam(_) => (aws::iam::keys(old), aws::iam::keys(new)),
                 Integration::AwsLogin(_) => (aws::login::keys(old), aws::login::keys(new)),
                 Integration::Gcp(_) => (gcp::keys(old), gcp::keys(new)),
-                _ => (azure::keys(old), azure::keys(new)),
+                Integration::Azure(_) => (azure::keys(old), azure::keys(new)),
+                _ => (github::keys(old), github::keys(new)),
             };
             let mut moved = false;
             let mut done: Vec<(&String, String)> = Vec::new();
@@ -1245,15 +1256,6 @@ pub fn rename_sign_in(old: &str, new: &str, integration: &Integration) -> anyhow
             &format!("token/{old}/secrets"),
             &format!("token/{new}/secrets"),
         ),
-        Integration::GitHub(_) => {
-            // The token first: what "kept the sign-in" means.
-            let mut moved = false;
-            for (i, (from, to)) in github::keys(old).iter().zip(github::keys(new)).enumerate() {
-                let renamed = store::rename(from, &to)?;
-                moved = moved || (renamed && i == 0);
-            }
-            Ok(moved)
-        }
         Integration::Command(_) => Ok(false),
     }
 }
