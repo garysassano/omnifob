@@ -884,7 +884,7 @@ async fn chained_roles_send_the_mfa_code_and_duration() {
 }
 
 #[tokio::test]
-async fn an_agent_s_role_sessions_are_named_for_it_unless_configured() {
+async fn an_agent_s_role_sessions_are_named_for_it_only_when_opted_in() {
     let server = MockServer::start().await;
     let context = Context::builder()
         .endpoints(Endpoints {
@@ -897,20 +897,6 @@ async fn an_agent_s_role_sessions_are_named_for_it_unless_configured() {
     Mock::given(method("GET"))
         .and(path("/federation/credentials"))
         .respond_with(role_credentials())
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_string_contains("RoleSessionName=omnifob-agent"))
-        .respond_with(sts_credentials("AssumeRole", "ASIAAGENT"))
-        .expect(1)
-        .mount(&server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_string_contains("RoleSessionName=me"))
-        .respond_with(sts_credentials("AssumeRole", "ASIAME"))
-        .expect(1)
         .mount(&server)
         .await;
     let text = format!(
@@ -938,6 +924,37 @@ async fn an_agent_s_role_sessions_are_named_for_it_unless_configured() {
     else {
         unreachable!()
     };
+    // Default (`mark: false`): plain `omnifob` session name.
+    let unmarked = Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("RoleSessionName=omnifob&"))
+        .respond_with(sts_credentials("AssumeRole", "ASIAPLAIN"))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let creds =
+        aws::sso::chained_credentials("chain", &config, ("prod", None), "chain/prod/Deploy", None)
+            .await
+            .unwrap();
+    assert_eq!(creds.env["AWS_ACCESS_KEY_ID"], "ASIAPLAIN");
+    drop(unmarked);
+
+    // Opt-in (`mark: true`): `omnifob-agent`, unless `session_name` is set.
+    Context::current().set_agent_mark(true);
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("RoleSessionName=omnifob-agent"))
+        .respond_with(sts_credentials("AssumeRole", "ASIAAGENT"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("RoleSessionName=me"))
+        .respond_with(sts_credentials("AssumeRole", "ASIAME"))
+        .expect(1)
+        .mount(&server)
+        .await;
     let creds =
         aws::sso::chained_credentials("chain", &config, ("prod", None), "chain/prod/Deploy", None)
             .await

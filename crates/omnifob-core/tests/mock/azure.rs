@@ -546,7 +546,7 @@ async fn the_managed_identity_endpoint_mints_for_any_resource_with_its_secret() 
 }
 
 #[tokio::test]
-async fn an_agent_session_reaches_entra_id_as_the_azure_cli_sends_it() {
+async fn an_agent_session_reaches_entra_id_only_when_opted_in() {
     let server = MockServer::start().await;
     let endpoints = Endpoints {
         azure: Some(server.uri()),
@@ -557,10 +557,30 @@ async fn an_agent_session_reaches_entra_id_as_the_azure_cli_sends_it() {
         omnifob_core::Context::builder()
             .endpoints(endpoints)
             .agent(Some(omnifob_core::Agent {
+                mark: false,
                 session_id: Some("session-7".to_string()),
             })),
     );
     device_login(&server).await;
+    // Default (`mark: false`): `client_session` is omitted.
+    let unmarked = Mock::given(method("POST"))
+        .and(path(format!("/{HOME}/oauth2/v2.0/token")))
+        .and(|req: &wiremock::Request| {
+            !req.url.query_pairs().any(|(k, _)| k == "client_session")
+                && !String::from_utf8_lossy(&req.body).contains("client_session")
+        })
+        .respond_with(tokens("aks-0", "refresh-1"))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let (token, _) = azure::resource_token("work", HOME, omnifob_core::provision::AKS_SERVER_APP)
+        .await
+        .unwrap();
+    assert_eq!(token, "aks-0");
+    drop(unmarked);
+
+    // Opt-in (`mark: true`): `client_session` reaches Entra ID.
+    omnifob_core::Context::current().set_agent_mark(true);
     Mock::given(method("POST"))
         .and(path(format!("/{HOME}/oauth2/v2.0/token")))
         .and(query_param("client_session", "session-7"))

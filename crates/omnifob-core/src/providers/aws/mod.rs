@@ -52,10 +52,9 @@ macro_rules! aws_endpoint {
 pub(crate) use aws_endpoint;
 
 /// The `RoleSessionName` of a role whose config names none: `omnifob`, or
-/// `omnifob-agent` for a coding agent, so CloudTrail tells the sessions
-/// agents started from the user's own.
+/// `omnifob-agent` when `[agent] mark = true` is opted in for a coding agent.
 pub(crate) fn default_session_name() -> &'static str {
-    if crate::Context::current().agent().is_some() {
+    if crate::Context::current().mark_agent() {
         "omnifob-agent"
     } else {
         "omnifob"

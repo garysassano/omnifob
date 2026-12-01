@@ -511,9 +511,11 @@ async fn scope_token(integration: &str, tenant: &str, scope: &str) -> Result<(St
     let _lock = store::lock(&lock_name(integration), TOKEN_LOCK_TIMEOUT).await?;
     let mut stored = stored(integration)?;
     let now = Timestamp::now();
-    let session = crate::Context::current()
-        .agent()
-        .and_then(|a| a.session_id.clone());
+    let cx = crate::Context::current();
+    let session = cx
+        .mark_agent()
+        .then(|| cx.agent().and_then(|a| a.session_id.clone()))
+        .flatten();
     let mut form = vec![
         ("client_id", CLIENT_ID),
         ("grant_type", "refresh_token"),

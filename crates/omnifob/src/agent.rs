@@ -62,9 +62,10 @@ pub(crate) fn marker() -> Option<&'static str> {
 }
 
 /// The library's view of the agent: its Copilot session, which Entra ID
-/// records in tokens, when it has one.
+/// records in tokens when `[agent] mark = true` is opted in.
 pub(crate) fn context_agent() -> Option<omnifob_core::Agent> {
     active().then(|| omnifob_core::Agent {
+        mark: false,
         session_id: std::env::var("COPILOT_AGENT_SESSION_ID")
             .ok()
             .filter(|v| !v.is_empty()),

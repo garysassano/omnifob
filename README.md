@@ -135,7 +135,7 @@ Agents run each command in a fresh shell with no one at the terminal, and everyt
 - hands credentials to the command but never prints them: `fob exec acme/dev/ReadOnly -- aws s3 ls`;
 - never prompts and takes only full profile ids, so a command does exactly what it says and permission rules can match it;
 - gives agents only the profiles you allow, optionally with shorter lifetimes and Cloudflare tokens revoked when the command ends;
-- marks their sessions at the provider (`omnifob-agent` in CloudTrail and in Cloudflare token names);
+- optionally marks their sessions at the provider (`[agent] mark = true` puts `omnifob-agent` in CloudTrail and Cloudflare token names; off by default);
 - ends every failure with a `fob-error:` JSON line carrying a stable code (`login_required`, `mfa_required`, ...) and the command to run.
 
 ```toml

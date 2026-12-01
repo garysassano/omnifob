@@ -305,6 +305,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     } else {
         Config::load(&config_file)?
     };
+    if config.agent.mark {
+        omnifob_core::Context::current().set_agent_mark(true);
+    }
     let cache = load_profiles(&cli.command)?;
     let command = match &cli.command {
         Command::Exec { .. } => "exec",
