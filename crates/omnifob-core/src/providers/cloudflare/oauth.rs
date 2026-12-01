@@ -115,6 +115,10 @@ struct Stored {
     /// The scopes the consent granted.
     #[serde(default)]
     scopes: Vec<String>,
+    /// The OAuth client signed in through, which the refresh token belongs
+    /// to; none in sign-ins stored before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    client_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -163,6 +167,24 @@ pub fn scopes(config: &CloudflareConfig) -> Vec<String> {
 /// The scopes the stored sign-in was granted; `None` when not signed in.
 pub fn granted_scopes(integration: &str) -> anyhow::Result<Option<Vec<String>>> {
     Ok(store::get::<Stored>(&token_key(integration))?.map(|s| s.scopes))
+}
+
+/// Whether the stored sign-in fits the config: it granted every scope the
+/// config asks for, and went through the configured OAuth client.
+pub fn session_matches(integration: &str, config: &CloudflareConfig) -> anyhow::Result<bool> {
+    let Some(stored) = store::get::<Stored>(&token_key(integration))? else {
+        return Ok(false);
+    };
+    Ok(same_client(&stored, config) && scopes(config).iter().all(|s| stored.scopes.contains(s)))
+}
+
+/// Whether `stored` went through the configured client. A sign-in stored
+/// before the client was kept is taken to have.
+fn same_client(stored: &Stored, config: &CloudflareConfig) -> bool {
+    stored
+        .client_id
+        .as_deref()
+        .is_none_or(|id| config.client_id.as_deref() == Some(id))
 }
 
 /// The consent page URL.
@@ -224,7 +246,8 @@ pub async fn login(
     }
     let session_ends = config.session.map(|s| now.checked_add(s)).transpose()?;
     let requested = scopes(config);
-    let stored = stored(response, now, None, session_ends, &requested)?;
+    let mut stored = stored(response, now, None, session_ends, &requested)?;
+    stored.client_id = Some(client_id);
     // Not while a renewal is under way, which would write back the sign-in
     // it read.
     let _lock = store::lock(&lock_name(integration), RENEW_LOCK_TIMEOUT).await?;
@@ -309,6 +332,7 @@ fn stored(
         // new one came back.
         refresh_token: response.refresh_token.or(previous_refresh),
         session_ends,
+        client_id: None,
     })
 }
 
@@ -319,9 +343,19 @@ fn lock_name(integration: &str) -> String {
     format!("cloudflare-oauth-{integration}")
 }
 
-fn load(integration: &str) -> Result<Stored> {
+fn load(integration: &str, config: &CloudflareConfig) -> Result<Stored> {
     let stored: Stored =
         store::get(&token_key(integration))?.ok_or_else(|| Error::not_signed_in(integration))?;
+    // The refresh token works only with the client it was issued to, and
+    // the config now names another one.
+    if !same_client(&stored, config) {
+        return Err(Error::needs_login(
+            integration,
+            format!(
+                "'{integration}' was signed in through another OAuth client than its client_id"
+            ),
+        ));
+    }
     if stored
         .session_ends
         .is_some_and(|end| end <= Timestamp::now())
@@ -390,12 +424,12 @@ async fn current(
         Some(rejected) => stored.access_token != rejected,
         None => lasts(stored, now),
     };
-    let stored = load(integration)?;
+    let stored = load(integration, config)?;
     if usable(&stored, Timestamp::now()) {
         return Ok(stored.access_token);
     }
     let _lock = store::lock(&lock_name(integration), RENEW_LOCK_TIMEOUT).await?;
-    let stored = load(integration)?;
+    let stored = load(integration, config)?;
     let now = Timestamp::now();
     if usable(&stored, now) {
         return Ok(stored.access_token);
@@ -415,8 +449,9 @@ async fn current(
     .await
     {
         Ok(response) => {
-            let renewed =
+            let mut renewed =
                 stored_capped(response, now, refresh, stored.session_ends, &stored.scopes)?;
+            renewed.client_id = Some(client_id);
             store::set(&token_key(integration), &renewed)?;
             Ok(renewed.access_token)
         }
@@ -485,7 +520,12 @@ pub async fn revoke(integration: &str, config: &CloudflareConfig) -> anyhow::Res
     let Some(stored) = store::get::<Stored>(&token_key(integration))? else {
         return Ok(false);
     };
-    let client_id = client_id(integration, config)?;
+    // Tokens are revoked with the client they were issued to, even after
+    // the config moved to another one.
+    let client_id = match stored.client_id {
+        Some(id) => id,
+        None => client_id(integration, config)?,
+    };
     let mut tokens = vec![("access_token", stored.access_token)];
     if let Some(refresh) = stored.refresh_token {
         tokens.insert(0, ("refresh_token", refresh));
@@ -548,6 +588,7 @@ mod tests {
             session_ends: session_ends
                 .map(|s| now.checked_add(SignedDuration::from_secs(s)).unwrap()),
             scopes: Vec::new(),
+            client_id: None,
         };
         assert!(lasts(&stored(3600, None), now));
         assert!(!lasts(&stored(30, None), now));

@@ -315,3 +315,47 @@ async fn revoking_ends_both_tokens_at_cloudflare() {
         ]
     );
 }
+
+/// A sign-in keeps the OAuth client it went through: renewals keep it,
+/// and once the config names another client the sign-in is neither renewed
+/// nor kept, but is still revoked with the client its tokens belong to.
+#[tokio::test]
+async fn a_sign_in_belongs_to_the_client_it_went_through() {
+    let (_scratch, _serial, server) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/oauth2/token"))
+        .and(body_string_contains("grant_type=authorization_code"))
+        .respond_with(tokens(
+            "access-1",
+            "refresh-1",
+            &cloudflare_oauth::scopes(&config()).join(" "),
+        ))
+        .mount(&server)
+        .await;
+    browser_login(&config()).await.0.unwrap();
+    assert_eq!(stored().unwrap()["client_id"], "client-1");
+    assert!(cloudflare_oauth::session_matches("cf", &config()).unwrap());
+
+    let mut other = config();
+    other.client_id = Some("client-2".into());
+    assert!(!cloudflare_oauth::session_matches("cf", &other).unwrap());
+    let err = cloudflare_oauth::access_token("cf", &other)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::NeedsLogin { .. }), "{err}");
+    assert!(err.to_string().contains("another OAuth client"), "{err}");
+
+    Mock::given(method("POST"))
+        .and(path("/oauth2/revoke"))
+        .and(body_string_contains("client_id=client-1"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(2)
+        .mount(&server)
+        .await;
+    assert!(cloudflare_oauth::revoke("cf", &other).await.unwrap());
+
+    // A sign-in stored before the client was kept fits any client.
+    signed_in("access-1", "refresh-1", SignedDuration::from_hours(1));
+    let token = cloudflare_oauth::access_token("cf", &other).await.unwrap();
+    assert_eq!(token, "access-1");
+}
