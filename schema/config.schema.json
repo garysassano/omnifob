@@ -652,6 +652,21 @@
       ],
       "type": "object"
     },
+    "GitHubTokenKind": {
+      "description": "The personal access token `fob login` asks for.",
+      "oneOf": [
+        {
+          "const": "fine-grained",
+          "description": "Limited to one owner, chosen repositories and permissions, and\nexpiring.",
+          "type": "string"
+        },
+        {
+          "const": "classic",
+          "description": "Every repository the account reaches, by scope; for repositories\nwhere you are an outside collaborator, which fine-grained tokens\ncannot reach.",
+          "type": "string"
+        }
+      ]
+    },
     "IamRole": {
       "additionalProperties": false,
       "description": "A role assumed with an IAM user's session.",
@@ -1168,6 +1183,18 @@
             "login": {
               "description": "The account this integration signs in as. A token for another\naccount is refused at sign-in. Without it, the account is whichever\nthe token belongs to.",
               "type": "string"
+            },
+            "owner": {
+              "description": "The account or organisation a fine-grained token is for; by default\nyour own account.",
+              "type": "string"
+            },
+            "token": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/GitHubTokenKind"
+                }
+              ],
+              "description": "The kind of token `fob login` asks you to create when it signs in\nwithout an OAuth app: fine-grained (the default) or classic."
             },
             "type": {
               "const": "github",

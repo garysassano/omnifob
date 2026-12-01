@@ -13,16 +13,11 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, GitHubConfig, Integration};
+use crate::config::{Config, GitHubConfig, GitHubTokenKind, Integration};
 use crate::{Credentials, Error, Profile, Result, Target, store};
 
 const API: &str = "https://api.github.com";
 const WEB: &str = "https://github.com";
-
-/// The client ID of omnifob's own OAuth app, which `fob login` signs in
-/// through when the integration names none. None until the app is
-/// registered; until then a `client_id` turns the device flow on.
-const CLIENT_ID: Option<&str> = None;
 
 /// What the device flow asks for: gh's minimum (`repo`, `read:org`,
 /// `gist`) and `workflow`, which pushing a change to a workflow file needs.
@@ -39,8 +34,51 @@ const TOKEN_VARS: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN"];
 /// GitHub's page for a new classic personal access token, with the scopes
 /// gh asks for at sign-in (`repo`, `read:org`, `gist`) and `workflow`, which
 /// pushing a change to a workflow file needs, already ticked.
-pub const NEW_TOKEN_URL: &str =
+const NEW_CLASSIC_TOKEN_URL: &str =
     "https://github.com/settings/tokens/new?scopes=repo,read:org,gist,workflow&description=omnifob";
+
+/// The repository permissions a fine-grained token gets for what gh and
+/// git do day to day: push and pull, pull requests, issues, and reading
+/// runs and checks. `metadata` is required of every token. Editing workflow
+/// files (`workflows`) is left out; tick it on the page when needed.
+pub const FINE_GRAINED_PERMISSIONS: &[(&str, &str)] = &[
+    ("contents", "write"),
+    ("pull_requests", "write"),
+    ("issues", "write"),
+    ("metadata", "read"),
+    ("actions", "read"),
+    ("checks", "read"),
+    ("statuses", "read"),
+];
+
+/// Days a fine-grained token lasts unless changed on the page.
+const FINE_GRAINED_DAYS: u32 = 30;
+
+/// The page `fob login` opens to create the token for `integration`, with
+/// the form filled in: for a fine-grained token its name, owner, expiry and
+/// the permissions above (GitHub takes them as query parameters; which
+/// repositories it reaches is chosen on the page), or a classic token's
+/// scopes.
+pub fn new_token_url(integration: &str, config: &GitHubConfig) -> String {
+    use crate::oauth::percent_encode;
+    if config.token == GitHubTokenKind::Classic {
+        return NEW_CLASSIC_TOKEN_URL.to_string();
+    }
+    // GitHub takes names of up to 40 characters.
+    let name: String = format!("omnifob {integration}").chars().take(40).collect();
+    let mut url = format!(
+        "https://github.com/settings/personal-access-tokens/new?name={}&description={}&expires_in={FINE_GRAINED_DAYS}",
+        percent_encode(&name),
+        percent_encode("gh and git through fob")
+    );
+    if let Some(owner) = &config.owner {
+        url.push_str(&format!("&target_name={}", percent_encode(owner)));
+    }
+    for (permission, level) in FINE_GRAINED_PERMISSIONS {
+        url.push_str(&format!("&{permission}={level}"));
+    }
+    url
+}
 
 /// The profile leaf of every GitHub account.
 const LEAF: &str = "github";
@@ -77,9 +115,10 @@ pub fn keys(integration: &str) -> Vec<String> {
 }
 
 /// The OAuth app `fob login` signs in through: the integration's
-/// `client_id`, else omnifob's own, else none (a pasted token).
+/// `client_id`, else none (a pasted token). omnifob ships no app of its
+/// own, so that no one person's app is between every user and GitHub.
 pub fn client_id(config: &GitHubConfig) -> Option<&str> {
-    config.client_id.as_deref().or(CLIENT_ID)
+    config.client_id.as_deref()
 }
 
 /// A device sign-in waiting to be approved. Not `Debug`: the device code
@@ -306,6 +345,10 @@ struct Stored {
     /// fine-grained token, which has permissions instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scopes: Option<Vec<String>>,
+    /// When the token expires, as GitHub reported it; none for a token
+    /// without an expiry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<jiff::Timestamp>,
 }
 
 /// Who a token acts as.
@@ -314,15 +357,21 @@ pub struct Account {
     pub login: String,
     /// `None` for a fine-grained token.
     pub scopes: Option<Vec<String>>,
+    /// When the token expires, when it does and GitHub says so.
+    pub expires_at: Option<jiff::Timestamp>,
 }
 
 impl Account {
     /// "octocat with scopes repo, read:org", for messages.
     pub fn describe(&self) -> String {
-        match &self.scopes {
+        let what = match &self.scopes {
             Some(scopes) if scopes.is_empty() => format!("{} with no scopes", self.login),
             Some(scopes) => format!("{} with scopes {}", self.login, scopes.join(", ")),
             None => format!("{} (fine-grained token)", self.login),
+        };
+        match self.expires_at {
+            Some(at) => format!("{what}, until {}", at.strftime("%Y-%m-%d %H:%M UTC")),
+            None => what,
         }
     }
 }
@@ -370,6 +419,11 @@ async fn whoami(token: &str) -> anyhow::Result<Answer> {
                 .map(str::to_string)
                 .collect()
         });
+    let expires_at = response
+        .headers()
+        .get("github-authentication-token-expiration")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_expiration);
     #[derive(Deserialize)]
     struct User {
         login: String,
@@ -381,7 +435,31 @@ async fn whoami(token: &str) -> anyhow::Result<Answer> {
     Ok(Answer::Account(Account {
         login: user.login,
         scopes,
+        expires_at,
     }))
+}
+
+/// The time in GitHub's `GitHub-Authentication-Token-Expiration` header,
+/// as `2026-12-31 08:00:00 UTC` or with a numeric offset (`+0100`).
+fn parse_expiration(value: &str) -> Option<jiff::Timestamp> {
+    let value = value.trim();
+    if let Some(civil) = value.strip_suffix(" UTC") {
+        return civil
+            .parse::<jiff::civil::DateTime>()
+            .ok()?
+            .to_zoned(jiff::tz::TimeZone::UTC)
+            .ok()
+            .map(|z| z.timestamp());
+    }
+    jiff::fmt::strtime::parse("%Y-%m-%d %H:%M:%S %z", value)
+        .ok()?
+        .to_timestamp()
+        .ok()
+}
+
+/// When `integration`'s stored token expires, if it does.
+pub fn expires_at(integration: &str) -> anyhow::Result<Option<jiff::Timestamp>> {
+    Ok(store::get::<Stored>(&token_key(integration))?.and_then(|s| s.expires_at))
 }
 
 /// The organisations the token's account belongs to (`GET /user/orgs`):
@@ -447,6 +525,7 @@ pub async fn login(
             token: token.to_string(),
             login: account.login.clone(),
             scopes: account.scopes.clone(),
+            expires_at: account.expires_at,
         },
     )?;
     Ok(account)
@@ -655,6 +734,7 @@ mod tests {
         let account = |scopes: Option<&[&str]>| Account {
             login: "octocat".to_string(),
             scopes: scopes.map(|s| s.iter().map(|s| s.to_string()).collect()),
+            expires_at: None,
         };
         assert_eq!(
             account(Some(&["repo", "read:org"])).describe(),
@@ -662,6 +742,63 @@ mod tests {
         );
         assert_eq!(account(Some(&[])).describe(), "octocat with no scopes");
         assert_eq!(account(None).describe(), "octocat (fine-grained token)");
+        let expiring = Account {
+            expires_at: Some("2026-12-31T08:00:00Z".parse().unwrap()),
+            ..account(None)
+        };
+        assert_eq!(
+            expiring.describe(),
+            "octocat (fine-grained token), until 2026-12-31 08:00 UTC"
+        );
+    }
+
+    #[test]
+    fn token_expiry_is_read_in_githubs_formats() {
+        let at: jiff::Timestamp = "2026-12-31T08:00:00Z".parse().unwrap();
+        assert_eq!(parse_expiration("2026-12-31 08:00:00 UTC"), Some(at));
+        assert_eq!(parse_expiration("2026-12-31 09:00:00 +0100"), Some(at));
+        assert_eq!(parse_expiration("soon"), None);
+    }
+
+    #[test]
+    fn the_token_page_comes_filled_in() {
+        let config = |text: &str| match Config::parse(&format!(
+            "[integrations.client]\ntype = \"github\"\n{text}"
+        ))
+        .unwrap()
+        .integration("client")
+        .unwrap()
+        {
+            Integration::GitHub(c) => c.clone(),
+            _ => unreachable!(),
+        };
+        let url = new_token_url("client", &config("owner = \"acme\""));
+        assert!(
+            url.starts_with(
+                "https://github.com/settings/personal-access-tokens/new?name=omnifob%20client&"
+            ),
+            "{url}"
+        );
+        for part in [
+            "&expires_in=30",
+            "&target_name=acme",
+            "&contents=write",
+            "&pull_requests=write",
+            "&metadata=read",
+        ] {
+            assert!(url.contains(part), "{part}: {url}");
+        }
+        assert!(!url.contains("workflows"), "{url}");
+        assert!(!new_token_url("client", &config("")).contains("target_name"));
+        assert_eq!(
+            new_token_url("client", &config("token = \"classic\"")),
+            NEW_CLASSIC_TOKEN_URL
+        );
+        let long = new_token_url(&"x".repeat(60), &config(""));
+        assert!(
+            long.contains(&format!("name=omnifob%20{}&", "x".repeat(32))),
+            "{long}"
+        );
     }
 
     #[test]

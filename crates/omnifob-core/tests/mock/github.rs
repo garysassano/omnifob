@@ -489,3 +489,36 @@ async fn a_device_flow_github_refuses_says_why() {
         .unwrap_err();
     assert!(error.to_string().contains("set client_id"), "{error}");
 }
+
+#[tokio::test]
+async fn an_expiring_token_shows_when_it_ends() {
+    let (_scratch, server) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header(
+                    "GitHub-Authentication-Token-Expiration",
+                    "2099-01-31 08:00:00 UTC",
+                )
+                .set_body_json(serde_json::json!({ "login": "jdoe-client" })),
+        )
+        .mount(&server)
+        .await;
+    let config = config("[integrations.client]\ntype = \"github\"\nowner = \"acme\"\n");
+    let gh = github(&config, "client");
+    let account = github::login("client", &gh, "github_pat_1").await.unwrap();
+    assert_eq!(
+        account.describe(),
+        "jdoe-client (fine-grained token), until 2099-01-31 08:00 UTC"
+    );
+    let ends: jiff::Timestamp = "2099-01-31T08:00:00Z".parse().unwrap();
+    assert_eq!(github::expires_at("client").unwrap(), Some(ends));
+    let Integration::GitHub(_) = config.integration("client").unwrap() else {
+        unreachable!()
+    };
+    assert!(matches!(
+        omnifob_core::providers::sign_in("client", config.integration("client").unwrap()).unwrap(),
+        omnifob_core::providers::SignIn::Session { expires_at, refreshable: false } if expires_at == ends
+    ));
+}

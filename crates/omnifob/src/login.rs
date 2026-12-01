@@ -5,6 +5,7 @@ use std::io::Read;
 use anyhow::{Context, bail};
 use dialoguer::console::Term;
 use omnifob_core::config::CloudflareTokenType;
+use omnifob_core::config::GitHubTokenKind;
 use omnifob_core::history::{self, History};
 use omnifob_core::providers::{self, aws, azure, cloudflare, gcp, github, token};
 use omnifob_core::{Error, Integration};
@@ -383,17 +384,23 @@ impl App {
                             "no terminal to prompt for the token; copy it and use --from-clipboard, or pipe it to --token-stdin"
                         );
                     }
-                    let url = github::NEW_TOKEN_URL;
+                    let url = github::new_token_url(name, config);
                     let account = config
                         .login
                         .as_deref()
                         .map(|l| format!(" as {l}"))
                         .unwrap_or_default();
-                    eprintln!(
-                        "fob: create a classic personal access token{account} on GitHub; the page opens with the scopes gh and git need ticked:"
-                    );
+                    if config.token == GitHubTokenKind::Classic {
+                        eprintln!(
+                            "fob: create a classic personal access token{account} on GitHub; the page opens with the scopes gh and git need ticked:"
+                        );
+                    } else {
+                        eprintln!(
+                            "fob: create a fine-grained personal access token{account} on GitHub; the page opens with its owner, a 30-day expiry and the permissions gh and git need filled in. Choose its repositories there, then Generate:"
+                        );
+                    }
                     eprintln!("     {url}");
-                    if !no_browser && let Err(e) = crate::browser::open(&self.config, name, url) {
+                    if !no_browser && let Err(e) = crate::browser::open(&self.config, name, &url) {
                         eprintln!("fob: could not open a browser ({e}); open the URL above");
                     }
                     let typed = dialoguer::Password::new()

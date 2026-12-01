@@ -12,6 +12,14 @@ pub struct GitHubConfig {
     /// the token belongs to.
     #[serde(default)]
     pub login: Option<String>,
+    /// The kind of token `fob login` asks you to create when it signs in
+    /// without an OAuth app: fine-grained (the default) or classic.
+    #[serde(default)]
+    pub token: GitHubTokenKind,
+    /// The account or organisation a fine-grained token is for; by default
+    /// your own account.
+    #[serde(default)]
+    pub owner: Option<String>,
     /// The client ID of the OAuth app `fob login` signs in through, with
     /// GitHub's device flow. Without it, `fob login` takes a pasted token.
     #[serde(default)]
@@ -22,10 +30,34 @@ pub struct GitHubConfig {
     pub browser: Option<String>,
 }
 
+/// The personal access token `fob login` asks for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum GitHubTokenKind {
+    /// Limited to one owner, chosen repositories and permissions, and
+    /// expiring.
+    #[default]
+    FineGrained,
+    /// Every repository the account reaches, by scope; for repositories
+    /// where you are an outside collaborator, which fine-grained tokens
+    /// cannot reach.
+    Classic,
+}
+
 impl GitHubConfig {
     pub(super) fn validate(&self) -> Result<(), String> {
         if let Some(login) = &self.login {
             check_login(login).map_err(|e| format!("login: {e}"))?;
+        }
+        if let Some(owner) = &self.owner {
+            check_login(owner).map_err(|e| format!("owner: {e}"))?;
+            if self.token == GitHubTokenKind::Classic {
+                return Err(
+                    "owner applies to fine-grained tokens; a classic token reaches every owner"
+                        .to_string(),
+                );
+            }
         }
         if let Some(id) = &self.client_id
             && (id.is_empty()
@@ -80,6 +112,15 @@ mod tests {
             assert!(error.contains("is not a GitHub login"), "{bad}: {error}");
         }
         assert!(github("client_id = \"Ov23liAbC.d_e-1\"").is_ok());
+        assert!(github("owner = \"acme\"\ntoken = \"fine-grained\"").is_ok());
+        assert!(github("token = \"classic\"").is_ok());
+        let error = github("owner = \"acme\"\ntoken = \"classic\"").unwrap_err();
+        assert!(
+            error.contains("owner applies to fine-grained tokens"),
+            "{error}"
+        );
+        let error = github("token = \"oauth\"").unwrap_err();
+        assert!(error.contains("unknown variant `oauth`"), "{error}");
         let error = github("client_id = \"a b\"").unwrap_err();
         assert!(error.contains("is not an OAuth app's client ID"), "{error}");
         let error = github("host = \"ghe.example.com\"").unwrap_err();
