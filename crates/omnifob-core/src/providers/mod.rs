@@ -275,8 +275,12 @@ pub async fn credentials(
                 "--ttl does not apply to IAM Identity Center roles: the permission set sets the session length"
             )
             .into()),
-            Target::Token {} | Target::GitHub { .. } => return Err(anyhow::anyhow!(
+            Target::Token {} => return Err(anyhow::anyhow!(
                 "--ttl does not apply to stored tokens; they do not expire"
+            )
+            .into()),
+            Target::GitHub { .. } => return Err(anyhow::anyhow!(
+                "--ttl does not apply to GitHub tokens: GitHub sets their lifetime"
             )
             .into()),
             Target::Gcp { .. } | Target::Azure { .. } => return Err(anyhow::anyhow!(

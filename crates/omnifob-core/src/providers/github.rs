@@ -1,11 +1,12 @@
 //! GitHub accounts: one token per account, which gh and other tools get as
 //! `GH_TOKEN` and `GITHUB_TOKEN`, and git through `fob git-credential`.
 //!
-//! GitHub's user tokens do not expire (except a GitHub App's, which act only
-//! where the app is installed), so the token is stored like any other and
-//! handed out as is. The account's login comes from the token at sign-in,
-//! and its organisations from each sync, for choosing an account by the
-//! repository a command names.
+//! OAuth app tokens do not expire when registered with token expiry unticked,
+//! personal access tokens expire on the schedule chosen when created, and
+//! GitHub App user tokens last eight hours and renew automatically via their
+//! refresh token. The account's `username` is configured on the integration
+//! and checked against `GET /user` at sign-in, and its organisations come from
+//! each sync, for choosing an account by the repository a command names.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -189,7 +190,7 @@ fn require_client_id<'a>(integration: &str, config: &'a GitHubConfig) -> anyhow:
     }
     client_id(config).with_context(|| {
         format!(
-            "'{integration}' signs in through an OAuth app of its own, and has no client_id yet: run `fob login {integration}` in a terminal, which walks you through registering it, or register one at {NEW_OAUTH_APP_URL} while signed in to GitHub as {} (with Enable Device Flow ticked) and set its client_id in [integrations.{integration}]; or set sign_in = \"token\" to paste a classic token",
+            "'{integration}' signs in through an OAuth app of its own, and has no client_id yet: run `fob login {integration}` in a terminal, which walks you through registering it, or register one at {NEW_OAUTH_APP_URL} while signed in to GitHub as {} (with Enable Device Flow ticked and Expire user access tokens unticked) and set its client_id in [integrations.{integration}]; or set sign_in = \"token\" to paste a classic token",
             config.username
         )
     })

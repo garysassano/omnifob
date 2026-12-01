@@ -123,6 +123,7 @@ fob unuse             # and remove them
 | `gcloud auth login`                      | `fob add gcp`; gcloud and the client libraries pick up the token under `fob exec`                 |
 | `az login`                               | `fob add azure`; `DefaultAzureCredential` works under `fob exec`                                  |
 | `wrangler login`                         | `fob add cloudflare-token`, then `fob exec cloudflare workers -- wrangler ...`                    |
+| `gh auth login`, Git Credential Manager  | `fob add github`, `fob shim gh`, and git's `credential.https://github.com.helper`                 |
 | hcloud, doctl, vercel, fly, ...          | `fob add hetzner` (or the CLI's preset); the token moves from a plain-text file into the keychain |
 
 [Migrating from other tools](docs/guides/migrating.md) walks through each, with the matching commands (`assume` → `fob use`, `aws-vault exec` → `fob exec`, `assume -c` → `fob console`, ...).

@@ -819,11 +819,30 @@ mod tests {
 
     /// Narrows the parts of the schema that the config types share between
     /// types the loader tells apart: the two Cloudflare integration types,
-    /// `command` and the other browsers, and the token presets.
+    /// the three GitHub sign-in modes, `command` and the other browsers, and
+    /// the token presets.
     fn exact_variants(schema: &mut serde_json::Value) {
         use serde_json::{Value, json};
         let definitions = schema["definitions"].as_object_mut().unwrap();
-        for variant in definitions["Integration"]["oneOf"].as_array_mut().unwrap() {
+        let sign_in_descriptions: std::collections::BTreeMap<String, Value> = definitions
+            .remove("GitHubSignIn")
+            .and_then(|v| v["oneOf"].as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| {
+                Some((
+                    v["const"].as_str()?.to_string(),
+                    v.get("description").cloned().unwrap_or(Value::Null),
+                ))
+            })
+            .collect();
+        let mut github_variants: Option<(usize, Vec<Value>)> = None;
+        for (idx, variant) in definitions["Integration"]["oneOf"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
             let kind = variant["properties"]["type"]["const"].clone();
             let properties = variant["properties"].as_object_mut().unwrap();
             match kind.as_str() {
@@ -845,21 +864,67 @@ mod tests {
                         .collect();
                     properties["preset"]["enum"] = json!(names);
                 }
+                Some("command") => {
+                    properties["command"]["minItems"] = json!(1);
+                }
+                Some("github") => {
+                    let sign_in_prop = |mode: &str| {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("const".into(), json!(mode));
+                        obj.insert("type".into(), json!("string"));
+                        if let Some(desc) = sign_in_descriptions.get(mode)
+                            && !desc.is_null()
+                        {
+                            obj.insert("description".into(), desc.clone());
+                        }
+                        Value::Object(obj)
+                    };
+                    let mut oauth = variant.clone();
+                    {
+                        let props = oauth["properties"].as_object_mut().unwrap();
+                        props.remove("token");
+                        props.remove("owner");
+                        props["sign_in"] = sign_in_prop("oauth");
+                    }
+                    let mut token = variant.clone();
+                    {
+                        let props = token["properties"].as_object_mut().unwrap();
+                        props.remove("client_id");
+                        props["sign_in"] = sign_in_prop("token");
+                        token["required"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push("sign_in".into());
+                    }
+                    let mut app = variant.clone();
+                    {
+                        let props = app["properties"].as_object_mut().unwrap();
+                        props.remove("client_id");
+                        props.remove("token");
+                        props.remove("owner");
+                        props["sign_in"] = sign_in_prop("app");
+                        app["required"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push("sign_in".into());
+                    }
+                    github_variants = Some((idx, vec![oauth, token, app]));
+                }
                 _ => {}
             }
+        }
+        if let Some((idx, variants)) = github_variants {
+            let one_of = definitions["Integration"]["oneOf"].as_array_mut().unwrap();
+            one_of.splice(idx..=idx, variants);
         }
         // `type = "command"` takes its program in `command`, which the
         // browsers fob knows refuse, as they refuse `engine`; `path` and
         // `profile` are theirs alone.
         let browser = definitions["Browser"].clone();
-        let known_types: Vec<Value> = definitions["BrowserType"]["oneOf"]
-            .as_array()
-            .map(|e| {
-                e.iter()
-                    .filter(|t| t["const"] != "command")
-                    .cloned()
-                    .collect()
-            })
+        let known_types: Vec<Value> = definitions
+            .remove("BrowserType")
+            .and_then(|v| v["oneOf"].as_array().cloned())
+            .map(|e| e.into_iter().filter(|t| t["const"] != "command").collect())
             .unwrap_or_default();
         assert!(!known_types.is_empty(), "BrowserType is a oneOf of names");
         let mut command = browser.clone();

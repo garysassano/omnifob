@@ -17,8 +17,7 @@ pub struct GitHubConfig {
     #[serde(default)]
     pub sign_in: GitHubSignIn,
     /// The client ID of the OAuth app `fob login` signs in through, with
-    /// GitHub's device flow (`sign_in = "oauth"`). One app serves every
-    /// account you have.
+    /// GitHub's device flow (`sign_in = "oauth"`), registered on this account.
     #[serde(default)]
     pub client_id: Option<String>,
     /// With `sign_in = "token"`, the kind of token `fob login` asks you to

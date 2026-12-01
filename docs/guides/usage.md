@@ -43,7 +43,7 @@ fob revoke --all          # delete every minted token and clear every cached cre
 fob logout --all          # sign out of every integration
 ```
 
-Sign-ins and consoles open in the system's default browser; on WSL without a Linux opener (`wslview`, `xdg-open`) that is Windows' default browser, through `explorer.exe`. AWS consoles open apart from each other there when fob recognises the browser (a profile per fob profile in Chromium-based browsers, a container in Firefox with Granted Containers). [Browsers](browsers.md) gives each integration a browser, or a browser profile, of its own.
+Sign-ins and consoles open in the system's default browser; on WSL without a Linux opener (`wslview`, `xdg-open`) that is Windows' default browser, opened through PowerShell (`Start-Process`). AWS consoles open apart from each other there when fob recognises the browser (a profile per fob profile in Chromium-based browsers, a container in Firefox with Granted Containers). [Browsers](browsers.md) gives each integration a browser, or a browser profile, of its own.
 
 ## Picking a profile
 
