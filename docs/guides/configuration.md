@@ -255,7 +255,7 @@ Each account gets an app of its own, as `sign_in = "app"` creates a GitHub App p
 - Redirect URI: `http://127.0.0.1/` (the device flow never uses it, but the form requires one)
 - Allow wildcard matching: unticked
 - Enable Device Flow: ticked
-- Expire user access tokens: unticked (the OAuth sign-in keeps no refresh token, so an expiring one would end it after 8 hours)
+- Expire user access tokens: unticked. Ticked works too: fob keeps the refresh token GitHub then gives the device flow and renews the eight-hour token without the client secret, but that has only been tried against a mock so far ([#127](https://github.com/garysassano/omnifob/issues/127))
 
 Click Register application, copy its Client ID with the button next to it, and press Enter at fob's prompt to take it from the clipboard (or type it); no client secret is needed. fob saves it as the integration's `client_id`. A client ID another integration already uses is taken only after you confirm that the accounts may be tied together. An organisation that restricts OAuth apps must approve yours before its repositories answer; until it does, use a token.
 

@@ -25,7 +25,7 @@ use super::{
     Account, FINE_GRAINED_PERMISSIONS, RENEW_LOCK_TIMEOUT, Refresh, Stored, api_base, keep_token,
     lock_name, request, stored, token_key, web_base,
 };
-use crate::config::GitHubConfig;
+use crate::config::{GitHubConfig, GitHubSignIn};
 use crate::oauth::{Loopback, Pkce, percent_encode};
 use crate::{Error, Result, store};
 
@@ -269,17 +269,28 @@ impl From<ExchangeError> for anyhow::Error {
     }
 }
 
-/// Asks GitHub's token endpoint for tokens with the app's credentials and
-/// `params`; returns the token, its expiry and the refresh token.
+/// The client a token request goes through: the GitHub App fob created,
+/// with its secret, or the account's OAuth app, whose device-flow tokens
+/// renew with the client ID alone.
+enum Client<'a> {
+    App(&'a App),
+    OAuth(&'a str),
+}
+
+/// Asks GitHub's token endpoint for tokens through `client` with `params`;
+/// returns the token, its expiry and the refresh token.
 async fn exchange(
     integration: &str,
-    app: &App,
+    client: Client<'_>,
     params: &[(&str, &str)],
 ) -> std::result::Result<(String, Option<jiff::Timestamp>, Option<Refresh>), ExchangeError> {
-    let mut form = vec![
-        ("client_id", app.client_id.as_str()),
-        ("client_secret", app.client_secret.as_str()),
-    ];
+    let mut form = match client {
+        Client::App(app) => vec![
+            ("client_id", app.client_id.as_str()),
+            ("client_secret", app.client_secret.as_str()),
+        ],
+        Client::OAuth(client_id) => vec![("client_id", client_id)],
+    };
     form.extend_from_slice(params);
     let tokens: Tokens = crate::http::client()
         .post(format!("{}/login/oauth/access_token", web_base()))
@@ -312,7 +323,7 @@ async fn exchange(
             Some(d) => format!("{d} ({error})"),
             None => error.clone(),
         };
-        if error == "incorrect_client_credentials" {
+        if error == "incorrect_client_credentials" && matches!(client, Client::App(_)) {
             let _ = store::delete(&app_key(integration));
             return Err(ExchangeError::Refused {
                 client_refused: true,
@@ -370,7 +381,7 @@ async fn authorize(
     let code = loopback.code("/callback", &pkce.state, "GitHub").await?;
     let (token, expires_at, refresh) = exchange(
         integration,
-        app,
+        Client::App(app),
         &[
             ("code", code.as_str()),
             ("redirect_uri", redirect.as_str()),
@@ -447,8 +458,9 @@ async fn is_installed(token: &str, app_id: u64) -> anyhow::Result<bool> {
     Ok(found.installations.iter().any(|i| i.app_id == app_id))
 }
 
-/// Renews the token of a GitHub App sign-in with its refresh token, under a
-/// lock so two processes do not spend the same refresh token; another one
+/// Renews the token of a GitHub App or OAuth app sign-in with its refresh
+/// token (an OAuth app's device-flow token without the client secret, as
+/// GitHub documents), under a lock so two processes do not spend the same refresh token; another one
 /// that renewed meanwhile wins.
 ///
 /// The rotated token and refresh token are stored immediately without an
@@ -462,16 +474,36 @@ pub(super) async fn renew(integration: &str, config: &GitHubConfig) -> Result<St
     if !super::due(&current) {
         return Ok(current);
     }
-    let Some(app) = store::get::<App>(&app_key(integration))? else {
-        return Err(Error::needs_login(
-            integration,
-            format!("the app fob created for '{integration}' is gone"),
-        ));
+    let app = match config.sign_in {
+        GitHubSignIn::App => match store::get::<App>(&app_key(integration))? {
+            Some(app) => Some(app),
+            None => {
+                return Err(Error::needs_login(
+                    integration,
+                    format!("the app fob created for '{integration}' is gone"),
+                ));
+            }
+        },
+        _ => None,
+    };
+    let client_id = config
+        .client_id
+        .clone()
+        .or_else(|| current.client_id.clone());
+    let client = match (&app, client_id.as_deref()) {
+        (Some(app), _) => Client::App(app),
+        (None, Some(id)) => Client::OAuth(id),
+        (None, None) => {
+            return Err(Error::needs_login(
+                integration,
+                format!("'{integration}' has no client_id to renew its sign-in through"),
+            ));
+        }
     };
     let refresh = current.refresh_token.clone().unwrap_or_default();
     let renewed = exchange(
         integration,
-        &app,
+        client,
         &[
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh.as_str()),
@@ -491,8 +523,8 @@ pub(super) async fn renew(integration: &str, config: &GitHubConfig) -> Result<St
                 expires_at: expires_at.or(current.expires_at),
                 refresh_token,
                 refresh_expires_at,
-                sign_in: crate::config::GitHubSignIn::App,
-                client_id: None,
+                sign_in: current.sign_in,
+                client_id: current.client_id,
             };
             store::set(&token_key(integration), &updated)?;
             Ok(updated)
@@ -517,12 +549,12 @@ pub(super) async fn renew(integration: &str, config: &GitHubConfig) -> Result<St
                 .is_some_and(|at| at > jiff::Timestamp::now())
             {
                 tracing::debug!(
-                    "renewing GitHub App token for '{integration}' failed ({e:#}); using the token that is still valid"
+                    "renewing the GitHub token for '{integration}' failed ({e:#}); using the token that is still valid"
                 );
                 return Ok(current);
             }
             Err(Error::Other(e.context(format!(
-                "could not renew the GitHub App sign-in for '{integration}'; try again, or run `fob login {integration}` if it persists"
+                "could not renew the GitHub sign-in for '{integration}'; try again, or run `fob login {integration}` if it persists"
             ))))
         }
     }

@@ -336,17 +336,21 @@ impl From<DevicePollError> for anyhow::Error {
     }
 }
 
-/// Polls until the device sign-in is approved; returns the token and optional
-/// expiry (if the OAuth app had expiring user tokens turned on).
+/// Polls until the device sign-in is approved; returns the token, and its
+/// expiry and refresh token when the OAuth app has expiring user tokens.
 async fn poll_device(
     pending: &PendingDevice,
-) -> std::result::Result<(String, Option<jiff::Timestamp>), DevicePollError> {
+) -> std::result::Result<(String, Option<jiff::Timestamp>, Option<Refresh>), DevicePollError> {
     #[derive(Deserialize)]
     struct Reply {
         #[serde(default)]
         access_token: Option<String>,
         #[serde(default)]
         expires_in: Option<i64>,
+        #[serde(default)]
+        refresh_token: Option<String>,
+        #[serde(default)]
+        refresh_token_expires_in: Option<i64>,
         #[serde(default)]
         error: Option<String>,
         #[serde(default)]
@@ -397,17 +401,22 @@ async fn poll_device(
                             "GitHub approved the sign-in without a token"
                         ))
                     })?;
-                let expires_at = reply.expires_in.and_then(|secs| {
+                let from_now = |secs: Option<i64>| {
                     jiff::Timestamp::now()
-                        .saturating_add(jiff::SignedDuration::from_secs(secs))
+                        .saturating_add(jiff::SignedDuration::from_secs(secs?))
                         .ok()
-                });
-                if expires_at.is_some() {
-                    tracing::warn!(
-                        "GitHub returned an expiring OAuth user token; untick \"Expire user access tokens\" in the OAuth app settings if you want non-expiring device sign-ins"
-                    );
-                }
-                return Ok((token, expires_at));
+                };
+                // An OAuth app with "Expire user access tokens" gives an
+                // eight-hour token and a refresh token, which renews it
+                // without the client secret, as for a GitHub App.
+                let refresh = reply
+                    .refresh_token
+                    .filter(|t| !t.is_empty())
+                    .map(|token| Refresh {
+                        token,
+                        expires_at: from_now(reply.refresh_token_expires_in),
+                    });
+                return Ok((token, from_now(reply.expires_in), refresh));
             }
             Some("authorization_pending") => {}
             // GitHub says how long to wait from now on; clamp to >= 1s so `0`
@@ -457,8 +466,8 @@ pub async fn device_login(
     let client_id = require_client_id(integration, config)?;
     let (pending, start) = start_device(client_id).await?;
     prompt(&start);
-    let (token, expires_at) = poll_device(&pending).await?;
-    keep_token(integration, config, &token, expires_at, None).await
+    let (token, expires_at, refresh) = poll_device(&pending).await?;
+    keep_token(integration, config, &token, expires_at, refresh).await
 }
 
 /// Starts a device sign-in and keeps it for [`finish_device_login`], so the
@@ -514,9 +523,9 @@ pub async fn finish_device_login(
         );
     }
     match poll_device(&pending).await {
-        Ok((token, expires_at)) => {
+        Ok((token, expires_at, refresh)) => {
             store::delete(&key)?;
-            keep_token(integration, config, &token, expires_at, None).await
+            keep_token(integration, config, &token, expires_at, refresh).await
         }
         Err(DevicePollError::Final(e)) => {
             store::delete(&key)?;
