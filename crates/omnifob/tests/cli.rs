@@ -3985,10 +3985,21 @@ async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
         stderr.contains("ignoring GH_TOKEN/GITHUB_TOKEN"),
         "{stderr}"
     );
-    // Outside a repository with two accounts and nothing named: refused.
+    // Outside a repository, git's global username still names the account,
+    // as it does for git.
+    let (ok, stdout, stderr) = gh(&fob.root, &["api", "user"]);
+    assert!(ok, "{stderr}");
+    assert!(stdout.starts_with("token=tok-me "), "{stdout}");
+    // Without one, two accounts and nothing named: refused.
+    std::fs::write(fob.home().join(".gitconfig"), "").unwrap();
     let (ok, _, stderr) = gh(&fob.root, &["api", "user"]);
     assert!(!ok);
     assert!(stderr.contains("outside a repository"), "{stderr}");
+    std::fs::write(
+        fob.home().join(".gitconfig"),
+        "[credential \"https://github.com\"]\n\tusername = octocat\n",
+    )
+    .unwrap();
     // gh auth only for status and help.
     let (ok, stdout, stderr) = gh(&repo, &["auth", "login"]);
     assert!(!ok && stdout.is_empty());

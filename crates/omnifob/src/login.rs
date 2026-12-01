@@ -422,7 +422,7 @@ impl App {
                     let account = format!(" as {}", config.username);
                     if config.token == GitHubTokenKind::Classic {
                         eprintln!(
-                            "fob: create a classic personal access token{account} on GitHub; the page opens with the scopes gh and git need ticked:"
+                            "fob: create a classic personal access token{account} on GitHub; the page opens with the scopes gh and git need ticked. For an organisation with SAML single sign-on, click Configure SSO next to the new token and authorize it there:"
                         );
                     } else {
                         eprintln!(
