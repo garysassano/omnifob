@@ -692,10 +692,7 @@ impl App {
         json: bool,
     ) -> anyhow::Result<()> {
         let integration = self.config.integration(name)?;
-        if !matches!(
-            integration,
-            Integration::AwsSso(_) | Integration::Azure(_) | Integration::GitHub(_)
-        ) {
+        if !is_two_step(integration) {
             bail!(two_step_only(name, integration));
         }
         if !force && self.keeps_sign_in(name, integration).await {
@@ -750,11 +747,14 @@ impl App {
     /// person approves it.
     pub(crate) async fn login_wait(&self, name: &str) -> anyhow::Result<()> {
         let integration = self.config.integration(name)?;
+        if !is_two_step(integration) {
+            bail!(two_step_only(name, integration));
+        }
         let pending = match integration {
             Integration::AwsSso(_) => aws::sso::has_pending_login(name)?,
             Integration::Azure(_) => azure::has_pending_login(name)?,
             Integration::GitHub(_) => github::has_pending_login(name)?,
-            _ => bail!(two_step_only(name, integration)),
+            _ => unreachable!("checked above"),
         };
         // `--start` kept a sign-in that works, so there is nothing to wait
         // for; a sign-in started before it, its code expired, goes too.
@@ -878,6 +878,15 @@ impl App {
     }
 }
 
+/// Whether `fob login --start` and `--wait` apply to `integration`.
+fn is_two_step(integration: &Integration) -> bool {
+    match integration {
+        Integration::AwsSso(_) | Integration::Azure(_) => true,
+        Integration::GitHub(c) => c.sign_in == GitHubSignIn::Oauth,
+        _ => false,
+    }
+}
+
 /// Forgets the device sign-in `--start` began for `name`, if any.
 fn forget_pending_login(name: &str, integration: &Integration) -> anyhow::Result<()> {
     match integration {
@@ -900,6 +909,9 @@ fn two_step_only(name: &str, integration: &Integration) -> String {
         ),
         Integration::Cloudflare(c) if !c.uses_oauth() => format!(
             "`fob login {name}` asks for the bootstrap token, or reads it from --token-stdin or --from-clipboard"
+        ),
+        Integration::GitHub(c) if c.sign_in == GitHubSignIn::Token => format!(
+            "`fob login {name}` asks for the GitHub token, or reads it from --token-stdin or --from-clipboard"
         ),
         Integration::Command(_) => {
             format!("`fob login {name}` runs the integration's configured command")

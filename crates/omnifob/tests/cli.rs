@@ -476,7 +476,10 @@ async fn a_device_sign_in_starts_and_finishes_in_two_steps() {
     let server = MockServer::start().await;
     let fob = Fob::new("login-two-step").with_server(&server);
     fob.write_config(&format!(
-        "{}\n[integrations.tok]\ntype = \"token\"\npreset = \"hetzner\"\n",
+        "{}\n\
+         [integrations.tok]\ntype = \"token\"\npreset = \"hetzner\"\n\
+         [integrations.gh-pat]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"token\"\n\
+         [integrations.gh-app]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"app\"\n",
         portal_config("acme")
     ));
     mount_device_sign_in(&server).await;
@@ -564,6 +567,29 @@ async fn a_device_sign_in_starts_and_finishes_in_two_steps() {
     assert!(
         stderr.contains("--start and --wait apply to device sign-ins")
             && stderr.contains("`fob login tok` asks for the token"),
+        "{stderr}"
+    );
+    // GitHub token and app sign-ins do not use the device flow, even if
+    // already signed in.
+    fob.put_secret(
+        "github/gh-pat/token",
+        &json!({ "token": "ghp_test", "login": "octocat" }),
+    );
+    for args in [
+        &["login", "gh-pat", "--start"][..],
+        &["login", "gh-pat", "--wait"][..],
+    ] {
+        let stderr = fob.fails(args);
+        assert!(
+            stderr.contains("--start and --wait apply to device sign-ins")
+                && stderr.contains("`fob login gh-pat` asks for the GitHub token"),
+            "{args:?}: {stderr}"
+        );
+    }
+    let stderr = fob.fails(&["login", "gh-app", "--start"]);
+    assert!(
+        stderr.contains("--start and --wait apply to device sign-ins")
+            && stderr.contains("signs in to 'gh-app' through a browser"),
         "{stderr}"
     );
     let stderr = fob.fails(&["login", "acme", "--start", "--wait"]);
