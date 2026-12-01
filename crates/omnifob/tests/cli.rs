@@ -3426,6 +3426,32 @@ async fn cloudflare_templates_are_listed_and_added() {
         stdout.contains("dev") && stdout.contains("Workers Scripts Write"),
         "{stdout}"
     );
+    // Both as JSON, for scripts and agents.
+    let (stdout, _) = fob.ok(&["cf", "permissions", "cf", "pages", "--json"]);
+    let permissions: Value = serde_json::from_str(&stdout).unwrap();
+    let names: Vec<&str> = permissions
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Pages Write"], "{permissions}");
+    assert!(permissions[0]["id"].is_string(), "{permissions}");
+    let (stdout, _) = fob.ok(&["cf", "templates", "cf", "--json"]);
+    let templates: Value = serde_json::from_str(&stdout).unwrap();
+    let dev = templates
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "dev")
+        .unwrap_or_else(|| panic!("{templates}"));
+    assert!(
+        dev["permissions"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("Workers Scripts Write")),
+        "{dev}"
+    );
 
     let stderr = fob.fails(&["cf", "add-template", "cf", "site", "-p", "No Such Write"]);
     assert!(stderr.contains("No Such Write"), "{stderr}");

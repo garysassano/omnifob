@@ -22,29 +22,69 @@ impl App {
             CloudflareCommand::Permissions {
                 integration,
                 filter,
+                json,
             } => {
                 let config = cloudflare_config(&integration)?;
                 let groups = self
                     .with_login(|| cloudflare::permission_groups(&integration, &config))
                     .await?;
                 let filter = filter.map(|f| f.to_lowercase());
-                for group in groups {
-                    if filter
+                let shown = groups.iter().filter(|group| {
+                    filter
                         .as_ref()
                         .is_none_or(|f| group.name.to_lowercase().contains(f))
-                    {
-                        let scope = group
-                            .scopes
-                            .first()
-                            .map_or("", |s| s.rsplit('.').next().unwrap_or(s));
-                        println!("{:<50} {scope}", group.name);
-                    }
+                });
+                // The last part of the first scope: `account`, `zone`, `user`.
+                let scope = |group: &cloudflare::PermissionGroup| {
+                    group
+                        .scopes
+                        .first()
+                        .map_or("", |s| s.rsplit('.').next().unwrap_or(s))
+                        .to_string()
+                };
+                if json {
+                    let rows: Vec<serde_json::Value> = shown
+                        .map(|group| {
+                            serde_json::json!({
+                                "name": group.name,
+                                "id": group.id,
+                                "scope": scope(group),
+                                "scopes": group.scopes,
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                    return Ok(());
+                }
+                for group in shown {
+                    println!("{:<50} {}", group.name, scope(group));
                 }
             }
-            CloudflareCommand::Templates { integration } => {
+            CloudflareCommand::Templates { integration, json } => {
                 let config = cloudflare_config(&integration)?;
                 let mut templates = cloudflare::builtin_templates();
                 templates.extend(config.templates.clone());
+                if json {
+                    let rows: Vec<serde_json::Value> = templates
+                        .iter()
+                        .map(|(name, template)| {
+                            let ttl = template.ttl.unwrap_or(config.ttl);
+                            serde_json::json!({
+                                "name": name,
+                                "builtin": !config.templates.contains_key(name),
+                                "permissions": template.permissions,
+                                "optional": template.optional,
+                                "ttl": format!("{ttl:#}"),
+                                "r2_buckets": template.r2_buckets,
+                                "zones": template.zones,
+                                "s3": template.s3,
+                                "ips": template.ips.as_ref().unwrap_or(&config.ips),
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                    return Ok(());
+                }
                 for (name, template) in templates {
                     let ttl = template.ttl.unwrap_or(config.ttl);
                     println!("{name} ({ttl:#}): {}", template.permissions.join(", "));
