@@ -32,7 +32,7 @@ impl App {
 fn needs_a_person(config: &Config, profile: &Profile) -> bool {
     match (config.integration(&profile.integration), &profile.target) {
         (Ok(Integration::AwsSso(c)), Target::AwsChained { label, account_id }) => c
-            .chained_role(label, account_id.as_deref())
+            .chained_role(label, account_id)
             .is_some_and(|role| role.mfa_serial.is_some()),
         (Ok(Integration::AwsIam(c)), Target::AwsIamRole { label, .. }) => {
             c.mfa_serial.is_some() && c.roles.get(label).is_some_and(|role| role.no_session)
@@ -112,7 +112,7 @@ mfa_serial = "arn:aws:iam::111111111111:mfa/me"
             integration: "acme".into(),
             target: Target::AwsChained {
                 label: label.into(),
-                account_id: None,
+                account_id: "222222222222".into(),
             },
         };
         assert!(!needs_a_person(&config, &chained("deploy")));
@@ -157,7 +157,7 @@ mfa_serial = "arn:aws:iam::111111111111:mfa/me"
                 "user",
                 Target::AwsIamRole {
                     label: label.into(),
-                    account_id: None,
+                    account_id: "222222222222".into(),
                 },
             )
         };
@@ -166,7 +166,7 @@ mfa_serial = "arn:aws:iam::111111111111:mfa/me"
                 "console",
                 Target::AwsLoginRole {
                     label: label.into(),
-                    account_id: None,
+                    account_id: "222222222222".into(),
                 },
             )
         };

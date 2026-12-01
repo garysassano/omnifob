@@ -148,7 +148,7 @@ pub(crate) fn export_aws_config(
             };
             let region = match &p.target {
                 omnifob_core::Target::AwsChained { label, account_id } => c
-                    .chained_role(label, account_id.as_deref())
+                    .chained_role(label, account_id)
                     .and_then(|r| r.region.clone())
                     .or_else(|| c.region.clone()),
                 // Always set: the destination partition's Region, which the

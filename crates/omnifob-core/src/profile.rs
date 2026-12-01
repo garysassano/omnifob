@@ -42,8 +42,7 @@ pub enum Target {
     AwsChained {
         label: String,
         /// The account of the assumed role, for searching by account ID.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        account_id: Option<String>,
+        account_id: String,
     },
     /// A role in another AWS partition, reached with a web identity token
     /// from an Identity Center role; details live in the integration's
@@ -65,15 +64,13 @@ pub enum Target {
     /// the `aws-login` integration's `roles` table under `label`.
     AwsLoginRole {
         label: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        account_id: Option<String>,
+        account_id: String,
     },
     /// A role assumed with an IAM user's session; details live in the
     /// integration's `roles` table under `label`.
     AwsIamRole {
         label: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        account_id: Option<String>,
+        account_id: String,
     },
     /// The signed-in Google account, working in a project.
     Gcp {
@@ -112,10 +109,10 @@ impl Target {
             }
             Target::AwsIamSession { account_id }
             | Target::AwsLogin { account_id }
-            | Target::AwsCrossPartition { account_id, .. } => Some(account_id),
-            Target::AwsChained { account_id, .. }
+            | Target::AwsCrossPartition { account_id, .. }
+            | Target::AwsChained { account_id, .. }
             | Target::AwsIamRole { account_id, .. }
-            | Target::AwsLoginRole { account_id, .. } => account_id.as_deref(),
+            | Target::AwsLoginRole { account_id, .. } => Some(account_id),
             Target::Gcp { project_id, .. } => Some(project_id),
             Target::Azure {
                 subscription_id, ..
@@ -448,7 +445,7 @@ mod tests {
                         "Deploy",
                         Target::AwsChained {
                             label: "deploy".into(),
-                            account_id: Some("777788889999".into()),
+                            account_id: "777788889999".into(),
                         },
                     ),
                 ],

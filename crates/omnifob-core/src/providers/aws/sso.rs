@@ -1191,7 +1191,7 @@ fn add_configured(
     for (label, role) in &config.chained {
         let target = Target::AwsChained {
             label: label.clone(),
-            account_id: role.account_id().map(str::to_string),
+            account_id: role.account_id().to_string(),
         };
         let profile = configured_profile(
             integration,
@@ -1257,7 +1257,7 @@ fn add_rules(
             }
             let target = Target::AwsChained {
                 label: label.clone(),
-                account_id: Some(account_id.clone()),
+                account_id: account_id.clone(),
             };
             let taken = |id: &str| profiles.iter().any(|p| p.id == id);
             let mut profile = Profile::new(integration, &segment, &rule.role_name, target.clone());
@@ -1333,7 +1333,7 @@ fn configured_profile(
 pub async fn chained_credentials(
     integration: &str,
     config: &AwsSsoConfig,
-    (label, account_id): (&str, Option<&str>),
+    (label, account_id): (&str, &str),
     profile_id: &str,
     ttl: Option<SignedDuration>,
 ) -> Result<Credentials> {
@@ -1451,7 +1451,7 @@ mod tests {
             .iter()
             .filter_map(|p| match &p.target {
                 Target::AwsChained { label, account_id } => {
-                    Some((p.id.as_str(), label.as_str(), account_id.as_deref()))
+                    Some((p.id.as_str(), label.as_str(), account_id.as_str()))
                 }
                 _ => None,
             })
@@ -1460,9 +1460,9 @@ mod tests {
             chained,
             [
                 // The account's own table wins over the rule.
-                ("acme/prod-root/root", "prod-root", Some("222222222222")),
-                ("acme/dev/root", "root", Some("111111111111")),
-                ("acme/stage-chained/root", "root", Some("333333333333")),
+                ("acme/prod-root/root", "prod-root", "222222222222"),
+                ("acme/dev/root", "root", "111111111111"),
+                ("acme/stage-chained/root", "root", "333333333333"),
             ]
         );
 
@@ -1520,7 +1520,7 @@ mod tests {
             crate::Integration::AwsSso(c) => c,
             _ => unreachable!(),
         };
-        assert_eq!(config.chained["prod"].account_id(), Some("222222222222"));
+        assert_eq!(config.chained["prod"].account_id(), "222222222222");
         let mut profiles = vec![role("shared", "111")];
         add_configured("acme", &config, &mut profiles).unwrap();
         let ids: Vec<_> = profiles.iter().map(|p| p.id.as_str()).collect();

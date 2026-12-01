@@ -140,7 +140,7 @@ pub async fn discover(integration: &str, config: &AwsIamConfig) -> Result<Vec<Pr
             role.role_name(),
             Target::AwsIamRole {
                 label: label.clone(),
-                account_id: role.account_id().map(str::to_string),
+                account_id: role.account_id().to_string(),
             },
         );
         // The config check catches this when `account` is set; without it
