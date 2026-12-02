@@ -92,6 +92,26 @@
       },
       "type": "object"
     },
+    "AzureCloud": {
+      "description": "The Microsoft Azure cloud environment an integration signs in to.",
+      "oneOf": [
+        {
+          "const": "public",
+          "description": "Azure Public Cloud (`login.microsoftonline.com`, `management.azure.com`).",
+          "type": "string"
+        },
+        {
+          "const": "us-gov",
+          "description": "Azure US Government (`login.microsoftonline.us`, `management.usgovcloudapi.net`).",
+          "type": "string"
+        },
+        {
+          "const": "china",
+          "description": "Azure China 21Vianet (`login.chinacloudapi.cn`, `management.chinacloudapi.cn`).",
+          "type": "string"
+        }
+      ]
+    },
     "Browser": {
       "description": "A browser, or one profile of a browser, that integrations open their\nsign-ins and consoles in, so that each integration's sessions stay where\nthey belong.",
       "oneOf": [
@@ -885,6 +905,23 @@
             "browser": {
               "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
               "type": "string"
+            },
+            "cloud": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/AzureCloud"
+                }
+              ],
+              "default": "public",
+              "description": "The Azure cloud: `public` (default), `us-gov` or `china`."
+            },
+            "exclude_tenants": {
+              "default": [],
+              "description": "Tenant IDs to skip during multi-tenant discovery (`tenant` unset).",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "subscriptions": {
               "description": "The subscriptions to offer (IDs); by default every one the account\ncan see, listed at `fob sync`.",

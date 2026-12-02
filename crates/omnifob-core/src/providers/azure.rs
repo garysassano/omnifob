@@ -26,37 +26,33 @@ use anyhow::{Context, anyhow, bail};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use crate::config::AzureConfig;
+use crate::config::{AzureCloud, AzureConfig};
 use crate::oauth::{Loopback, Pkce};
 use crate::{Credentials, Error, Profile, Result, Target, store};
 
 /// The Azure CLI's client (`AZURE_CLI_CLIENT_ID` in `auth/constants.py`).
 pub const CLIENT_ID: &str = "04b07795-8ddb-461a-bbee-02f9e1bf7b46";
 
-/// Resource Manager, as `az` asks for it (the double slash is right: the
-/// resource is `https://management.core.windows.net/`).
-const SCOPE: &str = "https://management.core.windows.net//.default offline_access openid profile";
-
 const ARM_API_VERSION: &str = "2022-12-01";
 
-fn login_host() -> String {
+fn login_host(cloud: AzureCloud) -> String {
     crate::Context::current()
         .endpoints()
         .azure
         .clone()
-        .unwrap_or_else(|| "https://login.microsoftonline.com".to_string())
+        .unwrap_or_else(|| cloud.login_host().to_string())
 }
 
-fn arm_host() -> String {
+fn arm_host(cloud: AzureCloud) -> String {
     crate::Context::current()
         .endpoints()
         .azure
         .clone()
-        .unwrap_or_else(|| "https://management.azure.com".to_string())
+        .unwrap_or_else(|| cloud.arm_host().to_string())
 }
 
-fn authority(tenant: &str) -> String {
-    format!("{}/{tenant}/oauth2/v2.0", login_host())
+fn authority(cloud: AzureCloud, tenant: &str) -> String {
+    format!("{}/{tenant}/oauth2/v2.0", login_host(cloud))
 }
 
 fn token_key(integration: &str) -> String {
@@ -77,6 +73,9 @@ pub fn keys(integration: &str) -> Vec<String> {
 /// gets the tokens once the person approves.
 #[derive(Clone, Serialize, Deserialize)]
 struct PendingDevice {
+    /// The cloud the sign-in started against.
+    #[serde(default)]
+    cloud: AzureCloud,
     /// The authority's tenant the sign-in started with.
     tenant: String,
     device_code: String,
@@ -95,6 +94,9 @@ struct Stored {
     /// The configured `tenant` signed in with; `None` for `organizations`.
     #[serde(default)]
     tenant: Option<String>,
+    /// The configured Azure cloud signed in against.
+    #[serde(default)]
+    cloud: AzureCloud,
 }
 
 #[derive(Deserialize)]
@@ -161,11 +163,12 @@ enum Exchange {
 pub struct Unavailable(String);
 
 async fn exchange(
+    cloud: AzureCloud,
     tenant: &str,
     form: &[(&str, &str)],
     client_session: Option<&str>,
 ) -> anyhow::Result<Exchange> {
-    let mut request = crate::http::client().post(format!("{}/token", authority(tenant)));
+    let mut request = crate::http::client().post(format!("{}/token", authority(cloud, tenant)));
     if let Some(session) = client_session {
         request = request.query(&[("client_session", session)]);
     }
@@ -223,9 +226,9 @@ pub async fn login(
 ) -> anyhow::Result<String> {
     let tenant = config.tenant.as_deref().unwrap_or("organizations");
     let response = if browser_here {
-        browser_sign_in(tenant, show).await?
+        browser_sign_in(config.cloud, tenant, show).await?
     } else {
-        let (pending, user_code, url) = start_device(tenant).await?;
+        let (pending, user_code, url) = start_device(config.cloud, tenant).await?;
         show(SignInPrompt {
             url: &url,
             user_code: Some(&user_code),
@@ -250,7 +253,7 @@ pub async fn start_device_login(
     config: &AzureConfig,
 ) -> anyhow::Result<DeviceStart> {
     let tenant = config.tenant.as_deref().unwrap_or("organizations");
-    let (pending, user_code, url) = start_device(tenant).await?;
+    let (pending, user_code, url) = start_device(config.cloud, tenant).await?;
     store::set(&pending_key(integration), &pending)?;
     Ok(DeviceStart {
         url,
@@ -286,10 +289,12 @@ pub async fn finish_device_login(
             "no device sign-in was started for '{integration}'; run `fob login {integration} --start` first"
         );
     };
-    if pending.tenant != config.tenant.as_deref().unwrap_or("organizations") {
+    if pending.cloud != config.cloud
+        || pending.tenant != config.tenant.as_deref().unwrap_or("organizations")
+    {
         store::delete(&key)?;
         bail!(
-            "the sign-in started for '{integration}' was for another tenant; run `fob login {integration} --start` again"
+            "the sign-in started for '{integration}' was for another cloud or tenant; run `fob login {integration} --start` again"
         );
     }
     if pending.expires_at <= jiff::Timestamp::now() {
@@ -326,6 +331,7 @@ async fn keep_sign_in(
         username: username.clone(),
         tenant_id: claims.tid,
         tenant: config.tenant.clone(),
+        cloud: config.cloud,
     };
     // Not while a token is being fetched, which would write back the
     // sign-in it read.
@@ -335,6 +341,7 @@ async fn keep_sign_in(
 }
 
 async fn browser_sign_in(
+    cloud: AzureCloud,
     tenant: &str,
     show: impl FnOnce(SignInPrompt),
 ) -> anyhow::Result<TokenResponse> {
@@ -346,12 +353,13 @@ async fn browser_sign_in(
         challenge,
         state,
     } = Pkce::new()?;
-    let mut url = reqwest::Url::parse(&format!("{}/authorize", authority(tenant)))?;
+    let scope = cloud.management_scope();
+    let mut url = reqwest::Url::parse(&format!("{}/authorize", authority(cloud, tenant)))?;
     url.query_pairs_mut()
         .append_pair("client_id", CLIENT_ID)
         .append_pair("response_type", "code")
         .append_pair("redirect_uri", &redirect_uri)
-        .append_pair("scope", SCOPE)
+        .append_pair("scope", scope)
         .append_pair("state", &state)
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "S256")
@@ -362,6 +370,7 @@ async fn browser_sign_in(
     });
     let code = loopback.code("/", &state, "Azure").await?;
     match exchange(
+        cloud,
         tenant,
         &[
             ("client_id", CLIENT_ID),
@@ -369,7 +378,7 @@ async fn browser_sign_in(
             ("code", &code),
             ("redirect_uri", &redirect_uri),
             ("code_verifier", &verifier),
-            ("scope", SCOPE),
+            ("scope", scope),
         ],
         None,
     )
@@ -381,7 +390,10 @@ async fn browser_sign_in(
 }
 
 /// Starts the device flow: what polling needs, the code and where to enter it.
-async fn start_device(tenant: &str) -> anyhow::Result<(PendingDevice, String, String)> {
+async fn start_device(
+    cloud: AzureCloud,
+    tenant: &str,
+) -> anyhow::Result<(PendingDevice, String, String)> {
     #[derive(Deserialize)]
     struct DeviceCode {
         device_code: String,
@@ -392,8 +404,11 @@ async fn start_device(tenant: &str) -> anyhow::Result<(PendingDevice, String, St
         interval: Option<u64>,
     }
     let response = crate::http::client()
-        .post(format!("{}/devicecode", authority(tenant)))
-        .form(&[("client_id", CLIENT_ID), ("scope", SCOPE)])
+        .post(format!("{}/devicecode", authority(cloud, tenant)))
+        .form(&[
+            ("client_id", CLIENT_ID),
+            ("scope", cloud.management_scope()),
+        ])
         .send()
         .await?;
     if !response.status().is_success() {
@@ -410,6 +425,7 @@ async fn start_device(tenant: &str) -> anyhow::Result<(PendingDevice, String, St
         .saturating_add(jiff::SignedDuration::from_secs(device.expires_in as i64))
         .unwrap_or(jiff::Timestamp::MAX);
     let pending = PendingDevice {
+        cloud,
         tenant: tenant.to_string(),
         device_code: device.device_code,
         // At least a second, so a `0` cannot make polling spin.
@@ -425,6 +441,7 @@ async fn poll_device(pending: &PendingDevice) -> anyhow::Result<TokenResponse> {
     loop {
         tokio::time::sleep(interval).await;
         let polled = exchange(
+            pending.cloud,
             &pending.tenant,
             &[
                 ("client_id", CLIENT_ID),
@@ -469,8 +486,12 @@ fn drop_if_current(integration: &str, refresh_token: &str) {
 }
 
 /// A Resource Manager token for `tenant`; see [`scope_token`].
-async fn arm_token(integration: &str, tenant: &str) -> Result<(String, Timestamp)> {
-    scope_token(integration, tenant, SCOPE).await
+async fn arm_token(
+    integration: &str,
+    cloud: AzureCloud,
+    tenant: &str,
+) -> Result<(String, Timestamp)> {
+    scope_token(integration, tenant, cloud.management_scope()).await
 }
 
 /// The scope that asks Entra ID for a token for `resource`, as the Azure
@@ -525,7 +546,7 @@ async fn scope_token(integration: &str, tenant: &str, scope: &str) -> Result<(St
     if let Some(session) = &session {
         form.push(("client_session", session));
     }
-    let response = match exchange(tenant, &form, session.as_deref()).await? {
+    let response = match exchange(stored.cloud, tenant, &form, session.as_deref()).await? {
         Exchange::Ok(r) => r,
         Exchange::Refused(e)
             if (e.error == "invalid_grant" && tenant == stored.tenant_id)
@@ -569,19 +590,23 @@ pub fn is_signed_in(integration: &str) -> anyhow::Result<bool> {
 pub fn session_matches(integration: &str, config: &AzureConfig) -> anyhow::Result<bool> {
     Ok(
         store::get::<Stored>(&token_key(integration))?.is_some_and(|s| {
-            s.tenant == config.tenant || config.tenant.as_deref() == Some(s.tenant_id.as_str())
+            s.cloud == config.cloud
+                && (s.tenant == config.tenant
+                    || config.tenant.as_deref() == Some(s.tenant_id.as_str()))
         }),
     )
 }
 
-/// Fails with a needed login when the stored sign-in is for another tenant
-/// than `tenant` names now, so an edited config does not keep working
-/// against the old tenant.
+/// Fails with a needed login when the stored sign-in is for another cloud or
+/// tenant than the config names now, so an edited config does not keep working
+/// against the old one.
 fn same_tenant(integration: &str, config: &AzureConfig) -> Result<()> {
     if is_signed_in(integration)? && !session_matches(integration, config)? {
         return Err(Error::needs_login(
             integration,
-            format!("the sign-in of '{integration}' is for another tenant than its config names"),
+            format!(
+                "the sign-in of '{integration}' is for another cloud or tenant than its config names"
+            ),
         ));
     }
     Ok(())
@@ -601,13 +626,14 @@ pub fn logout(integration: &str) -> anyhow::Result<bool> {
 pub async fn check(integration: &str, config: &AzureConfig) -> Result<String> {
     same_tenant(integration, config)?;
     let stored = stored(integration)?;
-    arm_token(integration, &stored.tenant_id).await?;
+    arm_token(integration, config.cloud, &stored.tenant_id).await?;
     Ok(format!("signed in as {}", stored.username))
 }
 
 /// GETs every page of a Resource Manager list, all with one client.
 async fn arm_list<T: serde::de::DeserializeOwned>(
     http: &reqwest::Client,
+    cloud: AzureCloud,
     token: &str,
     path: &str,
 ) -> anyhow::Result<Vec<T>> {
@@ -619,11 +645,9 @@ async fn arm_list<T: serde::de::DeserializeOwned>(
         #[serde(default)]
         next_link: Option<String>,
     }
+    let host = arm_host(cloud);
     let mut items = Vec::new();
-    let mut next = Some(format!(
-        "{}{path}?api-version={ARM_API_VERSION}",
-        arm_host()
-    ));
+    let mut next = Some(format!("{host}{path}?api-version={ARM_API_VERSION}"));
     while let Some(url) = next {
         let response = http.get(&url).bearer_auth(token).send().await?;
         let status = response.status();
@@ -642,7 +666,7 @@ async fn arm_list<T: serde::de::DeserializeOwned>(
         let page: Page<T> = response.json().await?;
         items.extend(page.value);
         next = match page.next_link.filter(|l| !l.is_empty()) {
-            Some(link) => Some(same_origin(&link, &arm_host())?),
+            Some(link) => Some(same_origin(&link, &host)?),
             None => None,
         };
     }
@@ -696,8 +720,9 @@ struct Subscription {
 pub async fn discover(integration: &str, config: &AzureConfig) -> Result<Vec<Profile>> {
     same_tenant(integration, config)?;
     let stored = stored(integration)?;
+    let cloud = config.cloud;
     let http = crate::http::client();
-    let (home_token, _) = arm_token(integration, &stored.tenant_id).await?;
+    let (home_token, _) = arm_token(integration, cloud, &stored.tenant_id).await?;
     let tenants: Vec<String> = if config.tenant.is_some() {
         vec![stored.tenant_id.clone()]
     } else {
@@ -706,10 +731,16 @@ pub async fn discover(integration: &str, config: &AzureConfig) -> Result<Vec<Pro
         struct Tenant {
             tenant_id: String,
         }
-        arm_list::<Tenant>(&http, &home_token, "/tenants")
+        arm_list::<Tenant>(&http, cloud, &home_token, "/tenants")
             .await?
             .into_iter()
             .map(|t| t.tenant_id)
+            .filter(|id| {
+                !config
+                    .exclude_tenants
+                    .iter()
+                    .any(|excluded| excluded.eq_ignore_ascii_case(id))
+            })
             .collect()
     };
 
@@ -724,7 +755,7 @@ pub async fn discover(integration: &str, config: &AzureConfig) -> Result<Vec<Pro
                 home_token.clone()
             } else {
                 let _turn = exchanges.lock().await;
-                match arm_token(integration, tenant).await {
+                match arm_token(integration, cloud, tenant).await {
                     Ok((token, _)) => token,
                     Err(e @ Error::NeedsLogin { .. }) => return Err(e),
                     Err(e) => {
@@ -733,7 +764,7 @@ pub async fn discover(integration: &str, config: &AzureConfig) -> Result<Vec<Pro
                     }
                 }
             };
-            match arm_list::<Subscription>(http, &token, "/subscriptions").await {
+            match arm_list::<Subscription>(http, cloud, &token, "/subscriptions").await {
                 Ok(subs) => Ok(subs),
                 Err(e) if home => Err(e.into()),
                 Err(e) => {
@@ -787,10 +818,12 @@ pub async fn discover(integration: &str, config: &AzureConfig) -> Result<Vec<Pro
 /// Azure's tools read.
 pub async fn credentials(
     integration: &str,
+    config: &AzureConfig,
     subscription_id: &str,
     tenant_id: &str,
 ) -> Result<Credentials> {
-    let (token, expires_at) = arm_token(integration, tenant_id).await?;
+    same_tenant(integration, config)?;
+    let (token, expires_at) = arm_token(integration, config.cloud, tenant_id).await?;
     let mut creds = Credentials {
         expires_at: Some(expires_at),
         ..Credentials::default()
@@ -804,11 +837,16 @@ pub async fn credentials(
     ] {
         creds.env.insert(name.to_string(), value.to_string());
     }
+    if let Some(arm_env) = config.cloud.arm_environment() {
+        creds
+            .env
+            .insert("ARM_ENVIRONMENT".to_string(), arm_env.to_string());
+    }
     Ok(creds)
 }
 
 /// Proves a profile's token reads its subscription.
-pub async fn check_subscription(creds: &Credentials) -> Result<String> {
+pub async fn check_subscription(config: &AzureConfig, creds: &Credentials) -> Result<String> {
     let token = creds
         .env
         .get("AZURE_ACCESS_TOKEN")
@@ -820,7 +858,7 @@ pub async fn check_subscription(creds: &Credentials) -> Result<String> {
     let response = crate::http::client()
         .get(format!(
             "{}/subscriptions/{id}?api-version={ARM_API_VERSION}",
-            arm_host()
+            arm_host(config.cloud)
         ))
         .bearer_auth(token)
         .send()
@@ -834,9 +872,10 @@ pub async fn check_subscription(creds: &Credentials) -> Result<String> {
 }
 
 /// The portal, on the subscription, in its tenant.
-pub fn console_url(subscription_id: &str, tenant_id: &str) -> String {
+pub fn console_url(cloud: AzureCloud, subscription_id: &str, tenant_id: &str) -> String {
     format!(
-        "https://portal.azure.com/#@{tenant_id}/resource/subscriptions/{subscription_id}/overview"
+        "{}/#@{tenant_id}/resource/subscriptions/{subscription_id}/overview",
+        cloud.portal_host()
     )
 }
 
