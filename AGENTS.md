@@ -15,7 +15,9 @@ PR titles, and so the commits on `main`, follow [Conventional Commits](https://w
 
 Issues use three labels besides GitHub's defaults: `tracking` for checklists and watch lists that stay open across PRs, `upstream` for work waiting on a provider or platform change, and `needs-live-test` for checks against real accounts.
 
-Before pushing, run `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test` and `cargo deny --locked check`. Format Markdown and YAML with `biome format --write`, then run `biome check .` and `shellcheck docs/tools/refresh.sh`, as CI does.
+Before pushing, run `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo deny --locked check`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` and (on a clean tree) `cargo package --workspace --locked --no-verify`. Format Markdown and YAML with `biome format --write`, then run `biome check .` and `shellcheck docs/tools/refresh.sh`, as CI does.
+
+Workflows name actions by major version (`actions/checkout@v7`), and `.github/workflows/actions.lock` pins each to a commit, transitive actions included. After changing a `uses:`, run `gh actions-lock --no-narrow` and commit the lockfile; `gh actions-lock --no-narrow --relock` takes new releases. CI checks the lockfile on every pull request.
 
 ## Documentation
 
