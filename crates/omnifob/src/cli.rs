@@ -378,6 +378,9 @@ pub(crate) enum Command {
     /// Cloudflare helpers
     #[command(subcommand, visible_alias = "cf")]
     Cloudflare(CloudflareCommand),
+    /// Manage the encrypted-file vault (`OMNIFOB_KEYRING=encrypted-file`)
+    #[command(subcommand)]
+    Vault(VaultCommand),
     /// Run gh as the GitHub account of the repository it acts on: the owner
     /// of a repository the command names (-R, GH_REPO, a URL), else the
     /// account git uses here; `gh auth` only for status and help
@@ -408,6 +411,14 @@ pub(crate) enum Command {
     /// Get replacement credentials for a profile (started by fob in the background)
     #[command(hide = true)]
     Renew { profile: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum VaultCommand {
+    /// Clear the vault's cached derived key from the kernel keyring without rebooting
+    Lock,
+    /// Re-key the vault with a new passphrase and the current iteration count without signing in again
+    Passwd,
 }
 
 /// Picks a profile by its account and role instead of words of its id, so

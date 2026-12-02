@@ -516,6 +516,18 @@ impl Context {
         &self.0.vault
     }
 
+    /// Directory of the active `encrypted-file` vault, or `None` when another
+    /// keychain store is configured.
+    pub fn vault_dir(&self) -> anyhow::Result<Option<PathBuf>> {
+        match &self.0.keychain {
+            Keychain::Named(name) => match name.strip_prefix(crate::store::vault::NAME) {
+                Some(rest) => Ok(Some(crate::store::vault::dir(rest, self.state_dir())?)),
+                None => Ok(None),
+            },
+            _ => Ok(None),
+        }
+    }
+
     /// The keychain, chosen on first use.
     pub(crate) fn store(&self) -> anyhow::Result<&store::Selected> {
         if let Some(selected) = self.0.store.get() {

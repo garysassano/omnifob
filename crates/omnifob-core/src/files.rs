@@ -35,6 +35,33 @@ pub fn encode_key_filename(key: &str) -> String {
     name
 }
 
+/// Inverse of [`encode_key_filename`].
+pub fn decode_key_filename(encoded: &str) -> anyhow::Result<String> {
+    if encoded == "%" {
+        return Ok(String::new());
+    }
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let Some(hex) = encoded.get(i + 1..i + 3) else {
+                anyhow::bail!("malformed percent-encoding in key filename '{encoded}'");
+            };
+            let b = u8::from_str_radix(hex, 16).map_err(|_| {
+                anyhow::anyhow!("malformed percent-encoding in key filename '{encoded}'")
+            })?;
+            out.push(b);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out)
+        .map_err(|e| anyhow::anyhow!("key filename '{encoded}' is not UTF-8: {e}"))
+}
+
 /// Whether Windows reserves `stem` (a name up to its first `.`, ignoring
 /// case) for a device, also with an extension after it.
 fn is_windows_device_name(stem: &str) -> bool {
