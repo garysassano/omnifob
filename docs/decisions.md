@@ -122,6 +122,8 @@ Unikraft Cloud has two CLIs. `kraft` (KraftKit) builds unikernels and has a `kra
 
 ## 2026-11-15: CI runs the OS matrix on the top of a stack, checks the minimum Rust, and runs cargo deny
 
+> Updated on 2026-12-02: weekly Dependabot PRs were removed ([Dependabot alerts without automated PRs](#2026-12-02-dependabot-alerts-without-automated-prs)).
+
 The Linux, macOS and Windows jobs (`check`, and `msrv` below) run on every push to `main` and on every pull request that is not part of a stack. In a stack of pull requests they run only on the top PR: its tree contains every layer below it, so a pass there covers the whole stack, and running the matrix on each layer would repeat the same builds once per layer on every rebase. The stack is merged once the top PR passes, and the push to `main` runs the matrix again on what was merged. A job-level `if` is enough because `main` has no required status checks, so a skipped job blocks nothing.
 
 `rust-version` in the workspace `Cargo.toml` is a promise, so `msrv` installs exactly that toolchain, read from the manifest, and runs `cargo check --all-targets` on all three systems, since much of the code is behind platform `cfg`s. It runs no clippy or tests, because lints differ between compiler versions. The AWS SDK crates currently set the floor at 1.94.1.
@@ -651,3 +653,7 @@ The 2026-11-25 entry kept `fob console` asking in a mapped directory, since a co
 ## 2026-12-02: OAuth app tokens renew when the app expires them
 
 Since August 2026 an OAuth app can give eight-hour user tokens with rotating six-month refresh tokens, and new apps do by default ("Expire user access tokens"). fob kept only the access token, so a sign-in through such an app ended after eight hours with a warning to untick the box. It now keeps the refresh token the device flow returns and renews the token as it renews a GitHub App's: under the integration's lock, storing the rotated pair at once, keeping a still-valid token on a transient failure, and ending the sign-in when GitHub refuses the refresh token. The request carries the client ID alone, since GitHub documents `client_secret` as required unless the token came from the device flow; fob never holds an OAuth app's secret. The registration steps still say to untick the box until a live sign-in confirms the renewal ([#127](https://github.com/garysassano/omnifob/issues/127)); then the default can become expiring tokens, which leak for eight hours rather than forever.
+
+## 2026-12-02: Dependabot alerts without automated PRs
+
+Weekly Dependabot version-update PRs for Cargo and GitHub Actions ran the full Linux, macOS and Windows CI matrix and piled up rebases for little gain. `.github/dependabot.yml` is removed and Dependabot security updates stay off, while Dependabot vulnerability alerts stay on alongside `cargo deny --locked check`. Dependencies and Actions are updated deliberately before releases or when an alert fires.
