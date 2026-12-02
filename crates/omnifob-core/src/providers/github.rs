@@ -167,7 +167,7 @@ pub fn client_id(config: &GitHubConfig) -> Option<&str> {
 pub const NEW_OAUTH_APP_URL: &str = "https://github.com/settings/applications/new";
 
 /// What to enter in [`NEW_OAUTH_APP_URL`]'s form for account `username`.
-/// GitHub shows an app's name and owner ("omnifob by <username>") when
+/// GitHub shows an app's name and owner (`omnifob by <username>`) when
 /// someone approves it, and organisations list the apps their members use,
 /// so the name says what the program is, for an organisation deciding
 /// whether to approve it, and the homepage is the account's own profile, so
