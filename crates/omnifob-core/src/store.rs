@@ -195,7 +195,11 @@ fn entry(store: &Selected, key: &str) -> anyhow::Result<Entry> {
         .with_context(|| format!("opening keychain entry '{key}'"))
 }
 
-/// Reads a value; `None` when nothing is stored under `key`.
+/// Reads a value; `None` when nothing is stored under `key`, or when what is
+/// stored does not decode: an entry an older release wrote in a shape this one
+/// no longer reads (0.x drops such migrations) asks for that sign-in again,
+/// rather than failing every command that reads it, and the next sign-in
+/// replaces it.
 pub fn get<T: DeserializeOwned>(key: &str) -> anyhow::Result<Option<T>> {
     let cx = Context::current();
     let store = cx.store()?;
@@ -219,9 +223,21 @@ pub fn get<T: DeserializeOwned>(key: &str) -> anyhow::Result<Option<T>> {
         },
         Err(e) => return Err(e).with_context(|| format!("reading keychain entry '{key}'")),
     };
-    serde_json::from_str(&json)
-        .map(Some)
-        .with_context(|| format!("keychain entry '{key}' is not valid"))
+    match serde_json::from_str(&json) {
+        Ok(value) => Ok(Some(value)),
+        Err(e) => {
+            // Once per key and process: a command may read an entry twice.
+            static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+            if !warned.iter().any(|k| k == key) {
+                warned.push(key.to_string());
+                tracing::warn!(
+                    "ignoring keychain entry '{key}', which this omnifob cannot read ({e}); sign in again to replace it"
+                );
+            }
+            Ok(None)
+        }
+    }
 }
 
 pub fn set<T: Serialize>(key: &str, value: &T) -> anyhow::Result<()> {
@@ -864,6 +880,33 @@ mod tests {
             super::lock_file_name("credentials-a/b_c/d"),
             super::lock_file_name("credentials-a/b/c_d")
         );
+    }
+
+    /// An entry an older release wrote in another shape reads as absent, so
+    /// the sign-in is asked for again instead of every command failing.
+    #[test]
+    fn an_entry_that_does_not_decode_reads_as_absent() {
+        #[derive(serde::Deserialize)]
+        struct Now {
+            #[allow(dead_code)]
+            client_id: String,
+        }
+        let cx = crate::Context::builder()
+            .keychain(super::Keychain::Memory)
+            .build();
+        let _entered = cx.enter();
+        super::set(
+            "cloudflare/cf/oauth",
+            &serde_json::json!({ "refresh_token": "r" }),
+        )
+        .unwrap();
+        assert!(super::get::<Now>("cloudflare/cf/oauth").unwrap().is_none());
+        super::set(
+            "cloudflare/cf/oauth",
+            &serde_json::json!({ "client_id": "c" }),
+        )
+        .unwrap();
+        assert!(super::get::<Now>("cloudflare/cf/oauth").unwrap().is_some());
     }
 
     #[test]
