@@ -967,15 +967,22 @@ async fn failures_carry_a_code_for_agents_and_scripts() {
     assert_eq!(error["two_step"], true, "{error}");
     assert_eq!(error["start"], "fob login acme --start --json", "{error}");
     assert_eq!(error["wait"], "fob login acme --wait", "{error}");
-    let (stdout, _) = texts(&fob.run(&["check", "--json"]));
+    let check_out = fob.run(&["check", "--json"]);
+    assert_eq!(check_out.status.code(), Some(3));
+    let (stdout, _) = texts(&check_out);
     let rows: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(rows[0]["code"], "login_required", "{rows}");
     assert_eq!(rows[0]["two_step"], true, "{rows}");
+    // Non-exec commands requiring login exit with status 3.
+    let creds_out = fob.run(&["creds", "acme/dev/Admin"]);
+    assert_eq!(creds_out.status.code(), Some(3));
     // A token only the user can paste cannot.
     let mut config = portal_config("acme");
     config.push_str("\n[integrations.tok]\ntype = \"token\"\npreset = \"hetzner\"\n");
     fob.write_config(&config);
-    let (stdout, _) = texts(&fob.run(&["check", "--integration", "tok", "--json"]));
+    let tok_check = fob.run(&["check", "--integration", "tok", "--json"]);
+    assert_eq!(tok_check.status.code(), Some(3));
+    let (stdout, _) = texts(&tok_check);
     let rows: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(rows[0]["code"], "login_required", "{rows}");
     assert_eq!(rows[0]["two_step"], false, "{rows}");

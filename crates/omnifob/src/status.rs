@@ -66,7 +66,7 @@ impl App {
                 results.push((name.to_string(), false, result.map_err(Failure::from)));
             }
         }
-        let failed = results.iter().any(|(_, _, r)| r.is_err());
+        let exit = check_exit_code(results.iter().filter_map(|(_, _, r)| r.as_ref().err()));
         match output {
             Output::Quiet => {}
             Output::Text => {
@@ -93,11 +93,7 @@ impl App {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
             }
         }
-        Ok(if failed {
-            ExitCode::FAILURE
-        } else {
-            ExitCode::SUCCESS
-        })
+        Ok(exit)
     }
 
     /// What is configured and whether each sign-in is stored; with `check`,
@@ -151,12 +147,10 @@ impl App {
             });
         }
         let skills = crate::skill::installed();
-        let failed = rows.iter().any(|row| matches!(row.checked, Some(Err(_))));
-        let code = if failed {
-            ExitCode::FAILURE
-        } else {
-            ExitCode::SUCCESS
-        };
+        let code = check_exit_code(
+            rows.iter()
+                .filter_map(|row| row.checked.as_ref().and_then(|r| r.as_ref().err())),
+        );
         if json {
             let integrations: Vec<serde_json::Value> = rows
                 .iter()
@@ -261,6 +255,27 @@ impl App {
             );
         }
         Ok(code)
+    }
+}
+
+/// Exit status for `fob check` and `fob status --check`: 0 when every check
+/// passed, 3 (`EXIT_LOGIN_REQUIRED`) when every failure needs `fob login`, and
+/// 1 otherwise.
+fn check_exit_code<'a>(failures: impl Iterator<Item = &'a Failure>) -> ExitCode {
+    let mut any = false;
+    let mut all_login = true;
+    for failure in failures {
+        any = true;
+        if failure.code != omnifob_core::Code::LoginRequired {
+            all_login = false;
+        }
+    }
+    if !any {
+        ExitCode::SUCCESS
+    } else if all_login {
+        ExitCode::from(crate::EXIT_LOGIN_REQUIRED)
+    } else {
+        ExitCode::FAILURE
     }
 }
 
