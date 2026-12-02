@@ -145,18 +145,21 @@ impl Client {
         let mut renewed = false;
         let (status, text) = loop {
             let token = self.token();
-            let mut request = self
-                .http
-                .request(method.clone(), format!("{}{path}", self.base))
-                .bearer_auth(&token)
-                .query(query);
-            if let Some(body) = body {
-                request = request.json(body);
-            }
-            let response = request
-                .send()
-                .await
-                .with_context(|| format!("{method} {path}"))?;
+            let url = format!("{}{path}", self.base);
+            let retry_500 = method != Method::POST;
+            let response = crate::http::send_with_retry(retry_500, || {
+                let mut request = self
+                    .http
+                    .request(method.clone(), &url)
+                    .bearer_auth(&token)
+                    .query(query);
+                if let Some(body) = body {
+                    request = request.json(body);
+                }
+                request
+            })
+            .await
+            .with_context(|| format!("{method} {path}"))?;
             let status = response.status();
             let text = response.text().await?;
             if !renewed

@@ -168,11 +168,16 @@ async fn exchange(
     form: &[(&str, &str)],
     client_session: Option<&str>,
 ) -> anyhow::Result<Exchange> {
-    let mut request = crate::http::client().post(format!("{}/token", authority(cloud, tenant)));
-    if let Some(session) = client_session {
-        request = request.query(&[("client_session", session)]);
-    }
-    let response = request.form(form).send().await?;
+    let url = format!("{}/token", authority(cloud, tenant));
+    let http = crate::http::client();
+    let response = crate::http::send_with_retry(false, || {
+        let mut request = http.post(&url);
+        if let Some(session) = client_session {
+            request = request.query(&[("client_session", session)]);
+        }
+        request.form(form)
+    })
+    .await?;
     let status = response.status();
     let text = response.text().await?;
     if status.is_success() {
@@ -649,7 +654,8 @@ async fn arm_list<T: serde::de::DeserializeOwned>(
     let mut items = Vec::new();
     let mut next = Some(format!("{host}{path}?api-version={ARM_API_VERSION}"));
     while let Some(url) = next {
-        let response = http.get(&url).bearer_auth(token).send().await?;
+        let response =
+            crate::http::send_with_retry(true, || http.get(&url).bearer_auth(token)).await?;
         let status = response.status();
         if !status.is_success() {
             bail!(
@@ -855,13 +861,12 @@ pub async fn check_subscription(config: &AzureConfig, creds: &Credentials) -> Re
         .env
         .get("AZURE_SUBSCRIPTION_ID")
         .context("no subscription in the credentials")?;
-    let response = crate::http::client()
-        .get(format!(
-            "{}/subscriptions/{id}?api-version={ARM_API_VERSION}",
-            arm_host(config.cloud)
-        ))
-        .bearer_auth(token)
-        .send()
+    let http = crate::http::client();
+    let url = format!(
+        "{}/subscriptions/{id}?api-version={ARM_API_VERSION}",
+        arm_host(config.cloud)
+    );
+    let response = crate::http::send_with_retry(true, || http.get(&url).bearer_auth(token))
         .await
         .map_err(anyhow::Error::from)?;
     if !response.status().is_success() {
