@@ -47,6 +47,12 @@ use crate::import_export::{
 use crate::logging::log_subscriber;
 use crate::shell::Shell;
 
+/// Exit status returned by non-`exec` commands when sign-in is required
+/// (`Code::LoginRequired`), so scripts can distinguish it from general errors
+/// (exit 1) without parsing stderr. `fob exec` keeps exit 125 per `env`'s
+/// convention so child exit codes 1..=124 remain unambiguous.
+pub(crate) const EXIT_LOGIN_REQUIRED: u8 = 3;
+
 /// The variables by which fob recognises a coding agent, for the end-to-end
 /// tests, which clear them so they run alike under an agent.
 #[doc(hidden)]
@@ -97,12 +103,9 @@ pub fn main() -> ExitCode {
         .build()
         .expect("starting the async runtime");
     // `fob exec` fails with 125 whatever went wrong before the command ran,
-    // a config that does not load included, as `env` does.
-    let failed = if matches!(cli.command, Command::Exec { .. }) {
-        ExitCode::from(exec::FOB_FAILED)
-    } else {
-        ExitCode::FAILURE
-    };
+    // a config that does not load included, as `env` does. Other commands
+    // return 3 when sign-in is required (`Code::LoginRequired`), else 1.
+    let is_exec = matches!(cli.command, Command::Exec { .. });
     match runtime.block_on(run(cli)) {
         Ok(code) => {
             #[cfg(windows)]
@@ -113,7 +116,13 @@ pub fn main() -> ExitCode {
         }
         Err(e) => {
             report(&e);
-            failed
+            if is_exec {
+                ExitCode::from(exec::FOB_FAILED)
+            } else if classify(&e).0 == omnifob_core::Code::LoginRequired {
+                ExitCode::from(EXIT_LOGIN_REQUIRED)
+            } else {
+                ExitCode::FAILURE
+            }
         }
     }
 }
