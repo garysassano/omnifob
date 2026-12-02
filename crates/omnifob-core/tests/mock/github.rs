@@ -928,3 +928,118 @@ async fn app_manifest_conversion_requires_matching_owner() {
         assert!(!github::app::has_app("me").unwrap(), "{err:#}");
     }
 }
+
+/// An OAuth app with "Expire user access tokens" gives the device flow an
+/// eight-hour token and a refresh token; once due, the token renews with
+/// the client ID alone, never a client secret, and the rotated refresh
+/// token replaces the spent one. A refused refresh asks for a new sign-in.
+#[tokio::test]
+async fn an_expiring_oauth_app_token_renews_without_a_client_secret() {
+    use wiremock::matchers::body_string_contains;
+    let (_scratch, server) = setup_web().await;
+    Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "device_code": "dev-1",
+            "user_code": "ABCD-1234",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1
+        })))
+        .mount(&server)
+        .await;
+    // A minute left: due for renewal at once.
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("device_code=dev-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ghu_first",
+            "expires_in": 60,
+            "refresh_token": "ghr_first",
+            "refresh_token_expires_in": 15897600,
+            "token_type": "bearer",
+            "scope": ""
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .and(body_string_contains("refresh_token=ghr_first"))
+        .and(body_string_contains("client_id=app-1"))
+        .respond_with(|r: &wiremock::Request| {
+            let body = String::from_utf8_lossy(&r.body);
+            assert!(!body.contains("client_secret"), "{body}");
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "ghu_second",
+                "expires_in": 28800,
+                "refresh_token": "ghr_second",
+                "refresh_token_expires_in": 15897600,
+                "token_type": "bearer"
+            }))
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    user(&server, "ghu_first", "octocat", Some("")).await;
+    let gh = config_with_app("app-1");
+    github::device_login("gh", &gh, |_| {}).await.unwrap();
+    let (ends, renews) = github::sign_in_ends("gh").unwrap().unwrap();
+    assert!(renews, "a refresh token renews the sign-in");
+    assert!(ends > jiff::Timestamp::now() + jiff::SignedDuration::from_hours(24 * 150));
+
+    assert_eq!(
+        github::credentials("gh", &gh).await.unwrap().env["GH_TOKEN"],
+        "ghu_second"
+    );
+    // Not due any more, so no second renewal.
+    assert_eq!(
+        github::credentials("gh", &gh).await.unwrap().env["GH_TOKEN"],
+        "ghu_second"
+    );
+}
+
+/// A refresh token GitHub refuses ends the OAuth app sign-in.
+#[tokio::test]
+async fn a_refused_oauth_app_refresh_asks_for_a_new_sign_in() {
+    use wiremock::matchers::body_string_contains;
+    let (_scratch, server) = setup_web().await;
+    Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "device_code": "dev-1",
+            "user_code": "ABCD-1234",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("device_code=dev-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ghu_first",
+            "expires_in": 60,
+            "refresh_token": "ghr_first",
+            "refresh_token_expires_in": 15897600
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "error": "bad_refresh_token",
+            "error_description": "The refresh token passed is incorrect or expired."
+        })))
+        .mount(&server)
+        .await;
+    user(&server, "ghu_first", "octocat", Some("")).await;
+    let gh = config_with_app("app-1");
+    github::device_login("gh", &gh, |_| {}).await.unwrap();
+    let error = github::credentials("gh", &gh).await.unwrap_err();
+    assert!(matches!(error, Error::NeedsLogin { .. }), "{error}");
+    assert!(error.to_string().contains("bad_refresh_token"), "{error}");
+    assert!(!github::is_signed_in("gh").unwrap());
+}

@@ -99,8 +99,8 @@ Its Azure Repos provider gets a Microsoft Entra ID token for the Azure DevOps re
 ## Tokens
 
 - Fine-grained personal access tokens cannot access several organizations at once, nor repositories where the user is an outside collaborator (GitHub docs, 2026-10-09). A token per account that spans organizations has to be classic or OAuth.
-- OAuth app tokens do not expire. Revoking one through the API (`DELETE /applications/{client_id}/token`) needs the app's client secret.
-- GitHub's only expiring user tokens are a GitHub App's user access tokens (8 hours, renewed with a refresh token). They act only within the app's installations, so the app has to be installed in every organization the user works in, often with an owner's approval. Installation tokens (1 hour) act as the app, not the user.
+- OAuth app tokens do not expire unless the app opts in: since August 2026 an OAuth app with "Expire user access tokens" ticked (the default for new apps), or a sign-in asking for `offline_access`, gets eight-hour tokens and six-month refresh tokens that rotate on each use, as a GitHub App does ([changelog](https://github.blog/changelog/2026-08-14-multiple-redirect-uris-and-token-refresh-for-oauth-apps/)). GitHub documents the refresh request's `client_secret` as required "unless the user access token was generated using the device flow", so fob renews a device-flow token with the client ID alone (not yet tried live against an OAuth app). Revoking one through the API (`DELETE /applications/{client_id}/token`) needs the app's client secret.
+- A GitHub App's user access tokens expire too (8 hours, renewed with a refresh token). They act only within the app's installations, so the app has to be installed in every organization the user works in, often with an owner's approval. Installation tokens (1 hour) act as the app, not the user.
 
 ## Device flow
 
