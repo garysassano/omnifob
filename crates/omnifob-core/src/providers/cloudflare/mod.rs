@@ -393,6 +393,26 @@ pub fn has_bootstrap_token(integration: &str) -> anyhow::Result<bool> {
     Ok(store::get::<String>(&bootstrap_key(integration))?.is_some())
 }
 
+pub(crate) fn bootstrap_sign_in_state(
+    integration: &str,
+) -> anyhow::Result<crate::providers::SignIn> {
+    Ok(match store::read::<String>(&bootstrap_key(integration))? {
+        store::Read::Absent => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NeverSignedIn)
+        }
+        store::Read::Unreadable => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::OlderRelease)
+        }
+        store::Read::Present(_) => match session_expiry(integration) {
+            Some(expires_at) => crate::providers::SignIn::Session {
+                expires_at,
+                refreshable: false,
+            },
+            None => crate::providers::SignIn::Token,
+        },
+    })
+}
+
 /// The accounts the token reaches: for a browser sign-in, those approved on
 /// the consent page.
 async fn accounts(client: &Client) -> anyhow::Result<Vec<Account>> {

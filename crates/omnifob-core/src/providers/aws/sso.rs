@@ -666,6 +666,22 @@ pub fn session(integration: &str) -> anyhow::Result<Option<(Timestamp, bool)>> {
     }))
 }
 
+pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::providers::SignIn> {
+    let now = Timestamp::now();
+    Ok(match store::read::<SsoToken>(&token_key(integration))? {
+        store::Read::Present(t) => crate::providers::SignIn::Session {
+            expires_at: t.expires_at,
+            refreshable: t.can_refresh(now),
+        },
+        store::Read::Absent => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NeverSignedIn)
+        }
+        store::Read::Unreadable => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::OlderRelease)
+        }
+    })
+}
+
 /// Whether the stored session was registered with the configured scopes, as
 /// far as the stored client registrations tell; `false` when signed out.
 pub fn session_has_scopes(integration: &str, config: &AwsSsoConfig) -> anyhow::Result<bool> {

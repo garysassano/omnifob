@@ -537,6 +537,27 @@ pub fn sign_in_ends(integration: &str) -> anyhow::Result<Option<(Timestamp, bool
     )
 }
 
+pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::providers::SignIn> {
+    Ok(match store::read::<Stored>(&token_key(integration))? {
+        store::Read::Absent => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NeverSignedIn)
+        }
+        store::Read::Unreadable => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::OlderRelease)
+        }
+        store::Read::Present(s) => {
+            let (expires_at, refreshable) = match s.session_ends {
+                Some(end) => (end, false),
+                None => (s.expires_at, s.refresh_token.is_some()),
+            };
+            crate::providers::SignIn::Session {
+                expires_at,
+                refreshable,
+            }
+        }
+    })
+}
+
 /// Revokes the sign-in on Cloudflare, so the consent ends there too.
 /// Returns whether there was one to revoke.
 pub async fn revoke(integration: &str) -> anyhow::Result<bool> {

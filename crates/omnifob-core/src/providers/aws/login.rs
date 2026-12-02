@@ -664,6 +664,21 @@ pub fn session(integration: &str) -> anyhow::Result<Option<Timestamp>> {
     Ok(store::get::<Session>(&session_key(integration))?.map(|s| s.expires_at))
 }
 
+pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::providers::SignIn> {
+    Ok(match store::read::<Session>(&session_key(integration))? {
+        store::Read::Present(s) => crate::providers::SignIn::Session {
+            expires_at: s.expires_at,
+            refreshable: true,
+        },
+        store::Read::Absent => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NeverSignedIn)
+        }
+        store::Read::Unreadable => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::OlderRelease)
+        }
+    })
+}
+
 pub fn logout(integration: &str) -> anyhow::Result<bool> {
     store::delete(&session_key(integration))
 }

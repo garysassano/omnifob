@@ -112,6 +112,18 @@ pub fn has_key(integration: &str) -> anyhow::Result<bool> {
     Ok(store::get::<AccessKey>(&key_key(integration))?.is_some())
 }
 
+pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::providers::SignIn> {
+    Ok(match store::read::<AccessKey>(&key_key(integration))? {
+        store::Read::Present(_) => crate::providers::SignIn::Token,
+        store::Read::Absent => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NeverSignedIn)
+        }
+        store::Read::Unreadable => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::OlderRelease)
+        }
+    })
+}
+
 /// Checks that the stored key works; says whom it belongs to.
 pub async fn check(integration: &str, config: &AwsIamConfig) -> Result<String> {
     let key = stored_key(integration)?;

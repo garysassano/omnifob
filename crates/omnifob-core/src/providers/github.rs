@@ -848,6 +848,39 @@ pub fn is_signed_in(integration: &str) -> anyhow::Result<bool> {
     Ok(store::get::<Stored>(&token_key(integration))?.is_some_and(|s| usable_stored(&s)))
 }
 
+pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::providers::SignIn> {
+    let now = jiff::Timestamp::now();
+    Ok(match store::read::<Stored>(&token_key(integration))? {
+        store::Read::Absent => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NeverSignedIn)
+        }
+        store::Read::Unreadable => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::OlderRelease)
+        }
+        store::Read::Present(s) => {
+            if !usable_stored(&s) {
+                return Ok(crate::providers::SignIn::SignedOut(
+                    crate::providers::SignedOutReason::NeverSignedIn,
+                ));
+            }
+            let ends = match s.refresh_token {
+                Some(_) => s
+                    .refresh_expires_at
+                    .map(|at| (at, at > now))
+                    .or_else(|| s.expires_at.map(|at| (at, true))),
+                None => s.expires_at.map(|at| (at, false)),
+            };
+            match ends {
+                Some((expires_at, refreshable)) => crate::providers::SignIn::Session {
+                    expires_at,
+                    refreshable,
+                },
+                None => crate::providers::SignIn::Token,
+            }
+        }
+    })
+}
+
 /// Whether the stored sign-in matches `config`: same account, same `sign_in`
 /// method, same `client_id` for OAuth, and still usable.
 pub fn session_matches(integration: &str, config: &GitHubConfig) -> anyhow::Result<bool> {

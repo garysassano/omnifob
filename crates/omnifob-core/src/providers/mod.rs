@@ -139,10 +139,29 @@ pub fn logout(name: &str, integration: &Integration) -> anyhow::Result<bool> {
     }
 }
 
+/// Why an integration has no usable sign-in stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignedOutReason {
+    /// No sign-in is stored (never signed in, or signed out).
+    NeverSignedIn,
+    /// A sign-in is stored in a shape this release cannot read.
+    OlderRelease,
+}
+
+impl SignedOutReason {
+    /// Short human- and machine-readable label for `fob status`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NeverSignedIn => "never signed in",
+            Self::OlderRelease => "stored by an older release",
+        }
+    }
+}
+
 /// Whether an integration has a usable sign-in stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignIn {
-    SignedOut,
+    SignedOut(SignedOutReason),
     /// A long-lived secret (such as a Cloudflare bootstrap token) is stored.
     Token,
     /// A session that expires; `refreshable` sessions renew without a browser.
@@ -153,83 +172,19 @@ pub enum SignIn {
 }
 
 pub fn sign_in(name: &str, integration: &Integration) -> anyhow::Result<SignIn> {
-    Ok(match integration {
-        Integration::AwsSso(_) => match aws::sso::session(name)? {
-            Some((expires_at, refreshable)) => SignIn::Session {
-                expires_at,
-                refreshable,
-            },
-            None => SignIn::SignedOut,
-        },
-        // Renewed silently until the console sign-in ends (up to 12 hours),
-        // which the session cannot tell.
-        Integration::AwsLogin(_) => match aws::login::session(name)? {
-            Some(expires_at) => SignIn::Session {
-                expires_at,
-                refreshable: true,
-            },
-            None => SignIn::SignedOut,
-        },
-        Integration::AwsIam(_) => {
-            if aws::iam::has_key(name)? {
-                SignIn::Token
-            } else {
-                SignIn::SignedOut
-            }
-        }
-        // A refresh token that lasts until revoked: like a stored token.
-        Integration::Gcp(_) | Integration::Azure(_) => {
-            let signed_in = match integration {
-                Integration::Gcp(_) => gcp::is_signed_in(name)?,
-                _ => azure::is_signed_in(name)?,
-            };
-            if signed_in {
-                SignIn::Token
-            } else {
-                SignIn::SignedOut
-            }
-        }
+    match integration {
+        Integration::AwsSso(_) => aws::sso::sign_in_state(name),
+        Integration::AwsLogin(_) => aws::login::sign_in_state(name),
+        Integration::AwsIam(_) => aws::iam::sign_in_state(name),
+        Integration::Gcp(_) => gcp::sign_in_state(name),
+        Integration::Azure(_) => azure::sign_in_state(name),
         // Nothing to sign in to: the program is run when needed.
-        Integration::Command(_) => SignIn::Token,
-        Integration::Token(_) => {
-            if token::has_secrets(name)? {
-                SignIn::Token
-            } else {
-                SignIn::SignedOut
-            }
-        }
-        Integration::GitHub(_) => {
-            match (github::is_signed_in(name)?, github::sign_in_ends(name)?) {
-                (false, _) => SignIn::SignedOut,
-                (true, Some((expires_at, refreshable))) => SignIn::Session {
-                    expires_at,
-                    refreshable,
-                },
-                (true, None) => SignIn::Token,
-            }
-        }
-        Integration::Cloudflare(c) if c.uses_oauth() => {
-            match cloudflare::oauth::sign_in_ends(name)? {
-                None => SignIn::SignedOut,
-                Some((expires_at, refreshable)) => SignIn::Session {
-                    expires_at,
-                    refreshable,
-                },
-            }
-        }
-        Integration::Cloudflare(_) => {
-            if !cloudflare::has_bootstrap_token(name)? {
-                SignIn::SignedOut
-            } else if let Some(expires_at) = cloudflare::session_expiry(name) {
-                SignIn::Session {
-                    expires_at,
-                    refreshable: false,
-                }
-            } else {
-                SignIn::Token
-            }
-        }
-    })
+        Integration::Command(_) => Ok(SignIn::Token),
+        Integration::Token(_) => token::sign_in_state(name),
+        Integration::GitHub(_) => github::sign_in_state(name),
+        Integration::Cloudflare(c) if c.uses_oauth() => cloudflare::oauth::sign_in_state(name),
+        Integration::Cloudflare(_) => cloudflare::bootstrap_sign_in_state(name),
+    }
 }
 
 /// Returns credentials for a profile, reusing cached ones while they are fresh.

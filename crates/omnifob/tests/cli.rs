@@ -2426,7 +2426,9 @@ async fn status_and_check_print_json() {
         "{stdout}"
     );
     assert!(
-        stdout.contains("other  aws-sso  signed out, 0 profiles, not synced"),
+        stdout.contains(
+            "other  aws-sso  signed out (never signed in; run `fob login other`), 0 profiles, not synced"
+        ),
         "{stdout}"
     );
 
@@ -2474,6 +2476,52 @@ async fn status_and_check_print_json() {
     let checked: Value = serde_json::from_str(&texts(&output).0).unwrap();
     assert_eq!(checked["results"].as_array().unwrap().len(), 1, "{checked}");
     assert_eq!(checked["results"][0]["profile"], "acme/prod/Admin");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn status_says_why_an_integration_is_signed_out_and_how_to_fix_it() {
+    let server = MockServer::start().await;
+    let fob = Fob::new("status-reason").with_server(&server);
+    let mut config = portal_config("acme");
+    config.push_str("\n[integrations.fresh]\ntype = \"github\"\nusername = \"alice\"\n");
+    config.push_str("\n[integrations.legacy]\ntype = \"github\"\nusername = \"bob\"\n");
+    fob.write_config(&config);
+    fob.sign_in("acme");
+    // Write a legacy entry in an older shape that cannot be decoded.
+    let legacy_secret = fob.secret("github/legacy/token");
+    std::fs::create_dir_all(legacy_secret.parent().unwrap()).unwrap();
+    std::fs::write(&legacy_secret, r#"{"token":"gho_old"}"#).unwrap();
+
+    // Table output distinguishes never-signed-in from older-release entries
+    // and names the fix command for both.
+    let (stdout, _) = fob.ok(&["status"]);
+    assert!(
+        stdout.contains("signed out (never signed in; run `fob login fresh`)"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("signed out (stored by an older release; run `fob login legacy`)"),
+        "{stdout}"
+    );
+
+    // JSON output carries `reason` and `run` on signed-out integrations only.
+    let (stdout, _) = fob.ok(&["status", "--json"]);
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    let integrations = body["integrations"].as_array().unwrap();
+    let acme = integrations.iter().find(|i| i["name"] == "acme").unwrap();
+    assert_eq!(acme["signed_in"], true, "{acme}");
+    assert!(acme.get("reason").is_none(), "{acme}");
+    assert!(acme.get("run").is_none(), "{acme}");
+
+    let fresh = integrations.iter().find(|i| i["name"] == "fresh").unwrap();
+    assert_eq!(fresh["signed_in"], false, "{fresh}");
+    assert_eq!(fresh["reason"], "never signed in", "{fresh}");
+    assert_eq!(fresh["run"], "fob login fresh", "{fresh}");
+
+    let legacy = integrations.iter().find(|i| i["name"] == "legacy").unwrap();
+    assert_eq!(legacy["signed_in"], false, "{legacy}");
+    assert_eq!(legacy["reason"], "stored by an older release", "{legacy}");
+    assert_eq!(legacy["run"], "fob login legacy", "{legacy}");
 }
 
 /// `fob list` labels each profile's environment and access level, from

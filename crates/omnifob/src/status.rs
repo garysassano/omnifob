@@ -153,7 +153,7 @@ impl App {
             let state = match &checked {
                 Some(Ok(detail)) => format!("works: {detail}"),
                 Some(Err(failure)) => format!("FAILS: {}", failure.message),
-                None => describe(integration, sign_in, account.as_deref(), now),
+                None => describe(name, integration, sign_in, account.as_deref(), now),
             };
             rows.push(Row {
                 name,
@@ -175,36 +175,40 @@ impl App {
             let integrations: Vec<serde_json::Value> = rows
                 .iter()
                 .map(|row| {
-                    let (mut signed_in, expires_at, renews) = match row.sign_in {
-                        SignIn::SignedOut => (false, None, false),
-                        SignIn::Token => (true, None, false),
+                    let (mut signed_in, expires_at, renews, reason) = match row.sign_in {
+                        SignIn::SignedOut(reason) => (false, None, false, Some(reason.as_str())),
+                        SignIn::Token => (true, None, false, None),
                         SignIn::Session {
                             expires_at,
                             refreshable,
-                        } => (
-                            expires_at > now || refreshable,
-                            Some(expires_at),
-                            refreshable,
-                        ),
+                        } => {
+                            let active = expires_at > now || refreshable;
+                            let reason = (!active).then_some("session expired");
+                            (active, Some(expires_at), refreshable, reason)
+                        }
                     };
                     let mut needs_check = needs_check(row.sign_in, now);
                     if let Some(result) = &row.checked {
                         signed_in = result.is_ok();
                         needs_check = false;
                     }
-                    json!({
-                        "name": row.name,
-                        "type": row.kind,
-                        "signed_in": signed_in,
-                        "needs_check": needs_check,
-                        "expires_at": expires_at,
-                        "renews": renews,
-                        "account": row.account,
-                        "state": row.state,
-                        "check": row.checked.as_ref().map(check_json),
-                        "profiles": row.profiles,
-                        "synced_at": row.synced_at,
-                    })
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("name".into(), json!(row.name));
+                    obj.insert("type".into(), json!(row.kind));
+                    obj.insert("signed_in".into(), json!(signed_in));
+                    obj.insert("needs_check".into(), json!(needs_check));
+                    if !signed_in && let Some(reason) = reason {
+                        obj.insert("reason".into(), json!(reason));
+                        obj.insert("run".into(), json!(format!("fob login {}", row.name)));
+                    }
+                    obj.insert("expires_at".into(), json!(expires_at));
+                    obj.insert("renews".into(), json!(renews));
+                    obj.insert("account".into(), json!(row.account));
+                    obj.insert("state".into(), json!(row.state));
+                    obj.insert("check".into(), json!(row.checked.as_ref().map(check_json)));
+                    obj.insert("profiles".into(), json!(row.profiles));
+                    obj.insert("synced_at".into(), json!(row.synced_at));
+                    serde_json::Value::Object(obj)
                 })
                 .collect();
             let skills: Vec<serde_json::Value> = skills
@@ -368,13 +372,16 @@ fn active_profile() -> Option<(String, Option<Timestamp>)> {
 
 /// A sign-in's state in words.
 fn describe(
+    name: &str,
     integration: &Integration,
     sign_in: SignIn,
     account: Option<&str>,
     now: Timestamp,
 ) -> String {
     match sign_in {
-        SignIn::SignedOut => "signed out".to_string(),
+        SignIn::SignedOut(reason) => {
+            format!("signed out ({}; run `fob login {name}`)", reason.as_str())
+        }
         SignIn::Token => match integration {
             Integration::Cloudflare(_) => "signed in (bootstrap token)".to_string(),
             Integration::AwsIam(_) => "signed in (access key)".to_string(),
@@ -420,7 +427,7 @@ fn describe(
                 age(now.duration_since(expires_at))
             )
         }
-        SignIn::Session { .. } => "session expired".to_string(),
+        SignIn::Session { .. } => format!("session expired (run `fob login {name}`)"),
     }
 }
 

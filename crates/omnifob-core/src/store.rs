@@ -195,12 +195,22 @@ fn entry(store: &Selected, key: &str) -> anyhow::Result<Entry> {
         .with_context(|| format!("opening keychain entry '{key}'"))
 }
 
-/// Reads a value; `None` when nothing is stored under `key`, or when what is
-/// stored does not decode: an entry an older release wrote in a shape this one
-/// no longer reads (0.x drops such migrations) asks for that sign-in again,
-/// rather than failing every command that reads it, and the next sign-in
-/// replaces it.
-pub fn get<T: DeserializeOwned>(key: &str) -> anyhow::Result<Option<T>> {
+/// What reading a keychain entry found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Read<T> {
+    /// An entry was present and decoded.
+    Present(T),
+    /// Nothing is stored under the key.
+    Absent,
+    /// An entry is stored, but this release cannot decode it (for example,
+    /// written by an older release in a shape 0.x no longer migrates).
+    Unreadable,
+}
+
+/// Reads a value and distinguishes an absent key from one whose stored entry
+/// this release cannot decode. An unreadable entry emits one warning per key
+/// and process and is replaced on the next `fob login`.
+pub fn read<T: DeserializeOwned>(key: &str) -> anyhow::Result<Read<T>> {
     let cx = Context::current();
     let store = cx.store()?;
     let json = match entry(store, key)?.get_password() {
@@ -219,12 +229,12 @@ pub fn get<T: DeserializeOwned>(key: &str) -> anyhow::Result<Option<T>> {
                 }
                 json
             }
-            None => return Ok(None),
+            None => return Ok(Read::Absent),
         },
         Err(e) => return Err(e).with_context(|| format!("reading keychain entry '{key}'")),
     };
     match serde_json::from_str(&json) {
-        Ok(value) => Ok(Some(value)),
+        Ok(value) => Ok(Read::Present(value)),
         Err(e) => {
             // Once per key and process: a command may read an entry twice.
             static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -244,9 +254,21 @@ pub fn get<T: DeserializeOwned>(key: &str) -> anyhow::Result<Option<T>> {
                     );
                 }
             }
-            Ok(None)
+            Ok(Read::Unreadable)
         }
     }
+}
+
+/// Reads a value; `None` when nothing is stored under `key`, or when what is
+/// stored does not decode: an entry an older release wrote in a shape this one
+/// no longer reads (0.x drops such migrations) asks for that sign-in again,
+/// rather than failing every command that reads it, and the next sign-in
+/// replaces it.
+pub fn get<T: DeserializeOwned>(key: &str) -> anyhow::Result<Option<T>> {
+    Ok(match read(key)? {
+        Read::Present(value) => Some(value),
+        Read::Absent | Read::Unreadable => None,
+    })
 }
 
 /// The integration a sign-in keychain key belongs to, when signing in again

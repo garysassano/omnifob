@@ -656,6 +656,18 @@ pub fn has_secrets(integration: &str) -> anyhow::Result<bool> {
     Ok(store::get::<Stored>(&secrets_key(integration))?.is_some())
 }
 
+pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::providers::SignIn> {
+    Ok(match store::read::<Stored>(&secrets_key(integration))? {
+        store::Read::Present(_) => crate::providers::SignIn::Token,
+        store::Read::Absent => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NeverSignedIn)
+        }
+        store::Read::Unreadable => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::OlderRelease)
+        }
+    })
+}
+
 /// One profile per integration: `<integration>/<account>/<preset or "token">`.
 pub fn discover(integration: &str, config: &TokenConfig) -> Vec<Profile> {
     let account = config.account.as_deref().unwrap_or("default");
