@@ -257,17 +257,6 @@ fn parse_url(key: &str, value: &str) -> Result<reqwest::Url, String> {
 impl Config {
     /// Loads the config file; a missing file is an empty config.
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        Self::load_with(path, Self::parse)
-    }
-
-    /// Loads the config file without checking integration names, for
-    /// `fob rename`, which has to open a config with a name that breaks the
-    /// rule in order to fix it.
-    pub fn load_allowing_any_names(path: &Path) -> anyhow::Result<Self> {
-        Self::load_with(path, Self::parse_allowing_any_names)
-    }
-
-    fn load_with(path: &Path, parse: fn(&str) -> anyhow::Result<Self>) -> anyhow::Result<Self> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
@@ -281,7 +270,7 @@ impl Config {
                 .into());
             }
         };
-        parse(&text).map_err(|e| {
+        Self::parse(&text).map_err(|e| {
             crate::Coded::wrap(
                 crate::Code::ConfigInvalid,
                 format!("parsing {}", path.display()),
@@ -293,8 +282,7 @@ impl Config {
     }
 
     /// Parses a config. Integration names may contain only letters, digits,
-    /// `.`, `_` and `-` (see [`check_name`]); the error for another name says
-    /// how to rename it.
+    /// `.`, `_` and `-` (see [`check_name`]).
     ///
     /// ```
     /// use omnifob_core::{Config, Integration};
@@ -318,38 +306,10 @@ impl Config {
     /// # anyhow::Ok(())
     /// ```
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        let config = Self::parse_allowing_any_names(text)?;
+        let config: Self = toml::from_str(text)?;
         for name in config.integrations.keys() {
-            if let Err(e) = check_name("integration name", name) {
-                bail!("{e}; rename it with `fob rename \"{name}\" <new-name>`");
-            }
+            check_name("integration name", name)?;
         }
-        Ok(config)
-    }
-
-    /// Parses a config without checking integration names.
-    pub fn parse_allowing_any_names(text: &str) -> anyhow::Result<Self> {
-        let config: Self = toml::from_str(text).map_err(|e| {
-            let message = e.message();
-            // 0.15 renamed the Region keys of aws-sso and aws-login; a config
-            // written before then fails here, so say what the keys became.
-            if [
-                "missing field `sso_region`",
-                "missing field `login_region`",
-                "unknown field `default_region`",
-            ]
-            .iter()
-            .any(|key| message.contains(key))
-            {
-                anyhow::anyhow!(
-                    "{e}\nThe Region keys of aws-sso and aws-login integrations were renamed in \
-                     omnifob 0.15: aws-sso `region` is now `sso_region`, aws-login `region` is \
-                     now `login_region`, and `default_region` is now `region`"
-                )
-            } else {
-                e.into()
-            }
-        })?;
         if let Err(e) = config.agent.validate() {
             bail!("[agent] {e}");
         }
@@ -588,52 +548,6 @@ mod tests {
     }
 
     #[test]
-    fn region_keys_from_before_0_15_get_a_hint() {
-        let sso =
-            "[integrations.a]\ntype = \"aws-sso\"\nstart_url = \"https://a.awsapps.com/start\"\n";
-        for old in [
-            format!("{sso}region = \"eu-west-1\"\n"),
-            format!("{sso}sso_region = \"eu-west-1\"\ndefault_region = \"eu-west-2\"\n"),
-            "[integrations.c]\ntype = \"aws-login\"\nregion = \"eu-west-1\"\n".to_string(),
-            "[integrations.c]\ntype = \"aws-login\"\nlogin_region = \"eu-west-1\"\n\
-             default_region = \"eu-west-2\"\n"
-                .to_string(),
-        ] {
-            let err = format!("{:#}", Config::parse(&old).unwrap_err());
-            assert!(err.contains("renamed in omnifob 0.15"), "{old}: {err}");
-        }
-        // The new keys load, and other errors get no hint.
-        let config = Config::parse(&format!(
-            "{sso}sso_region = \"eu-west-1\"\nregion = \"eu-west-2\"\n"
-        ))
-        .unwrap();
-        let Integration::AwsSso(c) = &config.integrations["a"] else {
-            panic!()
-        };
-        assert_eq!(
-            (c.sso_region.as_str(), c.region.as_deref()),
-            ("eu-west-1", Some("eu-west-2"))
-        );
-        let err = format!(
-            "{:#}",
-            Config::parse(&format!("{sso}sso_region = 1\n")).unwrap_err()
-        );
-        assert!(!err.contains("0.15"), "{err}");
-        // A typo lists `sso_region` among the expected keys; that is no hint.
-        let err = format!(
-            "{:#}",
-            Config::parse(&format!(
-                "{sso}sso_region = \"eu-west-1\"\nregoin = \"x\"\n"
-            ))
-            .unwrap_err()
-        );
-        assert!(
-            err.contains("`sso_region`") && !err.contains("0.15"),
-            "{err}"
-        );
-    }
-
-    #[test]
     fn integration_names_are_letters_digits_dots_underscores_and_hyphens() {
         let parse = |name: &str| {
             Config::parse(&format!(
@@ -642,25 +556,13 @@ mod tests {
         };
         assert!(parse("Acme_prod-2.eu").is_ok());
         for bad in ["a/b", "a b", "a\"b", "é", "a:b", "", "-a"] {
-            let err = parse(&bad.replace('"', "\\\"")).unwrap_err().to_string();
-            assert!(err.contains("fob rename"), "{bad}: {err}");
+            assert!(parse(&bad.replace('"', "\\\"")).is_err(), "{bad}");
         }
         let err = parse("my portal").unwrap_err().to_string();
         assert_eq!(
             err,
-            "integration name 'my portal' may contain only letters, digits, '.', '_' and '-'; \
-             rename it with `fob rename \"my portal\" <new-name>`"
+            "integration name 'my portal' may contain only letters, digits, '.', '_' and '-'"
         );
-        // `fob rename` reads such a config to fix it.
-        let text = "[integrations.\"my portal\"]\ntype = \"cloudflare-token\"\n\n[integrations.\"b c\"]\ntype = \"cloudflare-token\"\n";
-        assert!(Config::parse_allowing_any_names(text).is_ok());
-        let renamed = rename_integration(text, "my portal", "portal")
-            .unwrap()
-            .text;
-        assert!(renamed.contains("[integrations.portal]"), "{renamed}");
-        assert!(Config::parse(&renamed).is_err(), "'b c' is still to fix");
-        let renamed = rename_integration(&renamed, "b c", "b-c").unwrap().text;
-        assert!(Config::parse(&renamed).is_ok());
     }
 
     /// Windows paths ignore case, and the working directory may carry the

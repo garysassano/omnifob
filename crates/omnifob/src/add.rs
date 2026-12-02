@@ -514,8 +514,7 @@ impl App {
 
         if args.print {
             let table = integration_toml(&name, kind.type_name(), &keys);
-            Config::parse_allowing_any_names(&table)
-                .context("the new integration does not make a valid config")?;
+            Config::parse(&table).context("the new integration does not make a valid config")?;
             print!("{table}");
             return Ok(());
         }

@@ -39,8 +39,7 @@ pub fn rename_integration(text: &str, old: &str, new: &str) -> anyhow::Result<Re
     }
     let references = rename_references(&mut doc, old, new);
     let text = doc.to_string();
-    // Other integrations may still have names to fix, one rename at a time.
-    Config::parse_allowing_any_names(&text).context("the renamed config is not valid")?;
+    Config::parse(&text).context("the renamed config is not valid")?;
     Ok(Renamed { text, references })
 }
 
@@ -332,7 +331,7 @@ pub fn add_integration(
     keys: &[(&str, NewValue)],
 ) -> anyhow::Result<String> {
     check_name("integration name", name)?;
-    let existing = Config::parse_allowing_any_names(text).context("parsing the config")?;
+    let existing = Config::parse(text).context("parsing the config")?;
     if existing.integrations.contains_key(name) {
         bail!("an integration named '{name}' already exists");
     }
@@ -364,7 +363,7 @@ pub fn add_integration(
         };
         format!("{text}{separator}{table}")
     };
-    Config::parse_allowing_any_names(&text)
+    Config::parse(&text)
         .context("the new integration does not make a valid config; nothing was written")?;
     Ok(text)
 }
@@ -386,7 +385,7 @@ pub fn set_integration_key(
         .with_context(|| format!("no integration named '{name}' in the config"))?;
     table.insert(key, toml_edit::value(value));
     let text = doc.to_string();
-    Config::parse_allowing_any_names(&text)
+    Config::parse(&text)
         .with_context(|| format!("setting {key} for '{name}' does not make a valid config"))?;
     Ok(text)
 }

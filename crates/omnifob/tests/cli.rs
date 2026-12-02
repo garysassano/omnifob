@@ -392,33 +392,32 @@ fn the_test_store_needs_an_absolute_directory_and_says_it_is_unsafe() {
 }
 
 #[test]
-fn a_bad_integration_name_points_at_fob_rename_which_fixes_it() {
+fn bad_integration_names_are_refused_and_fob_rename_moves_integrations() {
     let fob = Fob::new("rename");
-    fob.write_config(&format!(
-        "{}\n[agent]\nprofiles = [\"my portal/dev/*\", \"other/*/*\"]\n",
-        portal_config("\"my portal\"")
-    ));
-    fob.sign_in("my portal");
+    fob.write_config(&portal_config("\"my portal\""));
     let stderr = fob.fails(&["status"]);
-    assert!(
-        stderr.contains("fob rename \"my portal\" <new-name>"),
-        "{stderr}"
-    );
-    let stderr = fob.fails(&["rename", "my portal", "bad name"]);
+    assert!(stderr.contains("integration name 'my portal'"), "{stderr}");
+
+    fob.write_config(&format!(
+        "{}\n[agent]\nprofiles = [\"portal/dev/*\", \"other/*/*\"]\n",
+        portal_config("portal")
+    ));
+    fob.sign_in("portal");
+    let stderr = fob.fails(&["rename", "portal", "bad name"]);
     assert!(stderr.contains("'bad name'"), "{stderr}");
 
-    let (_, stderr) = fob.ok(&["rename", "my portal", "acme"]);
+    let (_, stderr) = fob.ok(&["rename", "portal", "acme"]);
     assert!(
-        stderr.contains("renamed 'my portal' to 'acme' (kept the sign-in)"),
+        stderr.contains("renamed 'portal' to 'acme' (kept the sign-in)"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("renamed 'my portal/...' references in")
+        stderr.contains("renamed 'portal/...' references in")
             && stderr.contains("[agent] profiles"),
         "{stderr}"
     );
     assert!(fob.secret("aws-sso/acme/token").exists());
-    assert!(!fob.secret("aws-sso/my portal/token").exists());
+    assert!(!fob.secret("aws-sso/portal/token").exists());
     let config = std::fs::read_to_string(fob.config_file()).unwrap();
     assert!(config.contains("[integrations.acme]"), "{config}");
     assert!(
