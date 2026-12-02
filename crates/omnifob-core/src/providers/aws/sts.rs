@@ -124,6 +124,7 @@ pub(crate) async fn assume_role(
     export_region: Option<&str>,
 ) -> anyhow::Result<Credentials> {
     let sts = sts_client(source, sts_region)?;
+    let duration_seconds = whole_seconds(request.duration)?;
     let mut call = sts
         .assume_role()
         .role_arn(request.role_arn)
@@ -133,23 +134,29 @@ pub(crate) async fn assume_role(
                 .unwrap_or(super::default_session_name()),
         )
         .set_external_id(request.external_id.map(str::to_string))
-        .duration_seconds(whole_seconds(request.duration)?);
+        .duration_seconds(duration_seconds);
     if let Some(serial) = request.mfa_serial {
         call = call
             .serial_number(serial)
             .token_code(crate::prompt::mfa_code(serial, request.profile_id)?);
     }
     let assumed = call.send().await.map_err(|e| {
-        let message = format!(
-            "assuming {}: {}",
-            request.role_arn,
-            aws_sdk_sts::error::DisplayErrorContext(&e)
-        );
+        let detail = aws_sdk_sts::error::DisplayErrorContext(&e);
+        let message = format!("assuming {}: {detail}", request.role_arn);
         if matches!(
             sts_code(e.code()),
             Some("ExpiredToken" | "InvalidClientTokenId")
         ) {
             anyhow::Error::new(CredentialsRejected(message))
+        } else if sts_code(e.code()) == Some("ValidationError")
+            && e.message().is_some_and(|m| m.contains("DurationSeconds"))
+        {
+            anyhow!(
+                "{} does not allow sessions of {duration_seconds} seconds: lower its \
+                 `duration` (or --ttl), or ask an administrator to raise the role's \
+                 MaxSessionDuration ({detail})",
+                request.role_arn
+            )
         } else {
             anyhow!(message)
         }
@@ -181,7 +188,9 @@ pub(crate) async fn scoped_credentials(
             let detail = aws_sdk_sts::error::DisplayErrorContext(&e).to_string();
             match sts_code(e.code()) {
                 Some("AccessDenied") => anyhow!(
-                    "shortening the credentials to `[agent] max_ttl` needs                      sts:GetScopedCredentials, which the role may not call; allow it, or unset                      max_ttl ({detail})"
+                    "shortening the credentials to `[agent] max_ttl` needs \
+                     sts:GetScopedCredentials, which the role may not call; allow it, or unset \
+                     max_ttl ({detail})"
                 ),
                 _ => anyhow!("shortening the credentials with GetScopedCredentials: {detail}"),
             }
