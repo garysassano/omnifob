@@ -1,7 +1,14 @@
 {
   "$schema": "https://biomejs.dev/schemas/2.6.9/schema.json",
   "files": {
-    "includes": ["**/*.md", "**/*.yaml", "**/*.yml"]
+    "includes": [
+      "**/*.md",
+      "**/*.yaml",
+      "**/*.yml",
+      "!docs/news/aws.md",
+      "!docs/news/cloudflare.md",
+      "!docs/news/github.md"
+    ]
   },
   "formatter": {
     "indentStyle": "space",

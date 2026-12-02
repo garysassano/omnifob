@@ -1,0 +1,148 @@
+name: News
+
+# Filters the raw provider-news archive through docs/news/filters.yaml and adds
+# newly matched AWS, Cloudflare and GitHub announcements to docs/news/.
+on:
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: news
+
+jobs:
+  update:
+    name: Update
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/checkout@v7
+        with:
+          repository: garysassano/provider-news
+          path: .provider-news
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Update tracker tables
+        run: |
+          docs/news/update.sh all --archive .provider-news | tee "$RUNNER_TEMP/added.tsv"
+          docs/news/check.sh
+
+      # Committed through the API rather than pushed, so GitHub signs the
+      # commit. A commit made with the workflow token starts no other
+      # workflow, so CI does not run for a change to these files.
+      - name: Commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mapfile -t changed < <(git diff --name-only -- docs/news)
+          if [[ "${#changed[@]}" -eq 0 ]]; then
+            echo "No new announcements"
+            exit 0
+          fi
+
+          added="$RUNNER_TEMP/added.tsv"
+          count=$(wc -l <"$added" | tr -d ' ')
+          providers=$(cut -f1 "$added" | sort -u)
+          scope=""
+          if [[ "$(wc -l <<<"$providers" | tr -d ' ')" -eq 1 && -n "$providers" ]]; then
+            scope="($providers)"
+          fi
+
+          if [[ "$count" -eq 0 ]]; then
+            headline="docs$scope: fill provider announcement blog links"
+            printf 'Filled missing blog links from provider-news.\n' >"$RUNNER_TEMP/body.txt"
+          else
+            noun="announcements"
+            [[ "$count" -eq 1 ]] && noun="announcement"
+            headline="docs$scope: track $count new $noun"
+            awk -F'\t' '{printf "%s %s %s\n", $1, $2, $3}' "$added" >"$RUNNER_TEMP/body.txt"
+          fi
+
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+
+          # Read base64 from a file via --rawfile to stay clear of Linux MAX_ARG_STRLEN.
+          : >"$tmp/additions.jsonl"
+          for f in "${changed[@]}"; do
+            base64 -w0 "$f" >"$tmp/b64.txt"
+            jq -cn --arg path "$f" --rawfile contents "$tmp/b64.txt" \
+              '{path: $path, contents: $contents}' >>"$tmp/additions.jsonl"
+          done
+
+          jq -s \
+            --arg repo "$GITHUB_REPOSITORY" \
+            --arg branch "$GITHUB_REF_NAME" \
+            --arg head "$GITHUB_SHA" \
+            --arg headline "$headline" \
+            --rawfile body "$RUNNER_TEMP/body.txt" \
+            '{
+              query: "mutation($input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: $input) { commit { url } } }",
+              variables: {input: {
+                branch: {repositoryNameWithOwner: $repo, branchName: $branch},
+                expectedHeadOid: $head,
+                message: {headline: $headline, body: $body},
+                fileChanges: {additions: .}
+              }}
+            }' "$tmp/additions.jsonl" >"$tmp/payload.json"
+
+          gh api graphql --input "$tmp/payload.json" --jq '.data.createCommitOnBranch.commit.url'
+
+      - name: Update tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          added="$RUNNER_TEMP/added.tsv"
+          if [[ ! -s "$added" ]]; then
+            exit 0
+          fi
+
+          title="Provider announcements triage"
+          issue_num="$(gh issue list --label tracking --state open --search "\"$title\" in:title" --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -n 1)"
+
+          count_status() {
+            local file="$1" emoji="$2"
+            awk -F'|' -v e="$emoji" 'NR > 2 && $4 ~ e {n++} END {print n + 0}' "$file"
+          }
+
+          aws_new=$(count_status docs/news/aws.md "🆕")
+          aws_watch=$(count_status docs/news/aws.md "👀")
+          cf_new=$(count_status docs/news/cloudflare.md "🆕")
+          cf_watch=$(count_status docs/news/cloudflare.md "👀")
+          gh_new=$(count_status docs/news/github.md "🆕")
+          gh_watch=$(count_status docs/news/github.md "👀")
+
+          cat <<EOF >"$RUNNER_TEMP/issue-body.md"
+          Rolling triage tracker for provider announcements synced daily into \`docs/news/\`.
+
+          | Provider | 🆕 Untriaged | 👀 Watching | Tracker |
+          | --- | ---: | ---: | --- |
+          | AWS | $aws_new | $aws_watch | [docs/news/aws.md](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/news/aws.md) |
+          | Cloudflare | $cf_new | $cf_watch | [docs/news/cloudflare.md](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/news/cloudflare.md) |
+          | GitHub | $gh_new | $gh_watch | [docs/news/github.md](https://github.com/$GITHUB_REPOSITORY/blob/main/docs/news/github.md) |
+
+          New announcements trigger a comment below. Triage rows directly in \`docs/news/*.md\`.
+          EOF
+
+          {
+            echo "### New announcements ($(date -u +%Y-%m-%d))"
+            echo ""
+            awk -F'\t' '{printf "- **%s** (%s): [%s](%s)\n", $1, $2, $3, $4}' "$added"
+          } >"$RUNNER_TEMP/comment.md"
+
+          if [[ -z "$issue_num" ]]; then
+            issue_url="$(gh issue create --title "$title" --label tracking --body-file "$RUNNER_TEMP/issue-body.md")"
+            issue_num="${issue_url##*/}"
+          else
+            gh issue edit "$issue_num" --body-file "$RUNNER_TEMP/issue-body.md"
+          fi
+          gh issue comment "$issue_num" --body-file "$RUNNER_TEMP/comment.md"

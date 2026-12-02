@@ -1,0 +1,176 @@
+# Declarative announcement filters for omnifob.
+#
+# Each provider matches a raw archive post when:
+#   (any tag in tags_include OR title matches title_include OR text matches body_include)
+#   AND NOT (title matches title_exclude)
+#
+# Patterns are case-insensitive Oniguruma regexes (compiled by jq).
+# Recall is preferred over precision: triage marks irrelevant rows as ➖.
+
+aws:
+  source: aws-whats-new
+  link_label: News
+  blog_host_pattern: "^https?://aws\\.amazon\\.com/blogs/"
+  tags_include:
+    - aws-iam
+    - aws-identity-and-access-management
+    - aws-iam-identity-center
+    - aws-single-sign-on
+    - aws-security-token-service
+    - aws-sign-in
+  title_include:
+    # IAM Identity Center / SSO / STS / IAM / Sign-In core
+    - "Identity Center"
+    - "Single Sign-On"
+    - "\\bAWS SSO\\b"
+    - "Security Token Service"
+    - "\\bSTS\\b"
+    - "Identity and Access Management"
+    - "\\bAWS IAM\\b"
+    - "^IAM\\b"
+    - "Roles Anywhere"
+    - "aws login"
+    - "console credentials"
+    - "web identity"
+    - "identity federation"
+    - "federated (users|sign|access)"
+    - "\\bMFA\\b"
+    - "Multi-Factor"
+    - "passkey"
+    - "AWS Sign-In"
+    - "access portal"
+    - "temporary (security )?credentials"
+    - "session (tags|policies|duration)"
+    - "source identity"
+    - "credential (broker|daemon|helper)"
+    # Widened recall from 23,617-post archive audit
+    - "^(The )?AWS Management Console\\b"
+    - "Console Home\\b"
+    - "console (sign-?in|session|federation|color|multi-session)"
+    - "simultaneous sign-in"
+    - "switch(ing)? roles?"
+    - "AWS Builder ID"
+    - "(?<!non-)root (user|access)"
+    - "access keys?\\b"
+    - "AWS CLI.*(credential|sign|log ?in|SSO|auth|profile)"
+    - "\\bSDKs?\\b.*(credential|sign-in|SSO|auth)"
+    - "Pod Identity"
+    - "kubeconfig"
+    - "EKS access"
+    - "\\bIMDS\\b"
+    - "instance metadata"
+    - "European Sovereign Cloud (is )?(now )?(generally )?available"
+    - "credentials? (provider|endpoint|chain)"
+    - "GetScopedCredentials"
+    - "scoped credentials"
+  body_include:
+    # High-precision API names and CLI credential mechanisms
+    - "\\baws login\\b"
+    - "aws sso login"
+    - "aws configure sso"
+    - "\\bGetRoleCredentials\\b"
+    - "\\bGetWebIdentityToken\\b"
+    - "\\bGetSessionToken\\b"
+    - "\\bGetFederationToken\\b"
+    - "\\bGetScopedCredentials\\b"
+    - "\\bAssumeRoleWithWebIdentity\\b"
+    - "\\bCreateOAuth2Token\\b"
+    - "\\bStartDeviceAuthorization\\b"
+    - "\\bRegisterClient\\b"
+    - "\\bListAccountRoles\\b"
+    - "SSO OIDC"
+    - "credential_process"
+    - "AWS_CONTAINER_CREDENTIALS"
+    - "container credentials"
+    - "federation endpoint"
+    - "\\bDPoP\\b"
+  title_exclude:
+    - "multi-session fleets"
+    - "\\bAppStream\\b"
+    - "\\bWorkSpaces\\b"
+    - "non-root"
+
+cloudflare:
+  source: cloudflare-changelog
+  link_label: Changelog
+  blog_host_pattern: "^https?://blog\\.cloudflare\\.com/"
+  tags_include:
+    - Cloudflare Fundamentals
+    - Cloudflare CLI
+    - Organizations
+  title_include:
+    - "token"
+    - "OAuth"
+    - "API key"
+    - "credential"
+    - "permission"
+    - "wrangler (login|auth|oauth|scope)"
+    - "sign.?in"
+    - "log.?in\\b"
+    - "\\bSSO\\b"
+    - "SCIM"
+    - "two-factor"
+    - "\\b2FA\\b"
+    - "\\bMFA\\b"
+    - "passkey"
+    - "step-up authorization"
+    - "grant.*access to.*Workers"
+    - "temporary accounts?"
+  body_include:
+    - "/oauth2/(token|revoke|device)"
+    - "/user/tokens"
+    - "/accounts/[^ ]*/tokens"
+    - "tokens/verify"
+    - "wrangler (login|auth)"
+    - "permission group"
+    - "account-owned.*token"
+    - "user-owned.*token"
+    - "device (flow|auth|code)"
+    - "R2.*(S3 credentials|access key|temporary credentials)"
+  title_exclude: []
+
+github:
+  source: github-changelog
+  link_label: Changelog
+  blog_host_pattern: "^https?://(github\\.blog|blog\\.github\\.com)/(?!changelog/)"
+  tags_include: []
+  title_include:
+    - "token"
+    - "OAuth"
+    - "GitHub Apps?\\b"
+    - "personal access"
+    - "\\bPATs?\\b"
+    - "device (flow|code|authorization)"
+    - "credential"
+    - "Git Credential Manager"
+    - "\\bGCM\\b"
+    - "gh auth"
+    - "sign.?in"
+    - "log.?in\\b"
+    - "\\bSSO\\b"
+    - "SAML"
+    - "\\b2FA\\b"
+    - "two-factor"
+    - "passkey"
+    - "SSH (key|cert)"
+    - "authenticat"
+    - "fine-grained"
+    - "redirect URI"
+    - "short-lived"
+  body_include:
+    - "Git Credential Manager"
+    - "git-credential"
+    - "credential helper"
+    - "gh auth (login|token|refresh)"
+    - "device (flow|code) (grant|phishing|authorization)"
+    - "oauth/device/code"
+    - "OAuth app"
+    - "refresh token"
+    - "expiring.*token"
+    - "user-to-server token"
+    - "installation access token"
+  title_exclude:
+    - "secret scanning"
+    - "push protection"
+    - "usage report"
+    - "premium request"

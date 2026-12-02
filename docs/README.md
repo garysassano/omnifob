@@ -23,3 +23,4 @@
 - [Prior art](research.md): the credential tools studied and what omnifob takes from each.
 - [Landscape](landscape.md): how about twenty cloud and platform CLIs sign in, store and mint credentials.
 - [Tools](tools/README.md): the active tools in omnifob's space, by category, with what to study in each; `docs/tools/refresh.sh [status]` adds live GitHub data.
+- [Announcements](news/README.md): every AWS, Cloudflare and GitHub announcement that could change omnifob, filtered daily from `garysassano/provider-news`, with what was done about each.

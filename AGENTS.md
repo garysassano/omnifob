@@ -3,6 +3,7 @@
 ## Engineering approach
 
 - Before implementing or changing a provider, study its official CLI (how it signs in, stores and refreshes credentials, and which variables its tools read) and the established tools in [docs/tools/README.md](docs/tools/README.md). Adopt proven patterns when they fit, and record what was learned in `docs/landscape.md`, `docs/research.md` or the provider's notes in `docs/providers/`.
+- AWS, Cloudflare and GitHub announcements that could change omnifob are tracked in `docs/news/`, which a daily workflow extends from the `garysassano/provider-news` raw archive. Check the provider's file before working on it, and when a change implements an announcement or rules it out, set its status there in the same PR.
 - Keep provider code in `omnifob-core` and the command line in `omnifob`, so the core stays usable as a library.
 - While the version is `0.x`, backward compatibility is not a default requirement for config keys, state files or commands. Prefer a clean break with a concrete benefit, move callers, tests and docs together, and name the break in the release notes.
 - Never print or commit secret values: bootstrap tokens, minted tokens, SSO tokens or role credentials. Write them to a private scratch file when a test needs one, and delete it afterwards.
@@ -15,7 +16,7 @@ PR titles, and so the commits on `main`, follow [Conventional Commits](https://w
 
 Issues use three labels besides GitHub's defaults: `tracking` for checklists and watch lists that stay open across PRs, `upstream` for work waiting on a provider or platform change, and `needs-live-test` for checks against real accounts.
 
-Before pushing, run `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo deny --locked check`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` and (on a clean tree) `cargo package --workspace --locked --no-verify`. Format Markdown and YAML with `biome format --write`, then run `biome check .` and `shellcheck docs/tools/refresh.sh`, as CI does.
+Before pushing, run `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo deny --locked check`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` and (on a clean tree) `cargo package --workspace --locked --no-verify`. Format Markdown and YAML with `biome format --write`, then run `biome check .`, `shellcheck docs/tools/refresh.sh docs/news/update.sh docs/news/check.sh` and `docs/news/check.sh`, as CI does.
 
 Workflows name actions by major version (`actions/checkout@v7`), and `.github/workflows/actions.lock` pins each to a commit, transitive actions included. After changing a `uses:`, run `gh actions-lock --no-narrow` and commit the lockfile; `gh actions-lock --no-narrow --relock` takes new releases. CI checks the lockfile on every pull request.
 
