@@ -19,12 +19,16 @@
 
 ## Variables
 
-| Variable                     | Read by                                       |
-| ---------------------------- | --------------------------------------------- |
-| `CLOUDSDK_AUTH_ACCESS_TOKEN` | gcloud (instead of its stored credentials)    |
-| `GOOGLE_OAUTH_ACCESS_TOKEN`  | Terraform's and OpenTofu's `google` providers |
-| `CLOUDSDK_CORE_PROJECT`      | gcloud                                        |
-| `GOOGLE_CLOUD_PROJECT`       | Client libraries, Terraform                   |
+| Variable                                                | Read by                                       |
+| ------------------------------------------------------- | --------------------------------------------- |
+| `CLOUDSDK_AUTH_ACCESS_TOKEN`                            | gcloud (instead of its stored credentials)    |
+| `GOOGLE_OAUTH_ACCESS_TOKEN`                             | Terraform's and OpenTofu's `google` providers |
+| `CLOUDSDK_CORE_PROJECT`                                 | gcloud                                        |
+| `GOOGLE_CLOUD_PROJECT`                                  | Client libraries, Terraform                   |
+| `GOOGLE_CLOUD_QUOTA_PROJECT` (with `quota_project`)     | Client libraries                              |
+| `CLOUDSDK_BILLING_QUOTA_PROJECT` (with `quota_project`) | gcloud                                        |
+
+With `quota_project` set (on the integration, or on a service account to override it), fob also sends it as `x-goog-user-project` on its own project listing and `generateAccessToken` calls, and writes it as `quota_project_id` in the credentials file `fob exec` gives the client libraries.
 
 gcloud reads `CLOUDSDK_AUTH_ACCESS_TOKEN` before the `auth/access_token_file` property (`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`) and any stored account (`_Load` in `googlecloudsdk/core/credentials/store.py`, Cloud SDK 585.0.0), and reads the file on every run, so `fob exec --token-file` replaces the variable with a private file that fob rewrites ten minutes before the token ends, and at least hourly while a longer token lasts, so the clean-up of files a killed `fob exec` left (two hours old) never takes it.
 
