@@ -39,6 +39,7 @@ use omnifob_core::{Config, Error, paths};
 
 use crate::cli::{
     Cli, CloudflareCommand, Command, CredsFormat, DiscoverCommand, ExportCommand, ImportCommand,
+    VaultCommand,
 };
 use crate::exec::{creds_output, exec, expiry_note};
 use crate::import_export::{
@@ -312,6 +313,47 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Shim { tool, dir, force } => {
             gh::shim(tool, dir.as_deref(), *force)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Vault(vault_cmd) => {
+            let Some(dir) = omnifob_core::Context::current().vault_dir()? else {
+                bail!(
+                    "OMNIFOB_KEYRING is not set to encrypted-file; `fob vault` only applies to the encrypted-file vault"
+                );
+            };
+            match vault_cmd {
+                VaultCommand::Lock => {
+                    let cleared = omnifob_core::store::vault::lock(&dir)?;
+                    if cleared {
+                        eprintln!("fob: locked the encrypted vault in {}", dir.display());
+                    } else {
+                        eprintln!(
+                            "fob: the encrypted vault in {} had no cached key",
+                            dir.display()
+                        );
+                    }
+                }
+                VaultCommand::Passwd => {
+                    if agent::active() {
+                        bail!(
+                            "an agent cannot change the encrypted vault's passphrase; run `fob vault passwd` in a terminal"
+                        );
+                    }
+                    if !interactive() {
+                        bail!("changing the encrypted vault's passphrase needs a terminal");
+                    }
+                    let new_passphrase = dialoguer::Password::new()
+                        .with_prompt("New vault passphrase")
+                        .with_confirmation("Repeat it", "the passphrases differ")
+                        .interact_on(&Term::stderr())?;
+                    let (count, iterations) =
+                        omnifob_core::store::vault::rekey(&dir, &new_passphrase).await?;
+                    eprintln!(
+                        "fob: re-keyed {count} secret(s) in {} ({iterations} iterations)",
+                        dir.display()
+                    );
+                }
+            }
             return Ok(ExitCode::SUCCESS);
         }
         Command::Env {
@@ -674,7 +716,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let words = query(&profile);
             app.revoke(by.pick(&words)).await?
         }
-        Command::Use { .. } | Command::Unuse | Command::Activate { .. } => {
+        Command::Use { .. } | Command::Unuse | Command::Activate { .. } | Command::Vault(_) => {
             unreachable!("handled before loading the config")
         }
         Command::Cloudflare(CloudflareCommand::AddTemplate {

@@ -468,6 +468,20 @@ mod key_cache {
             tracing::debug!("could not keep the vault key in the kernel keyring: {e}");
         }
     }
+
+    pub(super) fn delete(id: &str) -> bool {
+        let Some(entry) = entry(id) else {
+            return false;
+        };
+        match entry.delete_credential() {
+            Ok(()) => true,
+            Err(keyring_core::Error::NoEntry) => false,
+            Err(e) => {
+                tracing::debug!("could not clear the vault key from the kernel keyring: {e}");
+                false
+            }
+        }
+    }
 }
 
 /// No kernel keyring: the passphrase is needed by every command.
@@ -478,6 +492,150 @@ mod key_cache {
     }
 
     pub(super) fn set(_id: &str, _key: &[u8]) {}
+
+    pub(super) fn delete(_id: &str) -> bool {
+        false
+    }
+}
+
+/// Clears the cached derived key for the encrypted vault in `dir` from the
+/// kernel keyring without a reboot. Returns `true` if a cached key was
+/// removed, or `false` if none was cached.
+pub fn lock(dir: &Path) -> anyhow::Result<bool> {
+    let vault = Vault {
+        dir: dir.to_path_buf(),
+        unlock: VaultUnlock::default(),
+        key: Mutex::new(None),
+    };
+    let header = vault.read_header()?.with_context(|| {
+        format!(
+            "no encrypted vault found in {} (missing {HEADER})",
+            dir.display()
+        )
+    })?;
+    let salt = BASE64
+        .decode(&header.salt)
+        .context("the vault's salt is not base64")?;
+    Ok(key_cache::delete(&BASE64.encode(&salt)))
+}
+
+/// Re-keys the encrypted vault in `dir` with `new_passphrase`, a fresh random
+/// salt, and the current [`ITERATIONS`] count without signing in again. Every
+/// sealed file (both default and custom services) is decrypted and verified
+/// before anything on disk is replaced. Returns `(rekeyed_secrets, iterations)`.
+pub async fn rekey(dir: &Path, new_passphrase: &str) -> anyhow::Result<(usize, u32)> {
+    if new_passphrase.chars().count() < MIN_PASSPHRASE {
+        bail!("the encrypted vault's passphrase needs at least {MIN_PASSPHRASE} characters");
+    }
+    let _lock = super::lock("vault-rekey", std::time::Duration::from_secs(30)).await?;
+    let unlock = crate::Context::current().vault_unlock().clone();
+    let vault = Vault {
+        dir: dir.to_path_buf(),
+        unlock: unlock.clone(),
+        key: Mutex::new(None),
+    };
+    let old_header = vault.read_header()?.with_context(|| {
+        format!(
+            "no encrypted vault found in {} (missing {HEADER})",
+            dir.display()
+        )
+    })?;
+    let old_salt = BASE64
+        .decode(&old_header.salt)
+        .context("the vault's salt is not base64")?;
+    let old_cache_id = BASE64.encode(&old_salt);
+    let old_key = vault.unlock_with(&old_header, None)?;
+
+    // Collect and decrypt every sealed secret first so any failure aborts
+    // before touching disk.
+    let mut files_to_rekey: Vec<(PathBuf, String, String)> = Vec::new();
+    collect_sealed_files(dir, super::SERVICE, &mut files_to_rekey)?;
+    let services_dir = dir.join("services");
+    if services_dir.is_dir() {
+        for entry in std::fs::read_dir(&services_dir)
+            .with_context(|| format!("reading {}", services_dir.display()))?
+        {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let encoded = entry.file_name().to_string_lossy().to_string();
+            let service = crate::files::decode_key_filename(&encoded)?;
+            collect_sealed_files(&path, &service, &mut files_to_rekey)?;
+        }
+    }
+
+    let mut plaintexts: Vec<(PathBuf, String, String, Vec<u8>)> =
+        Vec::with_capacity(files_to_rekey.len());
+    for (path, service, user) in files_to_rekey {
+        let sealed = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        let aad = secret_aad(&service, &user);
+        let plain = open(&old_key, &aad, &sealed).with_context(|| {
+            format!(
+                "{} does not open with the vault's current key; aborting re-key",
+                path.display()
+            )
+        })?;
+        plaintexts.push((path, service, user, plain));
+    }
+
+    let mut new_salt = [0u8; SALT_LEN];
+    aws_lc_rs::rand::fill(&mut new_salt).map_err(|_| anyhow::anyhow!("no system randomness"))?;
+    let iterations = NonZeroU32::new(ITERATIONS).expect("not zero");
+    let new_bytes = derive(new_passphrase, &new_salt, iterations);
+    let new_key = aead_key(&new_bytes)?;
+    let new_header = Header {
+        format: FORMAT,
+        kdf: KDF.to_string(),
+        iterations: ITERATIONS,
+        salt: BASE64.encode(new_salt),
+        check: BASE64.encode(seal(&new_key, &check_aad(), CHECK)?),
+    };
+    let mut resealed: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(plaintexts.len());
+    for (path, service, user, plain) in plaintexts {
+        let aad = secret_aad(&service, &user);
+        resealed.push((path, seal(&new_key, &aad, &plain)?));
+    }
+
+    let count = resealed.len();
+    for (path, sealed) in resealed {
+        crate::files::write_private(&path, sealed)?;
+    }
+    let header_bytes = serde_json::to_vec_pretty(&new_header)?;
+    crate::files::write_private(&vault.header_path(), header_bytes)?;
+
+    key_cache::delete(&old_cache_id);
+    if unlock.cache_key {
+        key_cache::set(&BASE64.encode(new_salt), &new_bytes);
+    }
+    Ok((count, ITERATIONS))
+}
+
+fn collect_sealed_files(
+    dir: &Path,
+    service: &str,
+    out: &mut Vec<(PathBuf, String, String)>,
+) -> anyhow::Result<()> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(encoded_user) = name.strip_suffix(SUFFIX) else {
+            continue;
+        };
+        let user = crate::files::decode_key_filename(encoded_user)?;
+        out.push((path, service.to_string(), user));
+    }
+    Ok(())
 }
 
 impl CredentialStoreApi for Store {
@@ -892,5 +1050,78 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("format this omnifob does not know"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn rekey_reencrypts_all_secrets_and_invalidates_old_passphrase() {
+        let scratch = scratch("rekey");
+        let dir = scratch.0.join("vault");
+        let old_pass = "old-passphrase-1234";
+        let new_pass = "new-passphrase-5678";
+
+        let store: Arc<keyring_core::CredentialStore> =
+            Store::new(&dir, unlock(Some(old_pass))).unwrap();
+        store
+            .build("omnifob", "aws-sso/Acme/token", None)
+            .unwrap()
+            .set_password("secret-a")
+            .unwrap();
+        store
+            .build("other-app", "Key.One", None)
+            .unwrap()
+            .set_password("secret-b")
+            .unwrap();
+        let old_header: Header =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(HEADER)).unwrap()).unwrap();
+
+        let _guard = crate::Context::builder()
+            .state_dir(scratch.0.join("state"))
+            .vault_passphrase(Some(old_pass.into()))
+            .vault_key_cache(false)
+            .build()
+            .enter();
+
+        // Short new passphrase fails before touching disk.
+        assert!(rekey(&dir, "too-short").await.is_err());
+
+        let (count, iterations) = rekey(&dir, new_pass).await.unwrap();
+        assert_eq!(count, 2);
+        assert_eq!(iterations, ITERATIONS);
+
+        let new_header: Header =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(HEADER)).unwrap()).unwrap();
+        assert_ne!(new_header.salt, old_header.salt);
+        assert_eq!(new_header.iterations, ITERATIONS);
+
+        // Old passphrase no longer opens the vault.
+        let old_store: Arc<keyring_core::CredentialStore> =
+            Store::new(&dir, unlock(Some(old_pass))).unwrap();
+        assert!(
+            old_store
+                .build("omnifob", "aws-sso/Acme/token", None)
+                .unwrap()
+                .get_password()
+                .is_err()
+        );
+
+        // New passphrase opens every secret across default and custom services.
+        let new_store: Arc<keyring_core::CredentialStore> =
+            Store::new(&dir, unlock(Some(new_pass))).unwrap();
+        assert_eq!(
+            new_store
+                .build("omnifob", "aws-sso/Acme/token", None)
+                .unwrap()
+                .get_password()
+                .unwrap(),
+            "secret-a"
+        );
+        assert_eq!(
+            new_store
+                .build("other-app", "Key.One", None)
+                .unwrap()
+                .get_password()
+                .unwrap(),
+            "secret-b"
+        );
     }
 }

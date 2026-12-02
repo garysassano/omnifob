@@ -424,7 +424,7 @@ What it does not protect against:
 - `OMNIFOB_VAULT_PASSPHRASE` puts the passphrase in the process's environment, readable by the same user and by root; it is for automation that has a secret store of its own.
 - The file names, which name integrations and profiles, as the DPAPI files on WSL do.
 
-There is no passphrase change or recovery yet: a forgotten passphrase means deleting the directory and signing in again. The vault is opt-in, and the native keychains stay the default wherever one exists.
+There is no passphrase recovery: a forgotten passphrase means deleting the directory and signing in again. `fob vault lock` clears the derived key cached in the kernel keyring without rebooting, and `fob vault passwd` re-keys every sealed file with a new passphrase and the current iteration count without signing in again. The vault is opt-in, and the native keychains stay the default wherever one exists.
 
 ## 2026-11-25: CI checks Markdown, YAML and the shell script, and caches Cargo outside releases
 
