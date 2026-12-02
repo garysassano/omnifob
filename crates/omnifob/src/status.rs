@@ -106,7 +106,11 @@ impl App {
                         row
                     })
                     .collect();
-                println!("{}", serde_json::to_string_pretty(&rows)?);
+                let value = json!({
+                    "results": rows,
+                    "warnings": crate::logging::warnings_json(),
+                });
+                println!("{}", serde_json::to_string_pretty(&value)?);
             }
         }
         Ok(exit)
@@ -221,6 +225,7 @@ impl App {
                 "active_expires_at": active.as_ref().and_then(|a| a.1),
                 "integrations": integrations,
                 "skills": skills,
+                "warnings": crate::logging::warnings_json(),
             });
             println!("{}", serde_json::to_string_pretty(&value)?);
             return Ok(code);

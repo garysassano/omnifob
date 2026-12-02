@@ -74,7 +74,7 @@ fob-error: {"code":"login_required","integration":"acme","message":"getting cred
 | `integration_not_found` | `integration`, `configured`                       | No integration of that name.                                                                                                        |
 | `other`                 |                                                   | Anything else; the message says what.                                                                                               |
 
-`fob check --json` and `fob status --check --json` give a failed check's `code` too. Outside `fob exec` (which keeps exit status `125` per `env`'s convention), commands exit with status `3` when sign-in is required (`login_required`) and `1` on other failures, so scripts can detect expired sign-ins without parsing stderr. Codes keep their meaning across releases; new ones may be added.
+`fob check --json` (`{ "results": [...], "warnings": [...] }`) and `fob status --check --json` give a failed check's `code` too, and `--json` outputs on `status`, `list`, `sync`, `check` and `discover aws` include a `warnings` array (`message`, plus `integration` and `run` where one applies). On stderr, warnings print as `fob: warning: <message>` unless `OMNIFOB_LOG` is set for debugging. Outside `fob exec` (which keeps exit status `125` per `env`'s convention), commands exit with status `3` when sign-in is required (`login_required`) and `1` on other failures, so scripts can detect expired sign-ins without parsing stderr. Codes keep their meaning across releases; new ones may be added.
 
 ## Audit log
 

@@ -191,7 +191,7 @@ impl App {
         for permission in &template.optional {
             eprintln!("       {permission} (when available)");
         }
-        self.sync(&[integration.to_string()]).await
+        self.sync(&[integration.to_string()], false).await
     }
 }
 

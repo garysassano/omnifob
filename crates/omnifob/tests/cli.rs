@@ -687,9 +687,11 @@ async fn sync_and_list() {
     let (stdout, _) = fob.ok(&["list", "prod", "admin"]);
     assert_eq!(lines(&stdout), ["acme/prod/Admin"]);
     let (stdout, _) = fob.ok(&["list", "--json"]);
-    let profiles: Value = serde_json::from_str(&stdout).unwrap();
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    let profiles = &body["profiles"];
     assert_eq!(profiles[0]["id"], "acme/dev/Admin");
     assert_eq!(profiles.as_array().unwrap().len(), 2);
+    assert!(body["warnings"].is_array(), "{body}");
     let stderr = fob.fails(&["creds", "nothing-matches"]);
     assert!(
         stderr.contains("no profile matches 'nothing-matches'"),
@@ -717,8 +719,9 @@ async fn one_account_is_listed_by_access_with_the_role_each_chained_one_comes_fr
 
     let rows = |args: &[&str]| -> Vec<(String, Value, Value)> {
         let (stdout, _) = fob.ok(args);
-        let rows: Value = serde_json::from_str(&stdout).unwrap();
-        rows.as_array()
+        let body: Value = serde_json::from_str(&stdout).unwrap();
+        body["profiles"]
+            .as_array()
             .unwrap()
             .iter()
             .map(|r| {
@@ -970,9 +973,10 @@ async fn failures_carry_a_code_for_agents_and_scripts() {
     let check_out = fob.run(&["check", "--json"]);
     assert_eq!(check_out.status.code(), Some(3));
     let (stdout, _) = texts(&check_out);
-    let rows: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(rows[0]["code"], "login_required", "{rows}");
-    assert_eq!(rows[0]["two_step"], true, "{rows}");
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    let rows = &body["results"];
+    assert_eq!(rows[0]["code"], "login_required", "{body}");
+    assert_eq!(rows[0]["two_step"], true, "{body}");
     // Non-exec commands requiring login exit with status 3.
     let creds_out = fob.run(&["creds", "acme/dev/Admin"]);
     assert_eq!(creds_out.status.code(), Some(3));
@@ -983,10 +987,11 @@ async fn failures_carry_a_code_for_agents_and_scripts() {
     let tok_check = fob.run(&["check", "--integration", "tok", "--json"]);
     assert_eq!(tok_check.status.code(), Some(3));
     let (stdout, _) = texts(&tok_check);
-    let rows: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(rows[0]["code"], "login_required", "{rows}");
-    assert_eq!(rows[0]["two_step"], false, "{rows}");
-    assert!(rows[0].get("start").is_none(), "{rows}");
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    let rows = &body["results"];
+    assert_eq!(rows[0]["code"], "login_required", "{body}");
+    assert_eq!(rows[0]["two_step"], false, "{body}");
+    assert!(rows[0].get("start").is_none(), "{body}");
 
     fob.write_config("[integrations.acme\nbroken");
     let error = error_line(&fob.run_as_agent(&["list"]));
@@ -1059,7 +1064,10 @@ async fn profiles_are_picked_by_account_and_role() {
     // fails, but for the profile they named.
     let output = fob.run(&["check", "--account-id", "222222222222", "--json"]);
     let checked: Value = serde_json::from_str(&texts(&output).0).unwrap();
-    assert_eq!(checked[0]["profile"], "acme/prod/Admin", "{checked}");
+    assert_eq!(
+        checked["results"][0]["profile"], "acme/prod/Admin",
+        "{checked}"
+    );
     assert!(
         fob.fails(&["check", "--integration", "acme", "--role", "Admin"])
             .contains("cannot be used with")
@@ -2425,16 +2433,17 @@ async fn status_and_check_print_json() {
     let output = fob.run(&["check", "--json"]);
     assert!(!output.status.success());
     let checked: Value = serde_json::from_str(&texts(&output).0).unwrap();
-    assert_eq!(checked[0]["integration"], "acme");
-    assert_eq!(checked[0]["ok"], true);
-    assert_eq!(checked[1]["integration"], "other");
-    assert_eq!(checked[1]["ok"], false);
+    assert_eq!(checked["results"][0]["integration"], "acme");
+    assert_eq!(checked["results"][0]["ok"], true);
+    assert_eq!(checked["results"][1]["integration"], "other");
+    assert_eq!(checked["results"][1]["ok"], false);
     assert!(
-        checked[1]["detail"]
+        checked["results"][1]["detail"]
             .as_str()
             .unwrap()
             .contains("fob login other")
     );
+    assert!(checked["warnings"].is_array(), "{checked}");
 
     let (stdout, _) = fob.ok(&["check", "--integration", "acme"]);
     assert_eq!(lines(&stdout).len(), 1, "{stdout}");
@@ -2446,8 +2455,8 @@ async fn status_and_check_print_json() {
     let output = fob.run(&["check", "acme/prod/Admin", "--json"]);
     assert!(!output.status.success());
     let checked: Value = serde_json::from_str(&texts(&output).0).unwrap();
-    assert_eq!(checked[0]["profile"], "acme/prod/Admin");
-    assert_eq!(checked[0]["ok"], false);
+    assert_eq!(checked["results"][0]["profile"], "acme/prod/Admin");
+    assert_eq!(checked["results"][0]["ok"], false);
 
     // Several full ids check each profile, in the order given, for an
     // agent too; words that are not all full ids still search for one.
@@ -2457,14 +2466,14 @@ async fn status_and_check_print_json() {
             &["check", "acme/prod/Admin", "acme/dev/Admin", "--json"],
         );
         let checked: Value = serde_json::from_str(&texts(&output).0).unwrap();
-        assert_eq!(checked.as_array().unwrap().len(), 2, "{checked}");
-        assert_eq!(checked[0]["profile"], "acme/prod/Admin");
-        assert_eq!(checked[1]["profile"], "acme/dev/Admin");
+        assert_eq!(checked["results"].as_array().unwrap().len(), 2, "{checked}");
+        assert_eq!(checked["results"][0]["profile"], "acme/prod/Admin");
+        assert_eq!(checked["results"][1]["profile"], "acme/dev/Admin");
     }
     let output = fob.run(&["check", "prod", "Admin", "--json"]);
     let checked: Value = serde_json::from_str(&texts(&output).0).unwrap();
-    assert_eq!(checked.as_array().unwrap().len(), 1, "{checked}");
-    assert_eq!(checked[0]["profile"], "acme/prod/Admin");
+    assert_eq!(checked["results"].as_array().unwrap().len(), 1, "{checked}");
+    assert_eq!(checked["results"][0]["profile"], "acme/prod/Admin");
 }
 
 /// `fob list` labels each profile's environment and access level, from
@@ -2480,7 +2489,8 @@ async fn profiles_are_listed_with_labels_and_sign_in_state() {
     );
     fob.write_config(&config);
     let (stdout, _) = fob.ok(&["list", "--json"]);
-    let profiles: Value = serde_json::from_str(&stdout).unwrap();
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    let profiles = &body["profiles"];
     let dev = &profiles[0];
     assert_eq!(dev["id"], "acme/dev/Admin");
     assert_eq!(dev["env"], "dev", "{dev}");
@@ -2511,8 +2521,8 @@ async fn profiles_are_listed_with_labels_and_sign_in_state() {
     let (stdout, _) = texts(&fob.run_as_agent(&["list"]));
     assert!(lines(&stdout)[0].ends_with("(signed out)"), "{stdout}");
     let (stdout, _) = fob.ok(&["list", "--json"]);
-    let profiles: Value = serde_json::from_str(&stdout).unwrap();
-    assert_eq!(profiles[0]["sign_in"], "signed_out");
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(body["profiles"][0]["sign_in"], "signed_out");
 }
 
 /// Under an agent, `fob list` shows every profile but marks the ones
@@ -2534,7 +2544,8 @@ async fn an_agent_sees_which_profiles_are_closed_to_it() {
     );
     assert!(!stdout.contains("OMNIFOB_AGENT"), "{stdout}");
     let output = fob.run_as_agent(&["list", "--json"]);
-    let profiles: Value = serde_json::from_str(&texts(&output).0).unwrap();
+    let body: Value = serde_json::from_str(&texts(&output).0).unwrap();
+    let profiles = &body["profiles"];
     assert_eq!(profiles[0]["open_to_agents"], true);
     assert_eq!(profiles[1]["open_to_agents"], false);
     // People see the list as it is.
@@ -5093,5 +5104,109 @@ fn gh_passes_through_local_and_enterprise_commands_and_handles_bare_repos() {
     assert!(
         stderr.contains("no GitHub account is signed in"),
         "{stderr}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn warnings_format_as_fob_warning_and_appear_in_json_output() {
+    let server = MockServer::start().await;
+    let fob = Fob::new("warnings").with_server(&server);
+    let mut config = portal_config("acme");
+    config.push_str("\n[integrations.old]\ntype = \"github\"\nusername = \"octocat\"\n");
+    config.push_str(&format!("\n{}", portal_config("other")));
+    fob.write_config(&config);
+    fob.sign_in("acme");
+    // Write a keychain entry in an older shape that cannot be decoded.
+    let old_secret = fob.secret("github/old/token");
+    std::fs::create_dir_all(old_secret.parent().unwrap()).unwrap();
+    std::fs::write(&old_secret, r#"{"token":"gho_old"}"#).unwrap();
+    mount_portal(&server, &[("111111111111", "Dev")]).await;
+
+    // Default stderr format: `fob: warning: ...` with no Rust module path.
+    let (stdout, stderr) = fob.ok(&["status", "--json"]);
+    assert!(
+        stderr.contains("fob: warning: ignoring keychain entry 'github/old/token'"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("WARN omnifob_core::"), "{stderr}");
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    let warnings = body["warnings"].as_array().unwrap();
+    let old_warn = warnings
+        .iter()
+        .find(|w| {
+            w["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("github/old/token"))
+        })
+        .unwrap_or_else(|| panic!("expected warning for github/old/token in {body}"));
+    assert_eq!(old_warn["integration"], "old");
+    assert_eq!(old_warn["run"], "fob login old");
+
+    // With `OMNIFOB_LOG`, debugging output keeps the tracing target format
+    // while `--json` still captures the warnings.
+    let output = fob
+        .command(&["status", "--json"])
+        .env("OMNIFOB_LOG", "warn")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("omnifob_core::store"), "{stderr}");
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        body["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| { w["integration"] == "old" && w["run"] == "fob login old" }),
+        "{body}"
+    );
+
+    // `fob sync --json` reports synced integrations and warnings.
+    let (stdout, stderr) = fob.ok(&["sync", "acme", "--json"]);
+    assert!(!stderr.contains("fob: acme: 1 profile"), "{stderr}");
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(body["integrations"][0]["name"], "acme", "{body}");
+    assert_eq!(body["integrations"][0]["profiles"], 1, "{body}");
+    assert!(body["warnings"].is_array(), "{body}");
+
+    // `fob list --json` wraps profiles and includes skipped-integration warnings.
+    let (stdout, stderr) = fob.ok(&["list", "--json"]);
+    assert!(
+        stderr.contains("fob: warning: skipping 'other': not signed in (`fob login other`)"),
+        "{stderr}"
+    );
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        body["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "acme/dev/Admin"),
+        "{body}"
+    );
+    assert!(
+        body["warnings"].as_array().unwrap().iter().any(|w| {
+            w["integration"] == "other"
+                && w["run"] == "fob login other"
+                && w["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("skipping 'other'"))
+        }),
+        "{body}"
+    );
+
+    // `fob check --json` wraps results and includes warnings.
+    let output = fob.run(&["check", "--json"]);
+    let (stdout, _) = texts(&output);
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(body["results"].as_array().unwrap().len(), 3, "{body}");
+    assert!(
+        body["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| { w["integration"] == "old" && w["run"] == "fob login old" }),
+        "{body}"
     );
 }

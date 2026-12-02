@@ -811,6 +811,7 @@ fn discovery_json(
         "skipped": skipped,
         "unreadable": discovery.unreadable,
         "hidden_tooling_roles": hidden,
+        "warnings": crate::logging::warnings_json(),
     })
 }
 

@@ -63,7 +63,7 @@ Under a coding agent, fob never guesses and takes only full ids; see [Coding age
 
 `fob list` shows each profile with its environment and access level ([how they are worked out](configuration.md#environments-and-access-levels)). Piped into another program, plain `fob list` prints only the ids.
 
-`fob list --json` gives `env`, `access`, where each came from (`env_source` and `access_source`: `config`, `permissions` or `name`) and the integration's `sign_in` (`signed_in`, `needs_check`, `signed_out` or `unknown`); a chained or cross-partition profile also has `via`, the Identity Center profile it is assumed from, which the table shows as a note.
+`fob list --json` returns `{ "profiles": [...], "warnings": [...] }`. Each profile gives `env`, `access`, where each came from (`env_source` and `access_source`: `config`, `permissions` or `name`) and the integration's `sign_in` (`signed_in`, `needs_check`, `signed_out` or `unknown`); a chained or cross-partition profile also has `via`, the Identity Center profile it is assumed from, which the table shows as a note. `warnings` (also present in `fob status --json`, `fob check --json`, `fob sync --json` and `fob discover aws --json`) lists any warnings emitted during the command, each with `message` and, when one applies, `integration` and the `run` command that fixes it.
 
 `fob list --account <account ID or profile>` lists the profiles of one account, from least to most access and those without an access label last, with the roles chained from them: where to look when a role is denied.
 

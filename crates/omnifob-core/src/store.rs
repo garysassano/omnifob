@@ -231,13 +231,46 @@ pub fn get<T: DeserializeOwned>(key: &str) -> anyhow::Result<Option<T>> {
             let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
             if !warned.iter().any(|k| k == key) {
                 warned.push(key.to_string());
-                tracing::warn!(
-                    "ignoring keychain entry '{key}', which this omnifob cannot read ({e}); sign in again to replace it"
-                );
+                if let Some(integration) = sign_in_integration(key) {
+                    let run = format!("fob login {integration}");
+                    tracing::warn!(
+                        integration,
+                        run = run.as_str(),
+                        "ignoring keychain entry '{key}', which this omnifob cannot read ({e}); sign in again to replace it"
+                    );
+                } else {
+                    tracing::warn!(
+                        "ignoring keychain entry '{key}', which this omnifob cannot read ({e}); sign in again to replace it"
+                    );
+                }
             }
             Ok(None)
         }
     }
+}
+
+/// The integration a sign-in keychain key belongs to, when signing in again
+/// with `fob login <integration>` replaces it.
+fn sign_in_integration(key: &str) -> Option<&str> {
+    let mut parts = key.split('/');
+    let provider = parts.next()?;
+    let integration = parts.next()?;
+    let kind = parts.next()?;
+    if parts.next().is_some() || integration.is_empty() {
+        return None;
+    }
+    let is_sign_in = matches!(
+        (provider, kind),
+        ("aws-sso", "token")
+            | ("aws-login", "session")
+            | ("aws-iam", "key")
+            | ("azure", "oauth")
+            | ("gcp", "oauth")
+            | ("cloudflare", "oauth" | "bootstrap")
+            | ("github", "token" | "app")
+            | ("token", "secrets")
+    );
+    is_sign_in.then_some(integration)
 }
 
 pub fn set<T: Serialize>(key: &str, value: &T) -> anyhow::Result<()> {

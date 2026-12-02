@@ -45,7 +45,6 @@ use crate::exec::{creds_output, exec, expiry_note};
 use crate::import_export::{
     DiscoverOutput, discover_aws, export_aws_config, export_gcp_adc, import_aws,
 };
-use crate::logging::log_subscriber;
 use crate::shell::Shell;
 
 /// Exit status returned by non-`exec` commands when sign-in is required
@@ -71,13 +70,7 @@ pub fn main() -> ExitCode {
     config_for_completion();
     clap_complete::CompleteEnv::with_factory(command).complete();
 
-    use tracing_subscriber::util::SubscriberInitExt;
-    log_subscriber(
-        tracing_subscriber::EnvFilter::try_from_env("OMNIFOB_LOG")
-            .unwrap_or_else(|_| "warn".into()),
-        std::io::stderr,
-    )
-    .init();
+    logging::init_logging();
 
     // Styled names and notes in fob's own output follow the same rule as
     // the log, so a coding agent in a terminal gets plain text.
@@ -460,7 +453,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             if wait {
                 app.login_wait(&integration).await?;
-                app.sync(std::slice::from_ref(&integration)).await?;
+                app.sync(std::slice::from_ref(&integration), false).await?;
                 return Ok(ExitCode::SUCCESS);
             }
             app.login(
@@ -472,7 +465,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 force,
             )
             .await?;
-            app.sync(std::slice::from_ref(&integration)).await?;
+            app.sync(std::slice::from_ref(&integration), false).await?;
         }
         Command::Logout { all: true, .. } => app.logout_all().await?,
         Command::Logout { integration, .. } => {
@@ -552,7 +545,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             .await?
         }
         Command::Rename { old, new } => app.rename(&old, &new)?,
-        Command::Sync { integrations } => app.sync(&integrations).await?,
+        Command::Sync { integrations, json } => app.sync(&integrations, json).await?,
         Command::List {
             query: words,
             json,
@@ -858,7 +851,7 @@ fn load_profiles(command: &Command) -> anyhow::Result<ProfileCache> {
     };
     match profiles_file().and_then(|file| ProfileCache::load(&file)) {
         Err(e) if tolerant => {
-            eprintln!("fob: ignoring the discovered profiles: {e:#}");
+            tracing::warn!(run = "fob sync", "ignoring the discovered profiles: {e:#}");
             Ok(ProfileCache::default())
         }
         other => other,
