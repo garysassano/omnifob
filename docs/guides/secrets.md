@@ -15,7 +15,7 @@ On a machine without a keychain that survives reboots (a headless Linux server, 
 
 - The first command that stores a secret asks for a new passphrase (at least 12 characters).
 - The passphrase is asked again only after a reboot: the key derived from it is kept in the kernel keyring until then (`OMNIFOB_VAULT_KEY_CACHE=0` asks every time). Run `fob vault lock` to clear the cached key without rebooting.
-- Run `fob vault passwd` to re-key the vault with a new passphrase and the current iteration count without signing in again.
+- Run `fob vault passwd` to re-key the vault with a new passphrase and the current iteration count without signing in again. It asks for the current passphrase (unless the key is cached), then the new one. Other fob commands wait while it writes, and notice the new key afterwards; one stopped part-way (a crash, a power cut) is finished or undone by the next command that opens the vault, which says which.
 - Scripts and services pass it in `OMNIFOB_VAULT_PASSPHRASE`, which fob removes from the environment of the commands and credential helpers it runs.
 - Each secret is encrypted with AES-256-GCM under a key derived with PBKDF2-HMAC-SHA256 (600,000 iterations).
 - The passphrase cannot be recovered: forgetting it means deleting the directory and signing in to every integration again.
