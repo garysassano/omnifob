@@ -1142,8 +1142,22 @@
               "description": "Non-secret variables exported along with the secrets.",
               "type": "object"
             },
+            "verify": {
+              "default": true,
+              "description": "`false` stores the token without checking it, even for a preset that\nhas a check.",
+              "type": "boolean"
+            },
+            "verify_forbidden_is_valid": {
+              "default": false,
+              "description": "Whether a 403 from `verify_url` still proves the token valid, for\nproviders whose narrowly scoped tokens may not read it.",
+              "type": "boolean"
+            },
+            "verify_header": {
+              "description": "Header that carries the token to `verify_url` as it is, such as\n`PRIVATE-TOKEN`, instead of `Authorization: Bearer <token>`.",
+              "type": "string"
+            },
             "verify_url": {
-              "description": "URL that answers 2xx when the token is sent as a bearer token; it\nneeds exactly one secret, and replaces the preset's check.",
+              "description": "URL that answers 2xx when the token is sent as a bearer token (or in\n`verify_header`); it needs exactly one secret, and replaces the\npreset's check.",
               "type": "string"
             }
           },

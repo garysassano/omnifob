@@ -169,3 +169,60 @@ async fn a_provider_without_a_check_stores_the_token_as_given() {
         assert_eq!(creds.env[&var], "FlyV1 fm2_x");
     }
 }
+
+#[tokio::test]
+async fn verify_header_and_forbidden_is_valid_shape_the_check() {
+    let _scratch = Scratch::new("omnifob-token-test", Endpoints::default());
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/me"))
+        .and(header("PRIVATE-TOKEN", "scoped"))
+        .respond_with(ResponseTemplate::new(403))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    // A 403 is a rejection unless the config says it proves the token.
+    let strict = config(&server, "verify_header = \"PRIVATE-TOKEN\"");
+    let err = token::login("t", &strict, token("scoped"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the token was rejected (403"), "{err}");
+
+    let lenient = config(
+        &server,
+        "verify_header = \"PRIVATE-TOKEN\"\nverify_forbidden_is_valid = true",
+    );
+    token::login("t", &lenient, token("scoped")).await.unwrap();
+    assert_eq!(
+        token::credentials("t", &lenient).unwrap().env["EXAMPLE_TOKEN"],
+        "scoped"
+    );
+}
+
+#[tokio::test]
+async fn verify_false_stores_a_preset_token_unchecked() {
+    let _scratch = Scratch::new("omnifob-token-test", Endpoints::default());
+    // Hetzner's check would reach the real API; `verify = false` skips it.
+    let text = "[integrations.hz]\ntype = \"token\"\npreset = \"hetzner\"\nverify = false\n";
+    let Integration::Token(config) = Config::parse(text)
+        .unwrap()
+        .integrations
+        .remove("hz")
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    token::login("hz", &config, token("unchecked"))
+        .await
+        .unwrap();
+    assert_eq!(
+        token::check("hz", &config).await.unwrap(),
+        "token stored; not checked, as `verify = false` asks"
+    );
+    assert_eq!(
+        token::credentials("hz", &config).unwrap().env["HCLOUD_TOKEN"],
+        "unchecked"
+    );
+}

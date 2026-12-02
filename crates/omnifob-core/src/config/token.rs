@@ -27,14 +27,31 @@ pub struct TokenConfig {
     pub account: Option<String>,
     #[serde(default)]
     pub console: Option<String>,
-    /// URL that answers 2xx when the token is sent as a bearer token; it
-    /// needs exactly one secret, and replaces the preset's check.
+    /// URL that answers 2xx when the token is sent as a bearer token (or in
+    /// `verify_header`); it needs exactly one secret, and replaces the
+    /// preset's check.
     #[serde(default)]
     pub verify_url: Option<String>,
+    /// Header that carries the token to `verify_url` as it is, such as
+    /// `PRIVATE-TOKEN`, instead of `Authorization: Bearer <token>`.
+    #[serde(default)]
+    pub verify_header: Option<String>,
+    /// Whether a 403 from `verify_url` still proves the token valid, for
+    /// providers whose narrowly scoped tokens may not read it.
+    #[serde(default)]
+    pub verify_forbidden_is_valid: bool,
+    /// `false` stores the token without checking it, even for a preset that
+    /// has a check.
+    #[serde(default = "yes")]
+    pub verify: bool,
     /// The browser in `[browsers]` that this integration's sign-ins and
     /// consoles open in; by default the system's.
     #[serde(default)]
     pub browser: Option<String>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl TokenConfig {
@@ -100,6 +117,35 @@ impl TokenConfig {
                 ));
             }
         }
+        if !self.verify {
+            for (key, set) in [
+                ("verify_url", self.verify_url.is_some()),
+                ("verify_header", self.verify_header.is_some()),
+                ("verify_forbidden_is_valid", self.verify_forbidden_is_valid),
+            ] {
+                if set {
+                    return Err(format!(
+                        "{key} describes a check, which `verify = false` turns off; drop one of them"
+                    ));
+                }
+            }
+        }
+        if self.verify_url.is_none() {
+            for (key, set) in [
+                ("verify_header", self.verify_header.is_some()),
+                ("verify_forbidden_is_valid", self.verify_forbidden_is_valid),
+            ] {
+                if set {
+                    return Err(format!(
+                        "{key} applies to the check at `verify_url`, which is not set"
+                    ));
+                }
+            }
+        }
+        if let Some(header) = &self.verify_header {
+            reqwest::header::HeaderName::from_bytes(header.as_bytes())
+                .map_err(|_| format!("verify_header '{header}' is not an HTTP header name"))?;
+        }
         if let Some(url) = &self.verify_url {
             let parsed = parse_url("verify_url", url)?;
             // The token goes to this URL: only over TLS, or to this machine.
@@ -125,8 +171,7 @@ impl TokenConfig {
             };
             if secrets != 1 {
                 return Err(format!(
-                    "verify_url sends the token as a bearer token, so it needs exactly one \
-                     secret, not {secrets}"
+                    "verify_url is sent one token, so it needs exactly one secret, not {secrets}"
                 ));
             }
         }
@@ -161,6 +206,8 @@ mod tests {
         };
         assert!(token("preset = \"hetzner\"\nvars = { HCLOUD_ENDPOINT = \"x\" }\nconsole = \"https://x.test/\"").is_ok());
         assert!(token("verify_url = \"http://127.0.0.1:8080/me\"\n[integrations.t.secrets]\nkey = [\"MY_KEY\"]").is_ok());
+        assert!(token("preset = \"hetzner\"\nverify_url = \"https://x.test/me\"\nverify_header = \"PRIVATE-TOKEN\"\nverify_forbidden_is_valid = true").is_ok());
+        assert!(token("preset = \"hetzner\"\nverify = false").is_ok());
         for (extra, message) in [
             ("", "needs a `preset` or a `secrets` table"),
             (
@@ -202,6 +249,26 @@ mod tests {
             (
                 "preset = \"scaleway\"\nverify_url = \"https://x.test/\"",
                 "needs exactly one secret, not 2",
+            ),
+            (
+                "preset = \"hetzner\"\nverify = false\nverify_url = \"https://x.test/\"",
+                "verify_url describes a check, which `verify = false` turns off",
+            ),
+            (
+                "preset = \"hetzner\"\nverify = false\nverify_forbidden_is_valid = true",
+                "verify_forbidden_is_valid describes a check, which `verify = false` turns off",
+            ),
+            (
+                "preset = \"hetzner\"\nverify_header = \"X-Key\"",
+                "verify_header applies to the check at `verify_url`, which is not set",
+            ),
+            (
+                "preset = \"hetzner\"\nverify_forbidden_is_valid = true",
+                "verify_forbidden_is_valid applies to the check at `verify_url`",
+            ),
+            (
+                "preset = \"hetzner\"\nverify_url = \"https://x.test/\"\nverify_header = \"X Key\"",
+                "verify_header 'X Key' is not an HTTP header name",
             ),
             (
                 "preset = \"hetzner\"\nconsole = \"ftp://x.test/\"",
