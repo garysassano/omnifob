@@ -24,6 +24,8 @@ An integration is something you sign in to once; sync discovers its profiles. Us
 
 ## 2026-10-06: Secrets in the OS keychain through keyring-core
 
+> Updated on 2026-11-25: [An encrypted file vault for machines without a lasting keychain](#2026-11-25-an-encrypted-file-vault-for-machines-without-a-lasting-keychain) is the encrypted-file store this entry deferred.
+
 `keyring` v4 itself says applications should link `keyring-core` and pick stores. macOS Keychain, Windows Credential Manager, Secret Service on Linux, falling back to kernel keyutils when no Secret Service is running (WSL, servers). keyutils loses secrets on reboot; acceptable for now. Revisit an encrypted-file store (wrangler has one, `db-keystore` exists) if that annoys.
 
 ## 2026-10-06: AWS device flow first
@@ -60,6 +62,8 @@ Changes go through a pull request, squash-merged after CI passes, matching the r
 
 ## 2026-10-07: No profile aliases for now
 
+> Updated on 2026-11-25: the per-directory default is `[directories]` ([Default profiles per directory, in the user's config, and not for agents](#2026-11-25-default-profiles-per-directory-in-the-users-config-and-not-for-agents)).
+
 Profile ids are long (`<integration>/<account>/<role or template>`), but they are rarely typed: any words that match one profile select it, a whole-segment match wins, and shell completion fills in the rest. Aliases would add a second naming scheme to learn and keep in sync for little gain. The repeated case, the same profile in the same project, is better served by a per-directory default profile, which is planned. Revisit if real collisions keep forcing long queries; an alias would then be an exact match checked before word matching, so it never changes what existing queries select.
 
 ## 2026-10-09: Cloudflare browser sign-in as its own type
@@ -72,7 +76,7 @@ A sign-in can only mint permissions whose scope the consent granted; Cloudflare 
 
 ## 2026-10-09: GitHub accounts stay with git and Git Credential Manager
 
-> Superseded on 2026-12-01: [GitHub sign-ins move into omnifob](#2026-12-01-github-sign-ins-move-into-omnifob).
+> Superseded on 2026-12-01: [GitHub sign-ins move into omnifob](#2026-12-01-github-sign-ins-move-into-omnifob). Its per-directory profiles came back on 2026-11-25, in omnifob's config as it asked ([Default profiles per directory, in the user's config, and not for agents](#2026-11-25-default-profiles-per-directory-in-the-users-config-and-not-for-agents)).
 
 omnifob briefly gained per-directory profiles, a git credential helper and a GitHub sign-in, meant to replace a hand-written gh wrapper that picks a GitHub account per directory. All three were reverted before any release.
 
@@ -92,9 +96,13 @@ Each refresh returns a new refresh token, and omnifob treats the old one as spen
 
 ## 2026-11-08: IAM users through STS sessions, like aws-vault
 
+> Partly superseded on 2026-11-18: STS counts these roles as role chaining, so they last at most an hour ([An IAM user's roles last at most an hour](#2026-11-18-an-iam-users-roles-last-at-most-an-hour)); `no_session` roles reach 12 hours ([`no_session` roles for IAM users](#2026-11-25-no_session-roles-for-iam-users)).
+
 granted and aws-vault both support IAM users, and some accounts still have them. omnifob stores the access key in the keychain and never exports it: profiles get a `GetSessionToken` session, and roles are assumed with that session rather than with the key. Roles then get sessions of up to 12 hours (role chaining would cap them at one), and one MFA code covers every role for the session's length. Long-lived keys stay discouraged; this keeps them off disk and out of environments where they exist anyway.
 
 ## 2026-11-08: MFA codes through a prompt the embedder registers
+
+> Updated on 2026-11-16 and 2026-11-27: the message names `fob exec <id> -- true` rather than `fob creds`, which would print the credentials ([Commands run by a coding agent get no printed credentials and no guessing](#2026-11-16-commands-run-by-a-coding-agent-get-no-printed-credentials-and-no-guessing)), and carries the `mfa_required` code ([Failures carry a code for agents and scripts](#2026-11-27-failures-carry-a-code-for-agents-and-scripts)).
 
 `omnifob-core` stays usable as a library, so it never reads the terminal. The command line registers a prompt when stdin and stderr are terminals; elsewhere (background renewal, `credential_process` without a terminal) a profile that needs a code fails with a message saying to run `fob creds` in a terminal first. Fetches are serialized per profile, so parallel `credential_process` calls ask once and share the result.
 
@@ -196,6 +204,8 @@ The store writes secrets unencrypted, so it is built to be hard to choose by acc
 
 ## 2026-11-16: A browser per integration, defined once in `[browsers]`
 
+> Superseded on 2026-11-27: browsers are typed, and a raw command is `type = "command"` ([Typed browsers, with console isolation on by default](#2026-11-27-typed-browsers-with-console-isolation-on-by-default)).
+
 People keep separate identities in separate browsers or browser profiles (a personal Firefox profile, a work Chrome profile), and an IAM Identity Center portal session lives in the profile its sign-in opened in. omnifob opened every URL in the system's default browser, so one identity's sign-in landed in another's profile. Browsers are now defined once, under `[browsers.<name>]` as a command with `{url}` in an argument, and an integration names one with `browser`; integrations without it keep the default browser.
 
 The assignment sits on the integration because the integration is what signs in: one Identity Center start URL, Google account or Entra ID account, whose session has to stay in one profile. Defining browsers apart lets one identity's integrations (its AWS portal, Google account and Cloudflare sign-in) share a profile without repeating the command. The same browser opens `fob console`, so the console opens next to the portal session. A console URL is a one-time federation link that works in any profile, so per-profile console browsers (matched by profile id patterns) would be possible; they are left out until there is a need, since the AWS console can hold several identities in one browser profile.
@@ -209,6 +219,8 @@ granted has one browser for the console and optionally another for SSO sign-in, 
 The loopback listener answered the browser with one line of plain text, which browsers show as an unstyled page that looks broken next to the provider's own pages. The device flow ends on the provider's page ("Request approved" at AWS), but the browser flow ends at the redirect, so the last page is whatever the listener sends; the AWS CLI sends its own HTML page there. omnifob now sends a small self-contained page (no scripts, images or requests) with a green box when the code arrived and a red one when the provider refused, following the browser's light or dark theme. It says the sign-in was approved, not that it is complete, since the code is exchanged for tokens afterwards and the terminal reports the result. It is omnifob's own page, not a copy of AWS's, because the same listener serves the Google, Azure and Cloudflare sign-ins.
 
 ## 2026-11-16: Commands run by a coding agent get no printed credentials and no guessing
+
+> Partly superseded on 2026-11-27: device sign-ins no longer keep an agent waiting, since `fob login --start` and `--wait` split them ([Device sign-ins in two steps](#2026-11-27-device-sign-ins-in-two-steps)).
 
 Coding agents run fob more and more, and three things differ from a person at a terminal: each command starts in a new shell, so `fob env` and `fob use` cannot carry credentials over and agents fall back on printing them; whatever a command prints is kept in the agent's context and transcripts; and nobody answers a prompt, while some harnesses still give commands a terminal. fob now recognises an agent by the variables agents set (`CLAUDECODE`, `CODEX_SANDBOX`, `GEMINI_CLI`, `CURSOR_AGENT`, `COPILOT_AGENT_SESSION_ID`, the last as the Azure CLI uses it), with `OMNIFOB_AGENT` to name one the list misses or to turn detection off. Detection by marker is unreliable, hence the switch, and the markers are documented as best effort.
 
@@ -241,6 +253,8 @@ The session, DPoP key included, is kept in the keychain like other providers' se
 There is one profile per integration, the signed-in identity. Roles assumed from it would be role chaining (an hour at most), and nothing asks for them yet. (Update 2026-11-25: they were asked for, and `[integrations.<name>.roles.<label>]` adds them, capped at an hour; see the entry of that date.)
 
 ## 2026-11-21: AWS consoles opened apart, one per profile
+
+> Superseded on 2026-11-27 and 2026-12-01: isolation is on by default, its values are `profile` and `container` ([Typed browsers, with console isolation on by default](#2026-11-27-typed-browsers-with-console-isolation-on-by-default)), and it applies in the default browser too ([AWS consoles kept apart in the default browser](#2026-12-01-aws-consoles-kept-apart-in-the-default-browser)). Container colours come from the config ([Firefox containers coloured per profile pattern](#2026-11-25-firefox-containers-coloured-per-profile-pattern)).
 
 A federation sign-in replaces the console session in the browser, so `fob console` for a second AWS profile signed out the first. granted avoids it by opening each profile in its own Chromium profile or Firefox container; omnifob now does the same when a browser sets `isolate`. `chromium-profile` adds `--profile-directory=fob <id segments>`, created by Chrome on first use and reused after, so a profile's console keeps its window and tabs; it lives in the normal user data folder, which works for Windows Chrome from WSL, unlike a `--user-data-dir` omnifob would have to place on the Windows side. granted finds a profile by its display name in `Local State` and rewrites that file to rename it; omnifob names the folder instead and leaves Chrome's files alone. `firefox-container` uses the Granted Containers extension's `ext+granted-containers:` URL, so people coming from granted keep the extension they have. The container is named after the fob profile id; colour and icon are left to the extension, which derives the colour from the name.
 
@@ -291,6 +305,8 @@ The CLI runs on a single-threaded Tokio runtime: everything it does concurrently
 The skill tells agents not to run `fob logout`, `fob revoke`, `fob rename`, `fob login --force`, the `--write` imports and exports or `fob cf add-template` unprompted. fob does not refuse them under an agent: a user who asks the agent to rename an integration or revoke a token would be blocked, and the only way past would be turning agent detection off, which the messages deliberately never suggest. These commands print no credentials, which is what the agent guard is for; the skill and the harness's permission rules govern what the agent decides to do. What fob does change is `fob list`: under an agent with `[agent] profiles` set, it still lists every profile, so the agent can tell the user which one to open, but marks the others `(not open to agents)` (`"open_to_agents": false` in JSON), so the agent does not waste a command on one fob will refuse. Hiding them would make "is not open to agents" errors look like missing profiles.
 
 ## 2026-11-25: Shell start-up does not depend on the config, and renewals lock through the OS
+
+> Updated on 2026-11-28: `fob add` may create the file `--config` names too ([`fob add` writes integrations](#2026-11-28-fob-add-writes-integrations)).
 
 `fob activate`, `fob env --unset` and the guidance of a bare `fob use` or `fob unuse` run before the config and `profiles.json` are read, so a typo in the config no longer breaks every new shell, and `fob unuse` still cleans up. A corrupt `profiles.json` is treated as empty, with a warning, by the commands that rewrite it (`fob sync`, `fob login`), only report on it (`fob status`, `fob logout`) or clear what they can without it (`fob revoke --all`, which reads the Cloudflare tokens from the catalog); the rest fail as before, since they would act on profiles they cannot see. `--config <path>` sets `OMNIFOB_CONFIG` for the process before anything runs, rather than being passed down, so every reader of the config and the `fob renew` that fob starts in the background use the same file. A path given with `--config` has to exist (except for `fob import aws --write`, which may create it): a mistyped path would otherwise read as an empty config. `$OMNIFOB_CONFIG` keeps treating a missing file as an empty config, as the default path does.
 
@@ -344,6 +360,8 @@ The plan was for `fob creds --format gcp-executable` to hand Google's libraries 
 
 ## 2026-11-25: What agents get is marked at the provider, can be shortened, and can be logged
 
+> Partly superseded: since 2026-11-28 `max_ttl` also shortens sessions whose length the provider sets, with STS `GetScopedCredentials` ([Discovery beyond the simulator and Identity Center, and agent sessions cut short](#2026-11-28-discovery-beyond-the-simulator-and-identity-center-and-agent-sessions-cut-short)), and since 2026-12-01 marking at the provider is opt-in ([Provider-side agent marking is opt-in](#2026-12-01-provider-side-agent-marking-is-opt-in-agent-mark--true)).
+
 Under an agent, roles whose config names no `session_name` start sessions named `omnifob-agent`, and minted Cloudflare tokens are named `omnifob-agent <template>`, so CloudTrail and the dashboard tell them from the user's. Session tags were not used: they need `sts:TagSession` in each trust policy, and a role without it would refuse agents outright. Credentials cached by the user's own commands are still handed to agents with their original names; marking those would mean a cache per caller. Under GitHub Copilot's agent, Entra ID token requests carry `COPILOT_AGENT_SESSION_ID` as `client_session`, exactly as the Azure CLI sends it, so Entra ID records the agent session in the token; the protocol was verified in azure-cli's source rather than assumed.
 
 `[agent] max_ttl` caps the lifetime where omnifob chooses it, by asking for that lifetime (which is not cached, as with `--ttl`); where the provider sets it (Identity Center, Google accounts, Azure, console sign-in) nothing can be done, and IAM user sessions and chained roles with MFA are left alone because each new one would ask for a code no one can enter. The cap also applies to the Google ADC endpoint and `--token-file`. It is at least 15 minutes, AWS's shortest session. `[agent] auto_revoke` makes `fob exec` on a Cloudflare profile behave as `--revoke` under an agent.
@@ -384,6 +402,8 @@ The 2026-11-18 entry capped an IAM user's roles at an hour, since STS counts a r
 - `fob login` has nothing to store, and `fob check` runs the program once.
 
 ## 2026-11-25: An encrypted file vault for machines without a lasting keychain
+
+> Updated on 2026-12-01: new vaults use format 2, whose associated data binds more than the key name ([The vault's format 2 binds the format, the domain and the service](#2026-12-01-the-vaults-format-2-binds-the-format-the-domain-and-the-service)).
 
 On a headless Linux server or a container there is no Secret Service, and keyutils forgets everything on reboot, which the 2026-10-06 entry accepted for then, naming an encrypted-file store as the fix if it annoyed; every reboot means signing in to everything again. `OMNIFOB_KEYRING=encrypted-file` keeps the secrets in files instead, one per keychain key, each sealed with AES-256-GCM under a key derived from a passphrase; the key name is the associated data, so a file renamed to another key does not open. Everything comes from `aws-lc-rs`, already in every build. It offers no memory-hard password hash (scrypt, Argon2), so the key is derived with PBKDF2-HMAC-SHA256 at 600,000 iterations, OWASP's recommendation for it, with a random 16 byte salt. The count is stored in the vault's header, with a known value sealed with the key, which tells a wrong passphrase from a damaged file. A new vault needs a passphrase of at least 12 characters.
 
@@ -540,6 +560,8 @@ Tried live from WSL with Windows Firefox as the default and the add-on active: t
 
 ## 2026-12-01: GitHub sign-ins move into omnifob
 
+> Partly superseded the same day: omnifob ships no OAuth app of its own ([GitHub tokens: fine-grained by default, no shared app](#2026-12-01-github-tokens-fine-grained-by-default-no-shared-app)), and each account signs in through an OAuth app of its own by default ([An OAuth app per account by default, a classic token as the fallback](#2026-12-01-an-oauth-app-per-account-by-default-a-classic-token-as-the-fallback)).
+
 omnifob is meant to hold every credential a developer needs, the way mise holds every tool, and GitHub was the one left with Git Credential Manager and a hand-written gh wrapper. This reverses the 2026-10-09 decision, whose objections are answered by a different design rather than dismissed:
 
 - **One mapping, git's.** The account for a repository is still the username git's `includeIf` sets (`credential.https://github.com.username`). `fob git-credential` answers git for the account git asks about, and the `gh` shim reads the same setting, so git, gh and omnifob cannot disagree. `[directories]` is not used for GitHub. October's helper chose by directory and ignored the username, which was the flaw.
@@ -576,6 +598,8 @@ The device flow came with a `client_id` key rather than waiting for omnifob's ow
 
 ## 2026-12-01: GitHub tokens: fine-grained by default, no shared app
 
+> Partly superseded the same day: a pasted token is the fallback to an OAuth app per account, and classic by default again ([An OAuth app per account by default, a classic token as the fallback](#2026-12-01-an-oauth-app-per-account-by-default-a-classic-token-as-the-fallback)).
+
 The pasted token moved from classic to fine-grained. A classic token with `repo` and `workflow`, like Git Credential Manager's, writes to every private repository the account reaches in every organisation, changes their webhooks and collaborators, and never expires; few scopes, much power. A fine-grained token is for one owner, the repositories picked on the page and listed permissions, and expires. GitHub's form takes its name, owner (`target_name`), expiry (`expires_in`) and each permission as query parameters, so `fob login` opens it filled in: `contents` and `pull_requests` and `issues` to write, `metadata`, `actions`, `checks` and `statuses` to read, 30 days. Which repositories it reaches has no parameter and is chosen there. `workflows` is left out, since a token that edits workflows can reach the repository's Actions secrets; it is ticked on the page when needed. One owner per token suits client accounts, which work in one organisation; `owner` names it. `token = "classic"` stays for repositories where the account is an outside collaborator, which fine-grained tokens cannot reach. The expiry comes from GitHub's `GitHub-Authentication-Token-Expiration` header, and `fob status` shows it as the sign-in's end.
 
 omnifob ships no OAuth app of its own. One app for every user puts its owner between all of them and GitHub: deleting it, or GitHub suspending it after someone uses its public client ID for device-code phishing, ends everyone's sign-ins, and organisations that restrict third-party apps would each have to approve it. `client_id` stays for anyone who registers an app, and the next step creates one per user instead: a private GitHub App from a manifest, owned by and installed on the user's own account, whose user tokens last eight hours and renew.
@@ -611,6 +635,10 @@ Renewing a session that had ended hours earlier got `InvalidRequestException` (`
 ## 2026-12-01: Provider-side agent marking is opt-in (`[agent] mark = true`)
 
 Previously, whenever a coding agent ran fob, fob wrote `omnifob-agent` into AWS `RoleSessionName`, `fob exec (agent)` into STS `GetScopedCredentials` descriptions, `omnifob-agent <template>` into Cloudflare token names, and `COPILOT_AGENT_SESSION_ID` into Entra ID `client_session`. The plain AWS CLI, aws-vault and Granted do not disclose whether a person or an agent ran a command in CloudTrail, so advertising an agent by default exposed agent usage in client and organisation audit trails without asking. Marking is now off by default (`[agent] mark = false`) and opt-in via `[agent] mark = true` (and `Agent::mark` in `omnifob-core`). All local agent guardrails (`[agent] profiles`, `max_ttl`, `auto_revoke`, refusing to print credentials, local `[audit]`) stay active regardless.
+
+## 2026-12-01: The vault's format 2 binds the format, the domain and the service
+
+Format 1 of the encrypted-file vault sealed each secret with the bare key name as associated data and the passphrase check with the fixed name `omnifob-vault-check`, so a secret stored under that name had the check's associated data, the format number in the header was bound to nothing, and the keychain `service` appeared neither in the associated data nor in the file name, so a library user with two services shared one file per key. Format 2 seals with the format byte, a domain (`check` or `secret`), the length-prefixed service and the key name, and keeps the files of services other than omnifob's own under `services/<encoded service>/`. A file can then open only as what it was written for. Format 1 support was dropped on 2026-12-02 while omnifob is still `0.x`, along with other backward-compatibility shims; format 1 vaults are rejected cleanly rather than kept readable.
 
 ## 2026-12-02: Conventional Commits in PR titles, and issue labels for tracking
 
