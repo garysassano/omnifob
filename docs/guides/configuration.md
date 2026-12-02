@@ -362,7 +362,14 @@ vars = { UKC_METRO = "fra" }
 type = "token"
 secrets = { token = ["INTERNAL_TOKEN"] }      # any provider: secret name → variables
 verify_url = "https://api.example.com/me"     # optional: must answer 2xx for the token
+verify_header = "X-Api-Key"                   # optional: send the token in this header, not as a bearer token
+verify_forbidden_is_valid = true              # optional: a 403 from verify_url still proves the token
 console = "https://console.example.com"
+
+[integrations.hetzner-offline]
+type = "token"
+preset = "hetzner"
+verify = false              # store the token without checking it
 ```
 
 A `secrets` table replaces the preset's secrets and the fixed variables that come with them (`UNIKRAFT_PROFILE_ENV` for unikraft), so set those under `vars` if you still want them.
@@ -375,6 +382,8 @@ A `secrets` table replaces the preset's secrets and the fixed variables that com
 - For Scaleway, Neon and DigitalOcean a 403 still proves the token, since their narrowly scoped tokens (a Neon organization key, a DigitalOcean token without `account:read`) may not read the URL checked.
 - A provider that cannot be reached or answers 5xx is reported as not checked, so try again later.
 - Fly.io tokens are not checked, since Fly.io has no call that every token, app-scoped deploy tokens included, may make.
+
+`verify_url` replaces the preset's check with a `GET` of that URL, which must be `https://` (or on this machine) and needs an integration with exactly one secret. The token goes as `Authorization: Bearer <token>`, or as it is in the header `verify_header` names. `verify_forbidden_is_valid = true` accepts a 403 there too, for tokens scoped too narrowly to read the URL. `verify = false` turns every check off, the preset's included, for example when the provider's API is reachable only from another network; it cannot be combined with the other `verify_` keys.
 
 ## Any program (`command`)
 

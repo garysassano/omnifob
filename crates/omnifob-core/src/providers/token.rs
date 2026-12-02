@@ -308,17 +308,40 @@ pub async fn login(
 }
 
 /// How an integration's token is checked: `verify_url` with the one secret
-/// as a bearer token, else the preset's check when the integration has the
-/// secrets it uses (a `secrets` table may name others).
+/// as a bearer token or in `verify_header`, else the preset's check when the
+/// integration has the secrets it uses (a `secrets` table may name others).
+/// `verify = false` turns both off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Check {
     pub url: String,
     pub secret: String,
-    pub scheme: AuthScheme,
+    pub auth: Auth,
     pub forbidden_is_valid: bool,
 }
 
+/// How a check sends the secret: [`AuthScheme`] with the header name owned,
+/// since `verify_header` comes from the config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Auth {
+    Bearer,
+    Header(String),
+    Basic { user_var: &'static str },
+}
+
+impl From<AuthScheme> for Auth {
+    fn from(scheme: AuthScheme) -> Self {
+        match scheme {
+            AuthScheme::Bearer => Auth::Bearer,
+            AuthScheme::Header(header) => Auth::Header(header.to_string()),
+            AuthScheme::Basic { user_var } => Auth::Basic { user_var },
+        }
+    }
+}
+
 pub(crate) fn verification(config: &TokenConfig) -> anyhow::Result<Option<Check>> {
+    if !config.verify {
+        return Ok(None);
+    }
     let names: Vec<String> = secrets(config)?.into_iter().map(|(name, _)| name).collect();
     if let Some(url) = &config.verify_url {
         let [only] = names.as_slice() else {
@@ -327,8 +350,11 @@ pub(crate) fn verification(config: &TokenConfig) -> anyhow::Result<Option<Check>
         return Ok(Some(Check {
             url: url.clone(),
             secret: only.clone(),
-            scheme: AuthScheme::Bearer,
-            forbidden_is_valid: false,
+            auth: config
+                .verify_header
+                .clone()
+                .map_or(Auth::Bearer, Auth::Header),
+            forbidden_is_valid: config.verify_forbidden_is_valid,
         }));
     }
     let Some(verify) = config
@@ -347,7 +373,7 @@ pub(crate) fn verification(config: &TokenConfig) -> anyhow::Result<Option<Check>
     Ok(Some(Check {
         url: verify.url.to_string(),
         secret: verify.secret.to_string(),
-        scheme: verify.scheme,
+        auth: verify.scheme.into(),
         forbidden_is_valid: verify.forbidden_is_valid,
     }))
 }
@@ -393,10 +419,10 @@ pub(crate) async fn verify(
         url = url.replace(&format!("{{{name}}}"), &encoded);
     }
     let request = crate::http::client().get(&url);
-    let request = match check.scheme {
-        AuthScheme::Bearer => request.bearer_auth(secret),
-        AuthScheme::Header(header) => request.header(header, secret),
-        AuthScheme::Basic { user_var } => match vars.get(user_var) {
+    let request = match &check.auth {
+        Auth::Bearer => request.bearer_auth(secret),
+        Auth::Header(header) => request.header(header, secret),
+        Auth::Basic { user_var } => match vars.get(*user_var) {
             Some(user) => request.basic_auth(user, Some(secret)),
             None => {
                 return Ok(Verified::Skipped(format!(
@@ -456,7 +482,12 @@ pub async fn check(integration: &str, config: &TokenConfig) -> Result<String> {
         ));
     }
     let Some(check) = verification(config)? else {
-        return Ok("token stored; this provider has no check".to_string());
+        return Ok(if config.verify {
+            "token stored; this provider has no check"
+        } else {
+            "token stored; not checked, as `verify = false` asks"
+        }
+        .to_string());
     };
     if !values.contains_key(&check.secret) {
         return Err(Error::not_signed_in(integration));
@@ -625,7 +656,7 @@ mod tests {
         Check {
             url: format!("{}{path}", server.uri()),
             secret: verify.secret.to_string(),
-            scheme: verify.scheme,
+            auth: verify.scheme.into(),
             forbidden_is_valid: verify.forbidden_is_valid,
         }
     }
@@ -635,7 +666,7 @@ mod tests {
         let scaleway = verification(&config("preset = \"scaleway\""))
             .unwrap()
             .unwrap();
-        assert_eq!(scaleway.scheme, AuthScheme::Header("X-Auth-Token"));
+        assert_eq!(scaleway.auth, Auth::Header("X-Auth-Token".into()));
         assert_eq!(scaleway.secret, "secret_key");
         assert!(scaleway.forbidden_is_valid);
         // Narrowly scoped tokens get 403 there; invalid ones get 401.
@@ -653,8 +684,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            upstash.scheme,
-            AuthScheme::Basic {
+            upstash.auth,
+            Auth::Basic {
                 user_var: "UPSTASH_EMAIL"
             }
         );
@@ -670,7 +701,19 @@ mod tests {
             (own.url.as_str(), own.secret.as_str()),
             ("https://x.test/me", "token")
         );
-        assert_eq!(own.scheme, AuthScheme::Bearer);
+        assert_eq!(own.auth, Auth::Bearer);
+        assert!(!own.forbidden_is_valid);
+        let header = config(
+            "preset = \"hetzner\"\nverify_url = \"https://x.test/me\"\nverify_header = \"PRIVATE-TOKEN\"\nverify_forbidden_is_valid = true",
+        );
+        let header = verification(&header).unwrap().unwrap();
+        assert_eq!(header.auth, Auth::Header("PRIVATE-TOKEN".into()));
+        assert!(header.forbidden_is_valid);
+        // `verify = false` turns the preset's check off.
+        assert_eq!(
+            verification(&config("preset = \"hetzner\"\nverify = false")).unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
