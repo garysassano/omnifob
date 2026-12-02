@@ -232,6 +232,10 @@ pub struct ChainedRole {
     /// sessions a coding agent starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
+    /// `SourceIdentity` set on the assumed session, for trust policies that
+    /// require `sts:SetSourceIdentity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
     /// Region exported for this role; defaults to the integration's.
@@ -287,6 +291,9 @@ impl ChainedRole {
         if let Some(name) = &self.session_name {
             check_session_name(name)?;
         }
+        if let Some(id) = &self.source_identity {
+            check_source_identity(id)?;
+        }
         if let Some(d) = self.duration
             && !(SignedDuration::from_mins(15)..=SignedDuration::from_hours(1)).contains(&d)
         {
@@ -328,6 +335,10 @@ pub struct ChainedRule {
     /// sessions a coding agent starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
+    /// `SourceIdentity` set on the assumed session, for trust policies that
+    /// require `sts:SetSourceIdentity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
     /// Region exported for these roles; defaults to the integration's.
@@ -367,6 +378,7 @@ impl ChainedRule {
                 self.role_name
             ),
             session_name: self.session_name.clone(),
+            source_identity: self.source_identity.clone(),
             external_id: self.external_id.clone(),
             region: self.region.clone(),
             mfa_serial: self.mfa_serial.clone(),
@@ -683,6 +695,21 @@ fn check_session_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Fails unless `id` is a `SourceIdentity` STS accepts: 2 to 64 letters,
+/// digits or `+=,.@_-`.
+fn check_source_identity(id: &str) -> Result<(), String> {
+    if !(2..=64).contains(&id.len())
+        || !id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+=,.@_-".contains(c))
+    {
+        return Err(format!(
+            "source_identity '{id}' must be 2 to 64 letters, digits or +=,.@_-"
+        ));
+    }
+    Ok(())
+}
+
 /// An IAM user's access key, kept in the keychain (`type = "aws-iam"`), the
 /// way aws-vault keeps it. omnifob never hands the key out: it turns it into a
 /// session with STS `GetSessionToken` (with an MFA code when `mfa_serial` is
@@ -840,6 +867,10 @@ pub struct LoginRole {
     /// sessions a coding agent starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
+    /// `SourceIdentity` set on the assumed session, for trust policies that
+    /// require `sts:SetSourceIdentity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
     /// Region exported for this role; defaults to the integration's.
@@ -897,6 +928,9 @@ impl LoginRole {
         if let Some(name) = &self.session_name {
             check_session_name(name)?;
         }
+        if let Some(id) = &self.source_identity {
+            check_source_identity(id)?;
+        }
         if let Some(d) = self.duration
             && !(SignedDuration::from_mins(15)..=SignedDuration::from_hours(1)).contains(&d)
         {
@@ -919,6 +953,10 @@ pub struct IamRole {
     /// sessions a coding agent starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
+    /// `SourceIdentity` set on the assumed session, for trust policies that
+    /// require `sts:SetSourceIdentity`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_identity: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
     /// Region exported for this role; defaults to the integration's.
@@ -997,6 +1035,9 @@ impl IamRole {
         }
         if let Some(name) = &self.session_name {
             check_session_name(name)?;
+        }
+        if let Some(id) = &self.source_identity {
+            check_source_identity(id)?;
         }
         Ok(())
     }
@@ -1733,5 +1774,53 @@ mod tests {
             error.contains("roles.A and roles.a would both be"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn source_identity_is_checked_on_assume_role_configs() {
+        let valid = Config::parse(
+            r#"
+            [integrations.a]
+            type = "aws-sso"
+            start_url = "https://a.awsapps.com/start"
+            sso_region = "eu-west-1"
+            [integrations.a.chained.ops]
+            via_account_id = "111111111111"
+            via_role = "PowerUser"
+            role_arn = "arn:aws:iam::222222222222:role/Ops"
+            source_identity = "alice.example"
+            [integrations.a.chained_rules.root]
+            via_role = "PowerUser"
+            role_name = "Root"
+            source_identity = "alice"
+            "#,
+        )
+        .unwrap();
+        let Integration::AwsSso(sso) = &valid.integrations["a"] else {
+            panic!()
+        };
+        assert_eq!(
+            sso.chained["ops"].source_identity.as_deref(),
+            Some("alice.example")
+        );
+        assert_eq!(
+            sso.chained_role("root", "111111111111")
+                .unwrap()
+                .source_identity
+                .as_deref(),
+            Some("alice")
+        );
+        for bad in ["a", "has space", "bad/slash"] {
+            let err = parse_error(&format!(
+                r#"
+                [integrations.u]
+                type = "aws-iam"
+                [integrations.u.roles.prod]
+                role_arn = "arn:aws:iam::222222222222:role/R"
+                source_identity = "{bad}"
+                "#
+            ));
+            assert!(err.contains("source_identity"), "{bad}: {err}");
+        }
     }
 }
