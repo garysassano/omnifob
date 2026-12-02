@@ -15,7 +15,7 @@ use std::sync::OnceLock;
 /// against the agent's documentation or source on 2026-11-25.
 /// `OMNIFOB_AGENT` covers the others, and turns detection off with `0`.
 /// Aider, Windsurf, Amp and Kiro document none, so they need it.
-const MARKERS: &[&str] = &[
+pub const MARKERS: &[&str] = &[
     // The cross-agent marker proposed in agents.md, which Claude Code,
     // OpenCode, Crush and Pi set.
     "AI_AGENT",

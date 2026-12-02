@@ -145,24 +145,7 @@ impl Fob {
                 .iter()
                 .any(|p| name.eq_ignore_ascii_case(p));
             // Agents' markers too, so the tests run alike under an agent.
-            let agent = [
-                "AI_AGENT",
-                "CLAUDECODE",
-                "GEMINI_CLI",
-                "CURSOR_AGENT",
-                "CODEX_SANDBOX",
-                "CODEX_THREAD_ID",
-                "COPILOT_AGENT_SESSION_ID",
-                "COPILOT_CLI",
-                "OPENCODE",
-                "CRUSH",
-                "QWEN_CODE",
-                "CLINE_ACTIVE",
-                "GOOSE_TERMINAL",
-                "PI_CODING_AGENT",
-                "ANTIGRAVITY_AGENT",
-            ]
-            .contains(&&*name);
+            let agent = omnifob::AGENT_MARKERS.contains(&&*name);
             // Where a browser sign-in opens is decided from these.
             let remote =
                 ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY", "CODESPACES"].contains(&&*name);
@@ -1185,6 +1168,90 @@ async fn a_directory_picks_its_default_profile() {
     );
 }
 
+/// `fob console`'s options reach the federation endpoint and the URL, and
+/// `--copy` hands the URL to the clipboard tool, but not over SSH under an
+/// agent, where it would go through the agent's terminal.
+#[tokio::test(flavor = "multi_thread")]
+async fn console_options_shape_the_sign_in() {
+    let (fob, server) = synced_portal("console-options").await;
+    Mock::given(method("POST"))
+        .and(path("/federation"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "SigninToken": "signin-1" })),
+        )
+        .mount(&server)
+        .await;
+    let (stdout, _) = fob.ok(&[
+        "console",
+        "acme/dev/Admin",
+        "--print",
+        "--service",
+        "ec2",
+        "--region",
+        "eu-west-1",
+        "--duration",
+        "8h",
+    ]);
+    let url = pairs(stdout.trim());
+    assert_eq!(url["SigninToken"], "signin-1", "{stdout}");
+    assert!(
+        url["Destination"].ends_with("/ec2/home?region=eu-west-1"),
+        "{stdout}"
+    );
+    let requests = server.received_requests().await.unwrap();
+    let body = requests
+        .iter()
+        .rfind(|r| r.url.path() == "/federation")
+        .map(|r| pairs(&String::from_utf8_lossy(&r.body)))
+        .unwrap();
+    assert_eq!(body["SessionDuration"], "28800", "{body:?}");
+    let stderr = fob.fails(&["console", "acme/dev/Admin", "--print", "--duration", "13h"]);
+    assert!(stderr.contains("15 minutes to 12 hours"), "{stderr}");
+    let stderr = fob.fails(&[
+        "console",
+        "acme/dev/Admin",
+        "--print",
+        "--region",
+        "x.example#",
+    ]);
+    assert!(stderr.contains("x.example#"), "{stderr}");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = fob.root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let clip = fob.root.join("clip");
+        for tool in ["pbcopy", "wl-copy"] {
+            let path = bin.join(tool);
+            std::fs::write(&path, format!("#!/bin/sh\ncat > '{}'\n", clip.display())).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let output = fob
+            .command(&["console", "acme/dev/Admin", "--copy"])
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .output()
+            .unwrap();
+        let (_, stderr) = texts(&output);
+        assert!(output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("copied the console sign-in URL"),
+            "{stderr}"
+        );
+        let copied = std::fs::read_to_string(&clip).unwrap();
+        assert!(copied.contains("SigninToken=signin-1"), "{copied}");
+    }
+    let output = fob
+        .command(&["console", "acme/dev/Admin", "--copy"])
+        .env("CLAUDECODE", "1")
+        .env("SSH_CONNECTION", "10.0.0.1 1 10.0.0.2 22")
+        .output()
+        .unwrap();
+    let error = error_line(&output);
+    assert_eq!(error["code"], "use_exec", "{error}");
+    assert_eq!(error["run"], "fob console acme/dev/Admin", "{error}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_integration_runs_its_program_and_caches_by_expiry() {
     let (fob, server) = synced_portal("command").await;
@@ -1313,6 +1380,17 @@ fn the_encrypted_vault_keeps_secrets_sealed_with_a_passphrase() {
         "{:?}",
         texts(&output)
     );
+    // Which scripts and agents read as `vault_locked`, naming the vault.
+    let output = fob
+        .command(&["exec", "t/default/token", "--", "true"])
+        .env("OMNIFOB_KEYRING", &keyring)
+        .env("OMNIFOB_VAULT_KEY_CACHE", "0")
+        .env("CLAUDECODE", "1")
+        .output()
+        .unwrap();
+    let error = error_line(&output);
+    assert_eq!(error["code"], "vault_locked", "{error}");
+    assert_eq!(error["vault"], vault.display().to_string(), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1485,6 +1563,101 @@ fn child_fetches_container_credentials() {
     println!("child: AccountId {}", body["AccountId"].as_str().unwrap());
 }
 
+/// Sends one HTTP/1.1 request to a loopback `http://` URL; returns the
+/// status line and the body.
+fn http(url: &str, method: &str, headers: &[(&str, &str)], body: &str) -> (String, String) {
+    use std::io::{Read, Write};
+    let rest = url.strip_prefix("http://").unwrap();
+    let (addr, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    let mut request = format!(
+        "{method} {} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        if path.is_empty() { "/" } else { path },
+        body.len()
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    s.write_all(request.as_bytes()).unwrap();
+    let mut reply = String::new();
+    s.read_to_string(&mut reply).unwrap();
+    let (head, body) = reply.split_once("\r\n\r\n").unwrap_or((&reply, ""));
+    (head.lines().next().unwrap().to_string(), body.to_string())
+}
+
+/// Run by `fob exec` as the command: asks the Azure managed identity
+/// endpoint and the Google ADC token endpoint fob runs for it, and reads
+/// gcloud's token file, printing what each answered.
+#[test]
+#[ignore = "run by fob exec in other tests"]
+fn child_fetches_its_token_endpoints() {
+    if let Ok(endpoint) = std::env::var("IDENTITY_ENDPOINT") {
+        let secret = std::env::var("IDENTITY_HEADER").unwrap();
+        let url = format!(
+            "{endpoint}?resource=https%3A%2F%2Fmanagement.azure.com%2F&api-version=2019-08-01"
+        );
+        let (status, _) = http(&url, "GET", &[("X-IDENTITY-HEADER", "guess")], "");
+        println!("child: azure wrong secret {status}");
+        let (status, body) = http(&url, "GET", &[("X-IDENTITY-HEADER", &secret)], "");
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        println!(
+            "child: azure {status} {}",
+            body["access_token"].as_str().unwrap()
+        );
+    }
+    if let Ok(file) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS") {
+        let adc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let url = adc["token_url"].as_str().unwrap();
+        let form = |refresh: &str| format!("grant_type=refresh_token&refresh_token={refresh}");
+        let content_type = [("Content-Type", "application/x-www-form-urlencoded")];
+        let (status, _) = http(url, "POST", &content_type, &form("guess"));
+        println!("child: google wrong secret {status}");
+        let secret = adc["refresh_token"].as_str().unwrap();
+        let (status, body) = http(url, "POST", &content_type, &form(secret));
+        let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+        println!(
+            "child: google {status} {}",
+            body["access_token"].as_str().unwrap()
+        );
+    }
+    if let Ok(file) = std::env::var("CLOUDSDK_AUTH_ACCESS_TOKEN_FILE") {
+        println!(
+            "child: token file {} (variable {})",
+            std::fs::read_to_string(file).unwrap().trim(),
+            if std::env::var_os("CLOUDSDK_AUTH_ACCESS_TOKEN").is_some() {
+                "set"
+            } else {
+                "unset"
+            }
+        );
+    }
+}
+
+/// What `child_fetches_its_token_endpoints` printed, run by `fob exec
+/// <profile> <flags>`.
+fn exec_endpoint_child(fob: &Fob, profile: &str, flags: &[&str]) -> Vec<String> {
+    let me = std::env::current_exe().unwrap();
+    let mut args = vec!["exec", profile];
+    args.extend_from_slice(flags);
+    args.extend_from_slice(&[
+        "--",
+        me.to_str().unwrap(),
+        "child_fetches_its_token_endpoints",
+        "--exact",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ]);
+    let (stdout, _) = fob.ok(&args);
+    stdout
+        .lines()
+        .filter_map(|l| l.split_once("child: ").map(|(_, v)| v.to_string()))
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_serves_aws_credentials_from_a_loopback_endpoint() {
     let (fob, _server) = synced_portal("exec-server").await;
@@ -1526,6 +1699,54 @@ async fn exec_serves_aws_credentials_from_a_loopback_endpoint() {
     // Only AWS profiles have one.
     let output = fob.run(&["exec", "acme/dev/Admin", "--token-file", "--", "true"]);
     assert_eq!(output.status.code(), Some(125));
+}
+
+/// Under `[agent] max_ttl`, an Identity Center role's session, whose length
+/// the permission set sets, reaches an agent's command shortened with
+/// `GetScopedCredentials`: in the variables, and from the `--server`
+/// endpoint the SDKs renew from.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_gets_shortened_sessions_from_the_endpoint_too() {
+    let (fob, server) = synced_portal("agent-max-ttl").await;
+    let mut config = portal_config("acme");
+    config.push_str("\n[agent]\nmax_ttl = \"30m\"\n");
+    fob.write_config(&config);
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetScopedCredentials"))
+        .and(body_string_contains("DurationSeconds=1800"))
+        .respond_with(sts(
+            "GetScopedCredentials",
+            "<Credentials><AccessKeyId>ASIASCOPED</AccessKeyId><SecretAccessKey>s</SecretAccessKey><SessionToken>t</SessionToken><Expiration>2100-01-01T00:00:00Z</Expiration></Credentials>",
+        ))
+        .mount(&server)
+        .await;
+    let printed = exec_child(
+        &fob,
+        "acme/dev/Admin",
+        &[("CLAUDECODE", "1")],
+        &["AWS_ACCESS_KEY_ID"],
+    );
+    assert_eq!(printed, ["AWS_ACCESS_KEY_ID=ASIASCOPED"]);
+    let me = std::env::current_exe().unwrap();
+    let output = fob.run_as_agent(&[
+        "exec",
+        "acme/dev/Admin",
+        "--server",
+        "--",
+        me.to_str().unwrap(),
+        "child_fetches_container_credentials",
+        "--exact",
+        "--ignored",
+        "--nocapture",
+        "--test-threads=1",
+    ]);
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("child: AccessKeyId ASIASCOPED"), "{stdout}");
+    // A person's commands get the session as it is.
+    let printed = exec_child(&fob, "acme/dev/Admin", &[], &["AWS_ACCESS_KEY_ID"]);
+    assert_eq!(printed, ["AWS_ACCESS_KEY_ID=ASIA111111111111"]);
 }
 
 /// kubectl's exec plugin output, which agents may run since kubectl reads it.
@@ -2844,6 +3065,33 @@ async fn mount_sts(server: &MockServer) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_mfa_code_no_one_can_enter_is_mfa_required() {
+    let server = MockServer::start().await;
+    mount_sts(&server).await;
+    let fob = Fob::new("aws-iam-mfa").with_server(&server);
+    fob.write_config(
+        r#"[integrations.legacy]
+type = "aws-iam"
+region = "eu-west-1"
+mfa_serial = "arn:aws:iam::123456789012:mfa/me"
+"#,
+    );
+    fob.ok_with_stdin(
+        &["login", "legacy", "--token-stdin"],
+        "AKIAEXAMPLE\nlong-term-secret\n",
+    );
+    let output = fob.run_as_agent(&["exec", "legacy/123456789012/session", "--", "true"]);
+    assert_eq!(output.status.code(), Some(125));
+    let error = error_line(&output);
+    assert_eq!(error["code"], "mfa_required", "{error}");
+    assert_eq!(error["profile"], "legacy/123456789012/session", "{error}");
+    assert_eq!(
+        error["run"], "fob exec legacy/123456789012/session -- true",
+        "{error}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_iam_user_signs_in_from_stdin_and_runs_commands() {
     let server = MockServer::start().await;
     mount_sts(&server).await;
@@ -3028,7 +3276,8 @@ async fn a_google_account_signs_in_in_the_browser_and_runs_commands() {
         return;
     }
     let server = MockServer::start().await;
-    let id_token = unsigned_jwt(&json!({ "email": "me@example.com", "sub": "1" }));
+    let id_token =
+        unsigned_jwt(&json!({ "email": "me@example.com", "sub": "1", "exp": 4_102_444_800i64 }));
     Mock::given(method("POST"))
         .and(path("/token"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -3113,6 +3362,37 @@ async fn a_google_account_signs_in_in_the_browser_and_runs_commands() {
         fob.fails(&["export", "gcp-adc", "--audience", audience])
             .contains("required")
     );
+    // The ADC endpoint the client libraries use, and gcloud's token file
+    // in place of its variable.
+    assert_eq!(
+        exec_endpoint_child(&fob, "g/proj-a/user", &[]),
+        [
+            "google wrong secret HTTP/1.1 400 Bad Request",
+            "google HTTP/1.1 200 OK user-access-1"
+        ]
+    );
+    assert_eq!(
+        exec_endpoint_child(&fob, "g/proj-a/user", &["--no-server", "--token-file"]),
+        ["token file user-access-1 (variable unset)"]
+    );
+    // kubectl's exec credential for GKE, and the ID token Google's
+    // executable-sourced credentials read.
+    let (stdout, _) = fob.ok(&["creds", "g/proj-a/user", "--format", "k8s-exec"]);
+    let value: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(value["status"]["token"], "user-access-1", "{value}");
+    let (stdout, _) = fob.ok(&["creds", "g/proj-a/user", "--format", "gcp-executable"]);
+    let value: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(value["success"], true, "{value}");
+    assert_eq!(value["id_token"], id_token, "{value}");
+    let stderr = fob.fails(&[
+        "creds",
+        "g/proj-a/user",
+        "--format",
+        "gcp-executable",
+        "--ttl",
+        "1h",
+    ]);
+    assert!(stderr.contains("--ttl does not apply"), "{stderr}");
 
     let (_, stderr) = fob.ok(&["logout", "g"]);
     assert!(stderr.contains("signed out of 'g'"), "{stderr}");
@@ -3209,6 +3489,29 @@ async fn an_entra_id_account_signs_in_with_a_code_and_runs_commands() {
     );
     let (stdout, _) = fob.ok(&["console", "work/prod/user", "--print"]);
     assert!(stdout.contains("portal.azure.com"), "{stdout}");
+    // The managed identity endpoint the Azure SDKs use, and none with
+    // --no-server.
+    assert_eq!(
+        exec_endpoint_child(&fob, "work/prod/user", &[]),
+        [
+            "azure wrong secret HTTP/1.1 401 Unauthorized",
+            "azure HTTP/1.1 200 OK arm-1"
+        ]
+    );
+    assert!(exec_endpoint_child(&fob, "work/prod/user", &["--no-server"]).is_empty());
+    // kubectl's exec credential for AKS: an Entra ID token.
+    let (stdout, _) = fob.ok(&["creds", "work/prod/user", "--format", "k8s-exec"]);
+    let value: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(value["kind"], "ExecCredential", "{value}");
+    assert_eq!(value["status"]["token"], "arm-1", "{value}");
+    let stderr = fob.fails(&[
+        "creds",
+        "work/prod/user",
+        "--format",
+        "k8s-exec",
+        "--no-cache",
+    ]);
+    assert!(stderr.contains("--no-cache does not apply"), "{stderr}");
     let (_, stderr) = fob.ok(&["check", "--integration", "work"]);
     assert!(!stderr.contains("FAIL"), "{stderr}");
 
@@ -3394,6 +3697,33 @@ async fn a_cloudflare_token_signs_in_from_stdin_and_mints_per_command() {
     assert_eq!(deleted_tokens(&server).await, ["minted-2", "minted-1"]);
     fob.ok(&["logout", "cf"]);
     assert!(!fob.secret("cloudflare/cf/bootstrap").exists());
+}
+
+/// `[agent] auto_revoke` gives each command an agent runs a Cloudflare
+/// token of its own, deleted afterwards, even with `--no-cache`; a person's
+/// commands keep the cached token.
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_revoke_mints_and_deletes_a_token_per_agent_command() {
+    let server = MockServer::start().await;
+    mount_cloudflare(&server).await;
+    let fob = cloudflare_fob("cf-auto-revoke", &server);
+    let config = std::fs::read_to_string(fob.config_file()).unwrap();
+    fob.write_config(&format!("[agent]\nauto_revoke = true\n\n{config}"));
+    fob.ok_with_stdin(&["login", "cf", "--token-stdin"], "boot-secret\n");
+    let printed = exec_child(
+        &fob,
+        "cf/acme/dev",
+        &[("CLAUDECODE", "1")],
+        &["CLOUDFLARE_API_TOKEN"],
+    );
+    assert_eq!(printed, ["CLOUDFLARE_API_TOKEN=minted-secret-1"]);
+    assert_eq!(deleted_tokens(&server).await, ["minted-1"]);
+    let output = fob.run_as_agent(&["exec", "cf/acme/dev", "--no-cache", "--", "true"]);
+    assert!(output.status.success(), "{:?}", texts(&output));
+    assert_eq!(deleted_tokens(&server).await, ["minted-1", "minted-2"]);
+    let printed = exec_child(&fob, "cf/acme/dev", &[], &["CLOUDFLARE_API_TOKEN"]);
+    assert_eq!(printed, ["CLOUDFLARE_API_TOKEN=minted-secret-3"]);
+    assert_eq!(deleted_tokens(&server).await, ["minted-1", "minted-2"]);
 }
 
 /// `fob revoke --all` deletes the user tokens fob minted even when the
