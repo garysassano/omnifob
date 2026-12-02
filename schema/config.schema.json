@@ -1115,7 +1115,19 @@
                 "netlify",
                 "fly",
                 "neon",
-                "supabase"
+                "supabase",
+                "gitlab",
+                "hcp-terraform",
+                "vault",
+                "pulumi",
+                "datadog",
+                "sentry",
+                "tailscale",
+                "render",
+                "railway",
+                "fastly",
+                "turso",
+                "doppler"
               ],
               "type": "string"
             },

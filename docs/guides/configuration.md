@@ -340,7 +340,7 @@ gh signs in or prints a token only through fob: `gh auth` runs for `status` and 
 
 ## Token-only providers (`token`)
 
-Providers that only have long-lived tokens use `type = "token"`, usually with a preset. Presets: `hetzner`, `digitalocean`, `vultr`, `linode` (Akamai Cloud), `upstash`, `akamai-edgegrid`, `scaleway`, `modal`, `unikraft`, `vercel`, `netlify`, `fly`, `neon`, `supabase`; [docs/providers](../providers/README.md) lists the variables each sets.
+Providers that only have long-lived tokens use `type = "token"`, usually with a preset. Presets: `hetzner`, `digitalocean`, `vultr`, `linode` (Akamai Cloud), `upstash`, `akamai-edgegrid`, `scaleway`, `modal`, `unikraft`, `vercel`, `netlify`, `fly`, `neon`, `supabase`, `gitlab`, `hcp-terraform`, `vault`, `pulumi`, `datadog`, `sentry`, `tailscale`, `render`, `railway`, `fastly`, `turso`, `doppler`; [docs/providers](../providers/README.md) lists the variables each sets.
 
 ```toml
 [integrations.hetzner-prod]
@@ -376,12 +376,13 @@ A `secrets` table replaces the preset's secrets and the fixed variables that com
 
 `fob login <name>` asks for each secret. An integration with a single secret also takes it from the clipboard (`--from-clipboard`, which refuses an empty clipboard, text with whitespace and URLs) or from stdin (`--token-stdin`).
 
-`fob login` and `fob check` check the token with the provider where it has a call for that: a bearer token for most presets, Scaleway's secret key in `X-Auth-Token` (looking up its own access key, as `scw init` does), and Upstash's API key with `UPSTASH_EMAIL` as HTTP Basic credentials.
+`fob login` and `fob check` check the token with the provider where it has a call for that: a bearer token for most presets, Scaleway's secret key in `X-Auth-Token` (looking up its own access key, as `scw init` does), Fastly's token in `Fastly-Key`, Pulumi's as `Authorization: token`, and Upstash's API key with `UPSTASH_EMAIL` as HTTP Basic credentials.
 
 - A token the provider refuses (401, or 403 where any valid token may make the call) is reported as rejected.
-- For Scaleway, Neon and DigitalOcean a 403 still proves the token, since their narrowly scoped tokens (a Neon organization key, a DigitalOcean token without `account:read`) may not read the URL checked.
+- For Scaleway, Neon, DigitalOcean, GitLab and HCP Terraform a 403 still proves the token, since their narrowly scoped tokens (a Neon organization key, a DigitalOcean token without `account:read`, a GitLab token without `read_user`, `read_api` or `api`) may not read the URL checked.
 - A provider that cannot be reached or answers 5xx is reported as not checked, so try again later.
-- Fly.io tokens are not checked, since Fly.io has no call that every token, app-scoped deploy tokens included, may make.
+- Fly.io tokens are not checked, since Fly.io has no call that every token, app-scoped deploy tokens included, may make. Nor are Modal's (gRPC only), Akamai EdgeGrid's (signed requests), Railway's (GraphQL over POST only), Vault's and Datadog's, whose API hosts depend on `VAULT_ADDR` and `DD_SITE`.
+- The GitLab and Sentry checks call gitlab.com and sentry.io; a self-managed GitLab or self-hosted Sentry sets its own `verify_url`, such as `https://gitlab.example.com/api/v4/user`.
 
 `verify_url` replaces the preset's check with a `GET` of that URL, which must be `https://` (or on this machine) and needs an integration with exactly one secret. The token goes as `Authorization: Bearer <token>`, or as it is in the header `verify_header` names. `verify_forbidden_is_valid = true` accepts a 403 there too, for tokens scoped too narrowly to read the URL. `verify = false` turns every check off, the preset's included, for example when the provider's API is reachable only from another network; it cannot be combined with the other `verify_` keys.
 
