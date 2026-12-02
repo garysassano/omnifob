@@ -623,13 +623,13 @@ async fn fetch(
             gcp::service_account_credentials(&profile.integration, c, label, ttl).await?
         }
         (
-            Integration::Azure(_),
+            Integration::Azure(c),
             Target::Azure {
                 subscription_id,
                 tenant_id,
                 ..
             },
-        ) => azure::credentials(&profile.integration, subscription_id, tenant_id).await?,
+        ) => azure::credentials(&profile.integration, c, subscription_id, tenant_id).await?,
         (
             Integration::Cloudflare(c),
             Target::Cloudflare {
@@ -949,13 +949,13 @@ pub async fn console_url(
             gcp::console_url(&profile.integration, project_id.as_deref())?
         }
         (
-            Integration::Azure(_),
+            Integration::Azure(c),
             Target::Azure {
                 subscription_id,
                 tenant_id,
                 ..
             },
-        ) => azure::console_url(subscription_id, tenant_id),
+        ) => azure::console_url(c.cloud, subscription_id, tenant_id),
         (Integration::Cloudflare(_), Target::Cloudflare { account_id, .. }) => {
             cloudflare::console_url(account_id)
         }
@@ -1161,7 +1161,7 @@ pub async fn check_profile(config: &Config, profile: &Profile) -> Result<String>
         (Integration::Gcp(_), Target::Gcp { .. } | Target::GcpServiceAccount { .. }) => {
             gcp::check_token(&creds).await
         }
-        (Integration::Azure(_), Target::Azure { .. }) => azure::check_subscription(&creds).await,
+        (Integration::Azure(c), Target::Azure { .. }) => azure::check_subscription(c, &creds).await,
         (Integration::Cloudflare(c), Target::Cloudflare { account_id, .. }) => {
             let token = creds
                 .env

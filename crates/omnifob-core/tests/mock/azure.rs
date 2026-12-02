@@ -404,7 +404,10 @@ async fn credentials_name_the_subscription_and_tenant() {
         .expect(1)
         .mount(&server)
         .await;
-    let creds = azure::credentials("work", "sub-c", GUEST).await.unwrap();
+    let config = azure_config("");
+    let creds = azure::credentials("work", &config, "sub-c", GUEST)
+        .await
+        .unwrap();
     assert_eq!(creds.env["AZURE_ACCESS_TOKEN"], "guest-1");
     assert_eq!(creds.env["AZURE_SUBSCRIPTION_ID"], "sub-c");
     assert_eq!(creds.env["ARM_SUBSCRIPTION_ID"], "sub-c");
@@ -419,7 +422,9 @@ async fn credentials_name_the_subscription_and_tenant() {
         .expect(1)
         .mount(&server)
         .await;
-    azure::credentials("work", "sub-a", HOME).await.unwrap();
+    azure::credentials("work", &config, "sub-a", HOME)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -434,7 +439,7 @@ async fn an_ended_sign_in_asks_for_a_new_one() {
         })))
         .mount(&server)
         .await;
-    match azure::credentials("work", "sub-a", HOME).await {
+    match azure::credentials("work", &azure_config(""), "sub-a", HOME).await {
         Err(Error::NeedsLogin { reason, .. }) => {
             assert!(reason.contains("AADSTS700082"), "{reason}")
         }
@@ -754,18 +759,81 @@ async fn a_profile_check_reads_its_subscription() {
         .collect(),
         ..Default::default()
     };
-    let said = azure::check_subscription(&creds("sub-a")).await.unwrap();
+    let cfg = azure_config("");
+    let said = azure::check_subscription(&cfg, &creds("sub-a"))
+        .await
+        .unwrap();
     assert_eq!(said, "reads subscription Prod");
-    let err = azure::check_subscription(&creds("sub-b"))
+    let err = azure::check_subscription(&cfg, &creds("sub-b"))
         .await
         .unwrap_err()
         .to_string();
     assert!(err.contains("403"), "{err}");
-    let err = azure::check_subscription(&omnifob_core::Credentials::default())
+    let err = azure::check_subscription(&cfg, &omnifob_core::Credentials::default())
         .await
         .unwrap_err()
         .to_string();
     assert!(err.contains("no token"), "{err}");
+}
+
+#[tokio::test]
+async fn exclude_tenants_and_sovereign_cloud_endpoints_work() {
+    let (_guard, server) = setup().await;
+    let gov = azure_config(&format!(
+        "cloud = \"us-gov\"\nexclude_tenants = [\"{GUEST}\"]"
+    ));
+    Mock::given(method("POST"))
+        .and(path("/organizations/oauth2/v2.0/devicecode"))
+        .and(body_string_contains("management.core.usgovcloudapi.net"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "dc-gov",
+            "user_code": "GOV123",
+            "verification_uri": "https://microsoft.com/deviceloginus",
+            "expires_in": 900,
+            "interval": 1,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/organizations/oauth2/v2.0/token"))
+        .and(body_string_contains("device_code=dc-gov"))
+        .respond_with(tokens("gov-tok", "gov-ref"))
+        .mount(&server)
+        .await;
+    azure::login("gov", &gov, false, |_| {}).await.unwrap();
+
+    Mock::given(method("POST"))
+        .and(path(format!("/{HOME}/oauth2/v2.0/token")))
+        .and(body_string_contains("management.core.usgovcloudapi.net"))
+        .respond_with(tokens("home-gov", "gov-ref-2"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tenants"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [{"tenantId": HOME}, {"tenantId": GUEST}]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/subscriptions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [{"subscriptionId": "sub-gov", "displayName": "GovSub", "state": "Enabled"}]
+        })))
+        .mount(&server)
+        .await;
+    // GUEST is excluded so no token exchange happens for it.
+    let profiles = azure::discover("gov", &gov).await.unwrap();
+    assert_eq!(profiles.len(), 1);
+    assert_eq!(profiles[0].id, "gov/govsub/user");
+
+    let creds = azure::credentials("gov", &gov, "sub-gov", HOME)
+        .await
+        .unwrap();
+    assert_eq!(creds.env["ARM_ENVIRONMENT"], "usgovernment");
+    assert!(azure::console_url(gov.cloud, "sub-gov", HOME).starts_with("https://portal.azure.us/"));
+    // Changing cloud invalidates session_matches.
+    assert!(!azure::session_matches("gov", &azure_config("cloud = \"china\"")).unwrap());
 }
 
 /// The managed identity endpoint turns each form of `resource` into the

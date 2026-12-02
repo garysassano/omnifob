@@ -190,7 +190,9 @@ An Entra ID account, signed in like `az login`. Profile ids: `work/<subscription
 ```toml
 [integrations.work]
 type = "azure"
+cloud = "public"                     # optional: public (default), us-gov or china
 tenant = "contoso.onmicrosoft.com"   # optional: by default every tenant you belong to
+exclude_tenants = []                 # optional: tenant IDs to skip during multi-tenant discovery
 subscriptions = ["..."]              # optional: by default every subscription you can see
 ```
 
