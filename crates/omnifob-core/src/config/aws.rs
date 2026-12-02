@@ -324,8 +324,16 @@ impl ChainedRole {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ChainedRule {
+    /// Hub account of the Identity Center role to start from, for
+    /// hub-and-spoke setups where one account's permission set assumes
+    /// `role_name` across other accounts (`accounts`, or every account of the
+    /// integration when empty). Unset, the role is assumed in each account
+    /// from that account's own `via_role`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via_account_id: Option<String>,
     /// Name of the Identity Center role (permission set) to start from; the
-    /// rule applies in every account where Identity Center gives it.
+    /// rule applies in every account where Identity Center gives it (or from
+    /// `via_account_id` when set).
     pub via_role: String,
     /// Name of the IAM role to assume in each of those accounts.
     pub role_name: String,
@@ -378,7 +386,10 @@ impl ChainedRule {
     pub fn role_for(&self, account_id: &str, partition: Partition) -> ChainedRole {
         let path = self.path.as_deref().unwrap_or("/");
         ChainedRole {
-            via_account_id: account_id.to_string(),
+            via_account_id: self
+                .via_account_id
+                .clone()
+                .unwrap_or_else(|| account_id.to_string()),
             via_role: self.via_role.clone(),
             role_arn: format!(
                 "arn:{}:iam::{account_id}:role{path}{}",
@@ -417,6 +428,9 @@ impl ChainedRule {
                  (put a path in `path`)",
                 self.role_name
             ));
+        }
+        if let Some(via_account_id) = &self.via_account_id {
+            check_account_id("via_account_id", via_account_id)?;
         }
         if let Some(path) = &self.path {
             check_role_path(path)?;

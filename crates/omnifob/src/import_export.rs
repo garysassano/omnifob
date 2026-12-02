@@ -260,7 +260,10 @@ fn keep_new(
     let rules = std::mem::take(chained_rules);
     for (label, rule) in rules {
         if !existing.chained_rules.values().any(|r| {
-            r.via_role == rule.via_role && r.role_name == rule.role_name && r.path == rule.path
+            r.via_account_id == rule.via_account_id
+                && r.via_role == rule.via_role
+                && r.role_name == rule.role_name
+                && r.path == rule.path
         }) {
             chained_rules.insert(label, rule);
             continue;
@@ -275,10 +278,13 @@ fn keep_new(
     // Labels become lowercase in ids, so `Prod` there is `prod` here.
     let tables: Vec<String> = existing.chained.keys().map(|l| slug(l)).collect();
     chained.retain(|label, role| {
+        let target = role.account_id();
         let given_by_rule = existing.chained_rules.values().any(|rule| {
-            rule.via_role == role.via_role
-                && rule.applies_to(&role.via_account_id)
-                && rule.role_for(&role.via_account_id, partition).role_arn == role.role_arn
+            let generated = rule.role_for(target, partition);
+            rule.applies_to(target)
+                && generated.via_account_id == role.via_account_id
+                && generated.via_role == role.via_role
+                && generated.role_arn == role.role_arn
         });
         let configured = existing.chained.values().any(|c| {
             c.via_account_id == role.via_account_id
@@ -567,6 +573,9 @@ async fn discover_sso(
     // A rule found in every account its permission set was searched in
     // could cover accounts added later too, which only the user can judge.
     for (label, rule) in &rules {
+        if rule.via_account_id.is_some() {
+            continue;
+        }
         let searched: std::collections::BTreeSet<&str> = sources
             .iter()
             .filter(|s| s.via_role == rule.via_role)
@@ -746,11 +755,14 @@ fn configured(
     config: &omnifob_core::config::AwsSsoConfig,
     role: &omnifob_core::config::ChainedRole,
 ) -> bool {
+    let target = role.account_id();
     let by_rule = config.partition().is_ok_and(|partition| {
         config.chained_rules.values().any(|rule| {
-            rule.via_role == role.via_role
-                && rule.applies_to(&role.via_account_id)
-                && rule.role_for(&role.via_account_id, partition).role_arn == role.role_arn
+            let generated = rule.role_for(target, partition);
+            rule.applies_to(target)
+                && generated.via_account_id == role.via_account_id
+                && generated.via_role == role.via_role
+                && generated.role_arn == role.role_arn
         })
     });
     by_rule || config.chained.values().any(|c| c.role_arn == role.role_arn)
