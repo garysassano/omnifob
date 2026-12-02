@@ -703,11 +703,12 @@ fn toml_key(s: &str) -> String {
 const FOLD_MIN: usize = 2;
 
 /// Splits imported chained roles into the ones kept as tables and rules for
-/// the rest: roles assumed in the source permission set's own account,
-/// grouped by permission set, role name and path and every other key, become
-/// one rule per group of `FOLD_MIN` or more, limited with `accounts` to
-/// the accounts the file names, so the rule gives exactly the profiles the
-/// tables would have. Removing `accounts` then covers every account.
+/// the rest: roles grouped by permission set, role name and path and every
+/// other key become one rule per group of `FOLD_MIN` or more, limited with
+/// `accounts` to the accounts the file names. Roles assumed in the
+/// permission set's own account give a rule per account; roles assumed in
+/// other accounts from one hub account give a hub-and-spoke rule with
+/// `via_account_id`. Removing `accounts` then covers every account.
 pub fn fold_chained(
     chained: BTreeMap<String, crate::config::ChainedRole>,
 ) -> (

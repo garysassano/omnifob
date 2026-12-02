@@ -2611,10 +2611,17 @@ fn import_brings_in_console_sign_ins_and_skips_what_the_config_would_refuse() {
         ),
         "{stdout}"
     );
+    // One role name assumed in two accounts from the same hub permission set
+    // folds into a hub-and-spoke rule.
     assert!(
-        stdout.contains("chained.\"deploy\"]") && stdout.contains("chained.\"deploy-2\"]"),
+        stdout.contains(
+            "[integrations.acme.chained_rules.\"deploy\"]\nvia_account_id = \"111111111111\"\n\
+             via_role = \"Admin\"\nrole_name = \"Deploy\"\n\
+             accounts = [\"222222222222\", \"333333333333\"]\n"
+        ),
         "{stdout}"
     );
+    assert!(!stdout.contains("chained.\""), "{stdout}");
 
     let (_, stderr) = fob.ok(&["import", "aws", "--write"]);
     assert!(
@@ -2629,10 +2636,10 @@ fn import_brings_in_console_sign_ins_and_skips_what_the_config_would_refuse() {
     let omnifob_core::Integration::AwsSso(portal) = &config.integrations["acme"] else {
         panic!("{:?}", config.integrations.keys());
     };
-    assert_eq!(
-        portal.chained.keys().collect::<Vec<_>>(),
-        ["deploy", "deploy-2"]
-    );
+    assert!(portal.chained.is_empty());
+    let rule = &portal.chained_rules["deploy"];
+    assert_eq!(rule.via_account_id.as_deref(), Some("111111111111"));
+    assert_eq!(rule.accounts, ["222222222222", "333333333333"]);
     let (_, stderr) = fob.ok(&["import", "aws"]);
     assert!(stderr.contains("nothing new to import"), "{stderr}");
 }
