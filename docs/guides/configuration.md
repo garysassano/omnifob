@@ -272,9 +272,9 @@ GitHub CLI's and Git Credential Manager's client IDs are public, written in each
 
 #### Your own app (`oauth_app = "own"`)
 
-The first `fob login` of an integration with `oauth_app = "own"` and no `client_id` walks you through registering the app at `https://github.com/settings/applications/new`, opened in the integration's `browser`; sign in to GitHub as the account there first. It suggests values that name only the account, since GitHub shows an app's name and owner whenever someone approves it, and organisations list the apps their members use:
+The first `fob login` of an integration with `oauth_app = "own"` and no `client_id` walks you through registering the app at `https://github.com/settings/applications/new`, opened in the integration's `browser`; sign in to GitHub as the account there first. It suggests a name that says what the program is and a homepage that is the account's own, since GitHub shows an app's name and owner ("omnifob by <username>") whenever someone approves it, and organisations list the apps their members use:
 
-- Application name: `<username> CLI`
+- Application name: `omnifob`
 - Homepage URL: `https://github.com/<username>`
 - Redirect URI: `http://127.0.0.1/` (the device flow never uses it, but the form requires one)
 - Allow wildcard matching: unticked

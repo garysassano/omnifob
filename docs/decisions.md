@@ -697,3 +697,7 @@ The costs, written into the docs rather than hidden:
 - **Revoking is shared.** Revoking GitHub CLI on an account also ends that account's fob sign-ins, and GitHub keeps at most ten tokens per user, app and scope combination.
 
 Git Credential Manager's app is offered for an organisation that approved it and not GitHub CLI, and `own` for anyone who wants an app GitHub shows by their own name. A client ID with `oauth_app` naming GitHub CLI or Git Credential Manager is a config error, since fob knows theirs.
+
+## 2026-12-02: An own OAuth app is suggested as "omnifob"
+
+The registration walkthrough suggested `<username> CLI`, a name that said nothing about the program, so that an organisation could not tell which tool its members use. With GitHub CLI's app the default, an own app is what someone picks so that an organisation sees and approves the program itself, and a name that hides it defeats that. GitHub shows an OAuth app's owner next to its name ("omnifob by <username>"), and OAuth app names need not be unique, so every user's app can be called `omnifob` without the username repeated. The homepage stays the account's own profile: one link shared by every user's app would tie each person's accounts together and point them all at omnifob.

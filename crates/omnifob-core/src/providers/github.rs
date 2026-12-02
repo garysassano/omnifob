@@ -167,15 +167,16 @@ pub fn client_id(config: &GitHubConfig) -> Option<&str> {
 pub const NEW_OAUTH_APP_URL: &str = "https://github.com/settings/applications/new";
 
 /// What to enter in [`NEW_OAUTH_APP_URL`]'s form for account `username`.
-/// GitHub shows an app's name and owner when someone approves it, and
-/// organisations list the apps their members use, so the suggestions name
-/// only the account itself, and nothing ties it to the user's other
-/// accounts or to omnifob. The device flow never uses the redirect URI, but
-/// the form requires one. Tokens must not expire: the OAuth sign-in keeps no
-/// refresh token, so an expiring one would end the sign-in after 8 hours.
+/// GitHub shows an app's name and owner (`omnifob by <username>`) when
+/// someone approves it, and organisations list the apps their members use,
+/// so the name says what the program is, for an organisation deciding
+/// whether to approve it, and the homepage is the account's own profile, so
+/// nothing ties the account to the user's other accounts. The device flow
+/// never uses the redirect URI, but the form requires one. Token expiry
+/// stays unticked until a live sign-in confirms the renewal (#127).
 pub fn oauth_app_fields(username: &str) -> [(&'static str, String); 6] {
     [
-        ("Application name", format!("{username} CLI")),
+        ("Application name", "omnifob".to_string()),
         ("Homepage URL", format!("https://github.com/{username}")),
         ("Redirect URI", "http://127.0.0.1/".to_string()),
         ("Allow wildcard matching", "unticked".to_string()),
@@ -1120,18 +1121,17 @@ mod tests {
     }
 
     #[test]
-    fn the_oauth_app_suggestions_name_only_the_account() {
+    fn the_oauth_app_suggestions_name_the_program_and_link_only_the_account() {
         let fields = oauth_app_fields("jdoe-client");
-        assert_eq!(fields[0], ("Application name", "jdoe-client CLI".into()));
+        assert_eq!(fields[0], ("Application name", "omnifob".into()));
+        // The homepage is the account's own: one shared link would tie
+        // every user's accounts together and point them at omnifob.
         assert_eq!(
             fields[1],
             ("Homepage URL", "https://github.com/jdoe-client".into())
         );
-        for (_, value) in &fields {
-            assert!(
-                !value.contains("omnifob") && !value.contains("fob "),
-                "{value}"
-            );
+        for (_, value) in &fields[1..] {
+            assert!(!value.contains("omnifob"), "{value}");
         }
     }
 
@@ -1139,7 +1139,7 @@ mod tests {
     fn the_oauth_app_page_comes_filled_in() {
         assert_eq!(
             new_oauth_app_url("jdoe-client"),
-            "https://github.com/settings/applications/new?oauth_application%5Bname%5D=jdoe-client%20CLI&oauth_application%5Burl%5D=https%3A%2F%2Fgithub.com%2Fjdoe-client&oauth_application%5Bcallback_url%5D=http%3A%2F%2F127.0.0.1%2F&oauth_application%5Bdevice_flow_enabled%5D=1"
+            "https://github.com/settings/applications/new?oauth_application%5Bname%5D=omnifob&oauth_application%5Burl%5D=https%3A%2F%2Fgithub.com%2Fjdoe-client&oauth_application%5Bcallback_url%5D=http%3A%2F%2F127.0.0.1%2F&oauth_application%5Bdevice_flow_enabled%5D=1"
         );
     }
 
