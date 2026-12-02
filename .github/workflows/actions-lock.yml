@@ -1,0 +1,24 @@
+name: Actions lockfile
+
+# Every action is pinned in .github/workflows/actions.lock; this checks the
+# lockfile covers every `uses:` and that each pin still matches its tag.
+# After changing a `uses:`, run `gh actions-lock --no-narrow` and commit
+# the lockfile; `gh actions-lock --no-narrow --relock` takes new releases.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: github/gh-actions-lock@verify/v0.5.1
