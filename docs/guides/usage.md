@@ -39,6 +39,7 @@ fob status --check        # also ask each provider whether the sign-in still wor
 fob check                 # do the sign-ins work? (exit 3 if login needed, 1 on other failures; -q, --json)
 fob check --integration acme   # only this sign-in
 fob check prod admin      # do this profile's credentials work, and what do they act as?
+fob check acme/prod/Admin acme/dev/Admin   # several profiles, each by its full id
 fob rename acme work      # rename an integration; keeps its sign-in, profiles and the config entries naming them
 fob revoke --all          # delete every minted token and clear every cached credential
 fob logout --all          # sign out of every integration

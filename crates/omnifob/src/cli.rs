@@ -168,8 +168,9 @@ pub(crate) enum Command {
     },
     /// Check that sign-ins work, or that a profile's credentials do (never signs in)
     Check {
-        /// The profile whose credentials to check, by its id or words of it;
-        /// without it, every integration's sign-in
+        /// The profile whose credentials to check, by its id or words of it,
+        /// or several profiles by their full ids; without it, every
+        /// integration's sign-in
         #[arg(add = ArgValueCandidates::new(profile_candidates))]
         profile: Vec<String>,
         #[command(flatten)]

@@ -19,17 +19,33 @@ pub(crate) enum Output {
 }
 
 impl App {
-    /// Checks every integration's sign-in (or those named), or one profile's
-    /// credentials.
+    /// Checks every integration's sign-in (or those named), the profiles
+    /// `ids` names in full, or the one profile `pick` names.
     pub(crate) async fn check(
         &mut self,
         pick: crate::sync::Pick<'_>,
+        ids: &[String],
         integrations: &[String],
         output: Output,
     ) -> anyhow::Result<ExitCode> {
         // (what, is it a profile, the result)
         let mut results: Vec<(String, bool, Result<String, Failure>)> = Vec::new();
-        if pick.names_profile() {
+        if !ids.is_empty() {
+            let mut profiles = Vec::new();
+            for id in ids {
+                profiles.push(self.select(Some(id.as_str())).await?);
+            }
+            // All at once, reported in the order given.
+            let outcomes = futures_util::future::join_all(
+                profiles
+                    .iter()
+                    .map(|profile| providers::check_profile(&self.config, profile)),
+            )
+            .await;
+            for (profile, result) in profiles.iter().zip(outcomes) {
+                results.push((profile.id.clone(), true, result.map_err(Failure::from)));
+            }
+        } else if pick.names_profile() {
             let profile = self.select(pick).await?;
             let result = providers::check_profile(&self.config, &profile)
                 .await
