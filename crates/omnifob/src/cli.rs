@@ -169,10 +169,12 @@ pub(crate) enum Command {
         /// without it, every integration's sign-in
         #[arg(add = ArgValueCandidates::new(profile_candidates))]
         profile: Vec<String>,
+        #[command(flatten)]
+        by: ByAccount,
         /// Check this integration's sign-in only; repeat for more
         #[arg(
             long,
-            conflicts_with = "profile",
+            conflicts_with_all = ["profile", "account_id", "role"],
             add = ArgValueCandidates::new(integration_candidates)
         )]
         integration: Vec<String>,
@@ -278,7 +280,8 @@ pub(crate) enum Command {
     },
     /// Open the provider's web console as a profile
     Console {
-        /// The profile, by its id or words of it; without it, pick one from a list
+        /// The profile, by its id or words of it; without it, the working
+        /// directory's default from `[directories]`, else pick one from a list
         #[arg(add = ArgValueCandidates::new(profile_candidates))]
         profile: Vec<String>,
         #[command(flatten)]
@@ -338,9 +341,11 @@ pub(crate) enum Command {
         /// The profile, by its id or words of it
         #[arg(add = ArgValueCandidates::new(profile_candidates))]
         profile: Vec<String>,
+        #[command(flatten)]
+        by: ByAccount,
         /// Every profile: deletes every token omnifob minted and clears every
         /// cached credential
-        #[arg(long, conflicts_with = "profile")]
+        #[arg(long, conflicts_with_all = ["profile", "account_id", "role"])]
         all: bool,
     },
     /// Switch the current shell to a profile (needs the shell integration from `fob activate`)
@@ -499,8 +504,13 @@ pub(crate) enum ExportCommand {
     /// workload identity pool; holds no token
     GcpAdc {
         /// The Google profile whose account the file signs in as
-        #[arg(required = true, add = ArgValueCandidates::new(gcp_profile_candidates))]
+        #[arg(
+            required_unless_present_any = ["account_id", "role"],
+            add = ArgValueCandidates::new(gcp_profile_candidates)
+        )]
         profile: Vec<String>,
+        #[command(flatten)]
+        by: ByAccount,
         /// The workload identity pool provider that trusts
         /// https://accounts.google.com, as
         /// //iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>

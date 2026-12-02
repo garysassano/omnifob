@@ -1051,11 +1051,32 @@ async fn profiles_are_picked_by_account_and_role() {
         "credential-process",
     ]);
     assert!(output.status.success(), "{:?}", texts(&output));
+    // `check` and `revoke` take them too. The mock has no STS, so the check
+    // fails, but for the profile they named.
+    let output = fob.run(&["check", "--account-id", "222222222222", "--json"]);
+    let checked: Value = serde_json::from_str(&texts(&output).0).unwrap();
+    assert_eq!(checked[0]["profile"], "acme/prod/Admin", "{checked}");
+    assert!(
+        fob.fails(&["check", "--integration", "acme", "--role", "Admin"])
+            .contains("cannot be used with")
+    );
+    assert!(fob.secret("credentials/acme/prod/Admin").exists());
+    let (_, stderr) = fob.ok(&["revoke", "--account-id", "222222222222"]);
+    assert!(
+        stderr.contains("cleared the cache for acme/prod/Admin"),
+        "{stderr}"
+    );
+    assert!(!fob.secret("credentials/acme/prod/Admin").exists());
+    assert!(fob.secret("credentials/acme/dev/Admin").exists());
+    assert!(
+        fob.fails(&["revoke", "--all", "--role", "Admin"])
+            .contains("cannot be used with")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_directory_picks_its_default_profile() {
-    let (fob, _server) = synced_portal("directories").await;
+    let (fob, server) = synced_portal("directories").await;
     let project = fob.root.join("project");
     std::fs::create_dir_all(project.join("src")).unwrap();
     let mut config = portal_config("acme");
@@ -1085,6 +1106,36 @@ async fn a_directory_picks_its_default_profile() {
         .output()
         .unwrap();
     assert!(texts(&output).0.contains("ASIA111111111111"));
+    // `fob console` opens the directory's profile too.
+    Mock::given(method("POST"))
+        .and(path("/federation"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "SigninToken": "signin-1" })),
+        )
+        .mount(&server)
+        .await;
+    let output = fob
+        .command(&["console", "--print"])
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = texts(&output);
+    assert!(
+        stdout.contains("SigninToken=signin-1"),
+        "{stdout}\n{stderr}"
+    );
+    let sessions: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/federation")
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect();
+    assert!(
+        sessions.len() == 1 && sessions[0].contains("ASIA222222222222"),
+        "{sessions:?}"
+    );
     // An agent has to name it, and is told which one it is.
     let output = fob
         .command(&["exec", "--", "true"])
@@ -3026,6 +3077,27 @@ async fn a_google_account_signs_in_in_the_browser_and_runs_commands() {
     assert!(
         stdout.starts_with("https://console.cloud.google.com/") && stdout.contains("proj-a"),
         "{stdout}"
+    );
+    // Application Default Credentials that run fob, picked by project too.
+    let audience = "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/google";
+    let (stdout, _) = fob.ok(&[
+        "export",
+        "gcp-adc",
+        "--account-id",
+        "proj-a",
+        "--audience",
+        audience,
+    ]);
+    let adc: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(adc["audience"], audience, "{adc}");
+    assert_eq!(
+        adc["credential_source"]["executable"]["command"],
+        "fob creds g/proj-a/user --format gcp-executable",
+        "{adc}"
+    );
+    assert!(
+        fob.fails(&["export", "gcp-adc", "--audience", audience])
+            .contains("required")
     );
 
     let (_, stderr) = fob.ok(&["logout", "g"]);

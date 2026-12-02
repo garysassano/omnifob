@@ -364,6 +364,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Command::Shim { .. } => unreachable!("handled before loading the config"),
         Command::Check {
             profile,
+            by,
             integration,
             quiet,
             json,
@@ -375,9 +376,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             } else {
                 status::Output::Text
             };
-            return app
-                .check(query(&profile).as_deref(), &integration, output)
-                .await;
+            let words = query(&profile);
+            return app.check(by.pick(&words), &integration, output).await;
         }
         Command::Add {
             kind,
@@ -540,7 +540,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 console::Action::Open
             };
             let words = query(&profile);
-            app.console(by.pick(&words), action, &options).await?
+            let pick = sync::Pick {
+                directory_default: true,
+                ..by.pick(&words)
+            };
+            app.console(pick, action, &options).await?
         }
         Command::Creds {
             profile,
@@ -598,7 +602,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!("{}", creds_output(&profile, &creds, format)?);
         }
         Command::Revoke { all: true, .. } => app.revoke_all().await?,
-        Command::Revoke { profile, .. } => app.revoke(query(&profile).as_deref()).await?,
+        Command::Revoke { profile, by, .. } => {
+            let words = query(&profile);
+            app.revoke(by.pick(&words)).await?
+        }
         Command::Use { .. } | Command::Unuse | Command::Activate { .. } => {
             unreachable!("handled before loading the config")
         }
@@ -661,11 +668,13 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Command::Export(ExportCommand::GcpAdc {
             profile,
+            by,
             audience,
             absolute,
             write,
         }) => {
-            let profile = app.select(query(&profile).as_deref()).await?;
+            let words = query(&profile);
+            let profile = app.select(by.pick(&words)).await?;
             export_gcp_adc(&app, &profile, &audience, absolute, write.as_deref())?;
         }
         Command::Renew { profile } => app.renew(&profile).await?,
@@ -685,7 +694,9 @@ fn load_profiles(command: &Command) -> anyhow::Result<ProfileCache> {
         | Command::Cloudflare(CloudflareCommand::Templates { .. }) => {
             return Ok(ProfileCache::default());
         }
-        Command::Check { profile, .. } if profile.is_empty() => {
+        Command::Check { profile, by, .. }
+            if profile.is_empty() && by.account_id.is_none() && by.role.is_none() =>
+        {
             return Ok(ProfileCache::default());
         }
         Command::Login { .. }

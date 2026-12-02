@@ -23,14 +23,14 @@ impl App {
     /// credentials.
     pub(crate) async fn check(
         &mut self,
-        query: Option<&str>,
+        pick: crate::sync::Pick<'_>,
         integrations: &[String],
         output: Output,
     ) -> anyhow::Result<ExitCode> {
         // (what, is it a profile, the result)
         let mut results: Vec<(String, bool, Result<String, Failure>)> = Vec::new();
-        if let Some(query) = query {
-            let profile = self.select(Some(query)).await?;
+        if pick.names_profile() {
+            let profile = self.select(pick).await?;
             let result = providers::check_profile(&self.config, &profile)
                 .await
                 .map_err(Failure::from);

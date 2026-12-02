@@ -561,6 +561,11 @@ impl Pick<'_> {
         self.account_id.is_some() || self.role.is_some()
     }
 
+    /// Whether a profile is named, by words of its id or by account and role.
+    pub(crate) fn names_profile(&self) -> bool {
+        self.query.is_some() || self.by_account()
+    }
+
     /// Whether `profile` is in the account and has the role asked for. The
     /// account is the provider's (AWS account, Azure subscription, Google
     /// project, Cloudflare account); the role is the last part of the id (a
