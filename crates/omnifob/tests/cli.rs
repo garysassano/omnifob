@@ -2276,7 +2276,7 @@ async fn an_out_of_date_agent_skill_is_pointed_out() {
     let notes: Vec<&str> = stdout.lines().filter(|l| l.starts_with("Note:")).collect();
     assert_eq!(notes.len(), 1, "{stdout}");
     assert!(notes[0].contains("describes fob 0.0.1"), "{stdout}");
-    assert!(notes[0].contains("npx skills update"), "{stdout}");
+    assert!(notes[0].contains("npx skills update -g"), "{stdout}");
     let (stdout, _) = fob.ok(&["status", "--json"]);
     let value: Value = serde_json::from_str(&stdout).unwrap();
     let current: Vec<bool> = value["skills"]

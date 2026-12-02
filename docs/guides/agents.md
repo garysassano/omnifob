@@ -25,7 +25,7 @@ fob is built to be used by coding agents as much as by people. Agents run each c
 
 3. Let the agent run `fob exec <profile id> -- <command>` per command, rather than starting the agent itself inside `fob exec`, which would put the credentials in the environment of every command it runs.
 
-The skill names the fob release it describes (`metadata.fob-version`); `fob status`, and `fob list` under an agent, point out a copy in `~/.agents/skills`, Claude Code's, Codex's or OpenCode's skill folder that describes another release, which `npx skills update` refreshes.
+The skill names the fob release it describes (`metadata.fob-version`); `fob status`, and `fob list` under an agent, point out a copy in `~/.agents/skills`, Claude Code's, Codex's or OpenCode's skill folder that describes another release, which `npx skills update -g` refreshes (without `-g` it checks only the current project's skills).
 
 ## What changes under an agent
 
