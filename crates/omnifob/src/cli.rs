@@ -737,8 +737,7 @@ fn cloudflare_candidates() -> Vec<CompletionCandidate> {
 fn integrations_where(
     keep: impl Fn(&omnifob_core::Integration) -> bool,
 ) -> Vec<CompletionCandidate> {
-    let Ok(config) = paths::config_file().and_then(|file| Config::load_allowing_any_names(&file))
-    else {
+    let Ok(config) = paths::config_file().and_then(|file| Config::load(&file)) else {
         return Vec::new();
     };
     config

@@ -299,12 +299,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         .with("path", config_file.display().to_string())
         .into());
     }
-    // `fob rename` has to open a config with a name the rule refuses, to fix it.
-    let config = if matches!(cli.command, Command::Rename { .. }) {
-        Config::load_allowing_any_names(&config_file)?
-    } else {
-        Config::load(&config_file)?
-    };
+    let config = Config::load(&config_file)?;
     if config.agent.mark {
         omnifob_core::Context::current().set_agent_mark(true);
     }

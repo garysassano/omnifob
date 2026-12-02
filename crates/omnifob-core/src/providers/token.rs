@@ -240,11 +240,6 @@ pub const PRESETS: &[Preset] = &[
 ];
 
 pub fn preset(name: &str) -> anyhow::Result<&'static Preset> {
-    if name == "github" {
-        bail!(
-            "GitHub has its own type now: write type = \"github\" instead of type = \"token\" with preset = \"github\""
-        );
-    }
     PRESETS.iter().find(|p| p.name == name).with_context(|| {
         let names: Vec<_> = PRESETS.iter().map(|p| p.name).collect();
         format!(
