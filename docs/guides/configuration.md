@@ -207,12 +207,12 @@ type = "cloudflare-oauth"       # browser sign-in, like `wrangler login`
 client_id = "..."               # your OAuth client; see the Cloudflare guide
 session = "12h"                 # optional: sign in again after this long
 ttl = "1h"                      # optional: lifetime of minted tokens (default 1h)
+accounts = ["0123456789abcdef0123456789abcdef"]  # optional: keep only these of the accounts discovered (not with account_id)
 
 [integrations.cf-token]
 type = "cloudflare-token"       # a bootstrap token instead of the browser
 token_type = "account"          # optional: bootstrap owned by the account; "user" (default) for a user-owned one
 account_id = "0123456789abcdef0123456789abcdef"  # required for token_type = "account"
-# accounts = ["0123456789abcdef0123456789abcdef"]  # optional (instead of account_id): filter discovered accounts
 account_name = "personal"       # optional: the account's segment of profile ids
 ips = ["current"]               # optional: tokens only work from this machine's public addresses
 
