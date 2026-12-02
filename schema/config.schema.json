@@ -643,6 +643,26 @@
       ],
       "type": "object"
     },
+    "GitHubOauthApp": {
+      "description": "The OAuth app a `sign_in = \"oauth\"` integration signs in through.",
+      "oneOf": [
+        {
+          "const": "github-cli",
+          "description": "GitHub CLI's public app, which `gh auth login` uses: nothing to\nregister, and organisations that restrict OAuth apps often approve\nit already. GitHub shows the sign-in as GitHub CLI's.",
+          "type": "string"
+        },
+        {
+          "const": "git-credential-manager",
+          "description": "Git Credential Manager's public app. GitHub shows the sign-in as\nGit Credential Manager's.",
+          "type": "string"
+        },
+        {
+          "const": "own",
+          "description": "An app registered on this account (`client_id`); the first\n`fob login` without one walks you through registering it.",
+          "type": "string"
+        }
+      ]
+    },
     "GitHubTokenKind": {
       "description": "The personal access token `fob login` asks for.",
       "oneOf": [
@@ -1246,12 +1266,20 @@
               "type": "string"
             },
             "client_id": {
-              "description": "The client ID of the OAuth app `fob login` signs in through, with\nGitHub's device flow (`sign_in = \"oauth\"`), registered on this account.",
+              "description": "The client ID of the OAuth app registered on this account, for\n`oauth_app = \"own\"`; setting it alone means `own`.",
               "type": "string"
+            },
+            "oauth_app": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/GitHubOauthApp"
+                }
+              ],
+              "description": "The OAuth app `fob login` signs in through with GitHub's device flow\n(`sign_in = \"oauth\"`): GitHub CLI's (the default), Git Credential\nManager's, or one registered on this account (`own`, with\n`client_id`)."
             },
             "sign_in": {
               "const": "oauth",
-              "description": "GitHub's device flow through an OAuth app you registered once\n(`client_id`); its tokens reach every repository the account can.",
+              "description": "GitHub's device flow through an OAuth app (`oauth_app`); its tokens\nreach every repository the account can.",
               "type": "string"
             },
             "type": {

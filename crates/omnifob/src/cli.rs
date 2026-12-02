@@ -124,7 +124,10 @@ pub(crate) enum Command {
         /// github: how the account signs in (default oauth)
         #[arg(long, value_enum)]
         sign_in: Option<AddGitHubSignIn>,
-        /// cloudflare-oauth: your OAuth client's ID; github: your OAuth app's
+        /// github: the OAuth app it signs in through (default github-cli)
+        #[arg(long, value_enum)]
+        oauth_app: Option<AddOauthApp>,
+        /// cloudflare-oauth: your OAuth client's ID; github: your own OAuth app's
         #[arg(long)]
         client_id: Option<String>,
         /// cloudflare-token: who owns the bootstrap token (default user)
@@ -606,7 +609,7 @@ pub(crate) enum CloudflareCommand {
 /// How a GitHub account signs in, for `fob add`.
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum AddGitHubSignIn {
-    /// Through an OAuth app of yours, with the device flow, as gh does through its own
+    /// Through an OAuth app, with the device flow, as gh does
     Oauth,
     /// With a classic personal access token you paste
     Token,
@@ -620,6 +623,27 @@ impl AddGitHubSignIn {
             AddGitHubSignIn::Oauth => "oauth",
             AddGitHubSignIn::Token => "token",
             AddGitHubSignIn::App => "app",
+        }
+    }
+}
+
+/// The OAuth app a GitHub account signs in through, for `fob add`.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum AddOauthApp {
+    /// GitHub CLI's, as `gh auth login` uses: nothing to register
+    GithubCli,
+    /// Git Credential Manager's
+    GitCredentialManager,
+    /// One you register on the account (--client-id, or the first `fob login` walks you through it)
+    Own,
+}
+
+impl AddOauthApp {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            AddOauthApp::GithubCli => "github-cli",
+            AddOauthApp::GitCredentialManager => "git-credential-manager",
+            AddOauthApp::Own => "own",
         }
     }
 }

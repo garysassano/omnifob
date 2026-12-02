@@ -229,11 +229,13 @@ If you know IAM Identity Center through granted, the Cloudflare integrations wor
 
 Each GitHub account is a `github` integration, named by its `username`, as git's `credential.https://github.com.username` names it. Its token goes to gh and other tools as `GH_TOKEN` and `GITHUB_TOKEN`, and to git through `fob git-credential`. A token for another account is refused, so a browser signed in to GitHub as someone else cannot slip one in; `fob add github` suggests the username git uses in the current directory.
 
+gh still runs every command: fob holds a token per account, keeps it in the OS keychain, and hands each repository the account git names for it, so gh and git act as the right account, also when a coding agent drives them.
+
 ```toml
 [integrations.me]
 type = "github"
 username = "octocat"           # the account; profile id me/octocat/github
-client_id = "Ov23li..."        # this account's OAuth app; the first `fob login` walks you through registering it and saves it here
+                               # signs in through GitHub CLI's OAuth app, as `gh auth login` does
 
 [integrations.client]
 type = "github"
@@ -243,19 +245,34 @@ sign_in = "token"              # a pasted personal access token instead
 # owner = "acme"               # with token = "fine-grained": the organisation it is for
 ```
 
-`sign_in` says how `fob login` signs in:
+The ways to sign in:
 
-| `sign_in`         | Token                                                                                             | Reaches                                                         | Expires                |
-| ----------------- | ------------------------------------------------------------------------------------------------- | --------------------------------------------------------------- | ---------------------- |
-| `oauth` (default) | an OAuth token, from GitHub's device flow through an OAuth app the account owns                   | every repository the account can, other people's included       | never                  |
-| `token`           | a classic personal access token you paste (`token = "fine-grained"` for one owner's repositories) | the same; a fine-grained token, one owner's chosen repositories | when you choose        |
-| `app`             | a GitHub App user token, through a private app fob creates                                        | your own account's repositories only                            | after 8 hours, renewed |
+| Config                                        | Token                                                         | To set up                           | An organisation that restricts OAuth apps               | Reaches                                                   | Expires                |
+| --------------------------------------------- | ------------------------------------------------------------- | ----------------------------------- | ------------------------------------------------------- | --------------------------------------------------------- | ---------------------- |
+| nothing (`oauth_app = "github-cli"`)          | OAuth token through GitHub CLI's app, as `gh auth login` gets | nothing                             | lets it in where it approved GitHub CLI, which many do  | every repository the account can, other people's included | never                  |
+| `oauth_app = "own"`, or `client_id = "…"`     | OAuth token through an app registered on the account          | register the app once (walkthrough) | must approve your app first                             | the same                                                  | never                  |
+| `oauth_app = "git-credential-manager"`        | OAuth token through Git Credential Manager's app              | nothing                             | lets it in where it approved Git Credential Manager     | the same                                                  | never                  |
+| `sign_in = "token"`                           | classic personal access token you create and paste            | create it on GitHub                 | does not apply; its policy for classic tokens does      | the same                                                  | when you choose        |
+| `sign_in = "token"`, `token = "fine-grained"` | fine-grained token you create and paste                       | create it on GitHub                 | does not apply; its policy for fine-grained tokens does | one owner's chosen repositories                           | when you choose        |
+| `sign_in = "app"`                             | GitHub App user token, through a private app fob creates      | one click to create the app         | not reached: the app is private                         | your own account's repositories only                      | after 8 hours, renewed |
 
-### Your OAuth app (`sign_in = "oauth"`)
+Every OAuth app gets the same token: fob asks for the scopes gh asks for (`repo`, `read:org`, `gist`) and `workflow`, whichever app it signs in through. `read:org` is what Git Credential Manager's own sign-in leaves out, so gh commands that read organisation data (team reviewers, some `gh pr` fields, organisation projects) work with fob's token through any of them.
 
-This is what `gh auth login` does through GitHub CLI's OAuth app, with an app registered on the account itself instead, so nobody else's app stands between it and GitHub. `fob login <name>` shows a code, opens `https://github.com/login/device` (in the integration's `browser`, so each account can keep its own GitHub session), and stores the token GitHub issues once you approve, with the scopes gh asks for (`repo`, `read:org`, `gist`) and `workflow`. `--start` and `--wait` split it in two for agents and scripts. The device flow needs no callback, so you can approve it from any browser, on another machine or a phone.
+### The OAuth app (`sign_in = "oauth"`, the default)
 
-Each account gets an app of its own, as `sign_in = "app"` creates a GitHub App per account. GitHub shows an app's name and owner whenever someone approves it, and organisations list the apps their members use, so an app shared between accounts would tie them together. The first `fob login` of an integration without `client_id` walks you through registering the app at `https://github.com/settings/applications/new`, opened in the integration's `browser`; sign in to GitHub as the account there first. It suggests values that name only the account:
+`fob login <name>` shows a code, opens `https://github.com/login/device` (in the integration's `browser`, so each account can keep its own GitHub session), and stores the token GitHub issues once you approve. `--start` and `--wait` split it in two for agents and scripts. The device flow needs no callback, so you can approve it from any browser, on another machine or a phone. An organisation that signs in through SAML single sign-on (Okta, Entra ID) is authorized while you approve, when that browser has an active single sign-on session for it (open `https://github.com/orgs/<org>/sso` first).
+
+`oauth_app` picks the app:
+
+- `github-cli` (the default): GitHub CLI's app, the one `gh auth login` signs in through. There is nothing to register, and an organisation that restricts OAuth apps lets it in if it approved GitHub CLI, which many do because their developers use gh. GitHub shows the sign-in as GitHub CLI's, on the approval page, under Settings > Applications, and to the organisation's owners, and revoking GitHub CLI there also signs out every `gh auth login` of that account.
+- `git-credential-manager`: Git Credential Manager's app, for an organisation that approved that one and not GitHub CLI. GitHub shows the sign-in as Git Credential Manager's.
+- `own`: an app registered on the account itself, which GitHub shows by its own name. An organisation that restricts OAuth apps must approve it before its repositories answer.
+
+GitHub CLI's and Git Credential Manager's client IDs are public, written in each program's source, so fob signs in as those programs do; nobody's secret is involved, and gh still runs the commands. The token is kept in the OS keychain, as `gh auth login` keeps it where a keyring is available (where none is, on WSL or a server without one, gh writes it in plaintext to `~/.config/gh/hosts.yml`, which fob never does).
+
+#### Your own app (`oauth_app = "own"`)
+
+The first `fob login` of an integration with `oauth_app = "own"` and no `client_id` walks you through registering the app at `https://github.com/settings/applications/new`, opened in the integration's `browser`; sign in to GitHub as the account there first. It suggests values that name only the account, since GitHub shows an app's name and owner whenever someone approves it, and organisations list the apps their members use:
 
 - Application name: `<username> CLI`
 - Homepage URL: `https://github.com/<username>`
@@ -264,7 +281,7 @@ Each account gets an app of its own, as `sign_in = "app"` creates a GitHub App p
 - Enable Device Flow: ticked
 - Expire user access tokens: unticked. Ticked works too: fob keeps the refresh token GitHub then gives the device flow and renews the eight-hour token without the client secret, but that has only been tried against a mock so far ([#127](https://github.com/garysassano/omnifob/issues/127))
 
-Click Register application, copy its Client ID with the button next to it, and press Enter at fob's prompt to take it from the clipboard (or type it); no client secret is needed. fob saves it as the integration's `client_id`. A client ID another integration already uses is taken only after you confirm that the accounts may be tied together. An organisation that restricts OAuth apps must approve yours before its repositories answer; until it does, use a token.
+Click Register application, copy its Client ID with the button next to it, and press Enter at fob's prompt to take it from the clipboard (or type it); no client secret is needed. fob saves it as the integration's `client_id`. A client ID another integration already uses is taken only after you confirm that the accounts may be tied together, since one app shared between accounts shows they belong together.
 
 ### A pasted token (`sign_in = "token"`)
 

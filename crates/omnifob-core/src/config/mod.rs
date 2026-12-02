@@ -792,6 +792,7 @@ mod tests {
                     {
                         let props = token["properties"].as_object_mut().unwrap();
                         props.remove("client_id");
+                        props.remove("oauth_app");
                         props["sign_in"] = sign_in_prop("token");
                         token["required"]
                             .as_array_mut()
@@ -802,6 +803,7 @@ mod tests {
                     {
                         let props = app["properties"].as_object_mut().unwrap();
                         props.remove("client_id");
+                        props.remove("oauth_app");
                         props.remove("token");
                         props.remove("owner");
                         props["sign_in"] = sign_in_prop("app");
