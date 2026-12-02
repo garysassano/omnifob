@@ -13,7 +13,7 @@ fob console prod admin                  # open the AWS console as that role
 
 - **Short-lived by default.** AWS role sessions, Google and Azure tokens, and Cloudflare tokens minted per permission template, all expiring. Long-lived tokens that a provider can't avoid live in the OS keychain, never in plain-text files.
 - **Discovers, doesn't ask.** No profile per account to write: one sign-in finds every AWS account and role, Google Cloud project, Azure subscription and Cloudflare account.
-- **Built for agents too.** Under Claude Code, Codex, Cursor, Gemini CLI and other coding agents, fob hands credentials to the command without printing them, never prompts or guesses, keeps agents to the profiles you allow, and fails with machine-readable error codes. [More below](#coding-agents).
+- **Built for agents too.** Under Claude Code, Codex, Cursor, Gemini CLI and other coding agents, fob hands credentials to the command without printing them, never prompts or guesses, keeps agents to the profiles you allow (on AWS, optionally with shorter sessions and a scope-down policy), and fails with machine-readable error codes. [More below](#coding-agents).
 
 ## What it covers
 
@@ -29,7 +29,7 @@ fob console prod admin                  # open the AWS console as that role
 | Hetzner, DigitalOcean, Vultr, Akamai, Scaleway, Upstash, Modal, Unikraft, Vercel, Netlify, Fly.io, Neon, Supabase, GitLab, HCP Terraform, Vault, Pulumi, Datadog, Sentry, Tailscale, Render, Railway, Fastly, Turso, Doppler | `token` with a `preset`                | The stored token under every variable the provider's tools read                   |
 | Anything else                                                                                                                                                                                                                | `token` or `command`                   | Your own variables, or whatever a program such as saml2aws prints                 |
 
-omnifob is young: Azure has not yet been tried on a live tenant, and a few AWS paths (console sign-in roles, the cross-partition exchange) not yet live. [docs/providers](docs/providers/README.md) has the details for each provider, and the [release notes](https://github.com/garysassano/omnifob/releases) what changed in each version.
+omnifob is young: Azure has not yet been tried on a live tenant, a few AWS paths (console sign-in roles, the cross-partition exchange, scope-down policies) not yet live, and most token presets' checks only against the providers' docs; [issue #102](https://github.com/garysassano/omnifob/issues/102) tracks what is still to try. [docs/providers](docs/providers/README.md) has the details for each provider, and the [release notes](https://github.com/garysassano/omnifob/releases) what changed in each version.
 
 ## Install
 
@@ -134,14 +134,15 @@ Agents run each command in a fresh shell with no one at the terminal, and everyt
 
 - hands credentials to the command but never prints them: `fob exec acme/dev/ReadOnly -- aws s3 ls`;
 - never prompts and takes only full profile ids, so a command does exactly what it says and permission rules can match it;
-- gives agents only the profiles you allow, optionally with shorter lifetimes and Cloudflare tokens revoked when the command ends;
+- gives agents only the profiles you allow, optionally with shorter lifetimes, AWS credentials narrowed by a scope-down policy (`aws_policy`), and Cloudflare tokens revoked when the command ends;
 - optionally marks their sessions at the provider (`[agent] mark = true` puts `omnifob-agent` in CloudTrail and Cloudflare token names; off by default);
-- ends every failure with a `fob-error:` JSON line carrying a stable code (`login_required`, `mfa_required`, ...) and the command to run.
+- ends every failure with a `fob-error:` JSON line carrying a stable code (`login_required`, `mfa_required`, ...) and the command to run, and exits with status 3 when you need to sign in again (`fob exec` keeps 125).
 
 ```toml
 [agent]
 profiles = ["acme/dev/*", "*/*/ReadOnly"]   # what agents may use
 max_ttl = "15m"                             # and for how long
+aws_policy_file = "~/.config/omnifob/agent-readonly.json"  # optional: narrow AWS credentials further
 ```
 
 Install the skill that teaches agents all this with `npx skills add garysassano/omnifob`. [Coding agents](docs/guides/agents.md) has the details, the error codes and the audit log.
