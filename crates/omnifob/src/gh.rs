@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, bail};
-use omnifob_core::providers::github::{self, GitChoice};
+use omnifob_core::providers::github::{self, GitChoice, UnreadableSignIn};
 use omnifob_core::{Code, Coded, Integration, Profile, Target};
 
 use crate::App;
@@ -713,25 +713,64 @@ pub(crate) enum Picked {
     Borrowed(String),
 }
 
+/// A cached GitHub account whose stored sign-in could not be loaded.
+#[derive(Debug, Clone)]
+pub(crate) struct FailedAccount {
+    pub(crate) account: Account,
+    pub(crate) integration: String,
+    pub(crate) error: String,
+}
+
 /// Picks the account for a gh command: the explicit profile, else the one
 /// account that owns or belongs to `owner`, else the current repository's.
 /// Several accounts for `owner` are narrowed to the current repository's.
+///
+/// Accounts whose sign-in failed to load are skipped when another account
+/// handles the command, and fail with cause and fix only when the failed
+/// account is the one named or matched.
 pub(crate) fn pick(
     accounts: &[Account],
+    failed: &[FailedAccount],
     explicit: Option<&str>,
     owner: Option<&str>,
     here: impl FnOnce() -> Here,
 ) -> anyhow::Result<Picked> {
-    if let Some(id) = explicit
-        && accounts.iter().any(|a| a.profile == id)
-    {
-        return Ok(Picked::Profile(id.to_string()));
+    if let Some(id) = explicit {
+        if accounts.iter().any(|a| a.profile == id) {
+            return Ok(Picked::Profile(id.to_string()));
+        }
+        if let Some(bad) = failed.iter().find(|f| f.account.profile == id) {
+            bail!(
+                "could not read the sign-in of '{}': {}; unlock the keychain or run `fob login {}`",
+                bad.integration,
+                bad.error,
+                bad.integration
+            );
+        }
     }
     let owning: Vec<&Account> = owner
         .map(|o| accounts.iter().filter(|a| a.owns(o)).collect())
         .unwrap_or_default();
     if let [one] = owning.as_slice() {
         return Ok(Picked::Profile(one.profile.clone()));
+    }
+    if owning.is_empty()
+        && let Some(owner) = owner
+    {
+        let failed_owning: Vec<&FailedAccount> =
+            failed.iter().filter(|f| f.account.owns(owner)).collect();
+        if !failed_owning.is_empty() {
+            let details: Vec<String> = failed_owning
+                .iter()
+                .map(|f| {
+                    format!(
+                        "could not read the sign-in of '{}' (for {owner}): {}; unlock the keychain or run `fob login {}`",
+                        f.integration, f.error, f.integration
+                    )
+                })
+                .collect();
+            bail!("{}", details.join("; "));
+        }
     }
     let here = here();
     if !owning.is_empty() {
@@ -1171,21 +1210,30 @@ pub(crate) fn shim(tool: &str, dir: Option<&Path>, force: bool) -> anyhow::Resul
 }
 
 impl App {
-    /// The signed-in GitHub accounts, from the last sync.
-    fn github_accounts(&self) -> anyhow::Result<Vec<Account>> {
+    /// The signed-in GitHub accounts, from the last sync, and any whose
+    /// stored sign-in could not be read.
+    fn github_accounts(&self) -> (Vec<Account>, Vec<FailedAccount>) {
         let mut accounts = Vec::new();
+        let mut failed = Vec::new();
         for profile in self.cache.all() {
-            if let Target::GitHub { login, orgs } = &profile.target
-                && github::is_signed_in(&profile.integration)?
-            {
-                accounts.push(Account {
+            if let Target::GitHub { login, orgs } = &profile.target {
+                let account = Account {
                     profile: profile.id.clone(),
                     login: login.clone(),
                     orgs: orgs.clone(),
-                });
+                };
+                match github::is_signed_in(&profile.integration) {
+                    Ok(true) => accounts.push(account),
+                    Ok(false) => {}
+                    Err(e) => failed.push(FailedAccount {
+                        account,
+                        integration: profile.integration.clone(),
+                        error: format!("{e:#}"),
+                    }),
+                }
             }
         }
-        Ok(accounts)
+        (accounts, failed)
     }
 
     /// The account gh uses here, as git chooses it for `git push`: the one
@@ -1194,7 +1242,7 @@ impl App {
     /// Inside a tree an `includeIf` section names that tree's account;
     /// elsewhere, inside a repository or not, the global value applies,
     /// usually your own account. Without one, the only signed-in account.
-    fn account_here(&self) -> anyhow::Result<Here> {
+    fn account_here(&self) -> anyhow::Result<(Here, Vec<UnreadableSignIn>)> {
         let in_repo = git_output(&["rev-parse", "--git-dir"]).is_some();
         let username = git_output(&[
             "config",
@@ -1203,25 +1251,26 @@ impl App {
             "--get",
             "credential.https://github.com.username",
         ]);
-        Ok(
-            match github::choose_for_git(&self.config, username.as_deref())? {
-                GitChoice::Use { integration, login } => {
-                    Here::Account(github::profile_id(&integration, &login))
-                }
-                GitChoice::Refuse(_) if !in_repo && username.is_none() => {
-                    Here::None(OUTSIDE.to_string())
-                }
-                GitChoice::Refuse(why) => Here::None(why),
-                GitChoice::NotOurs => match (&username, in_repo) {
-                    (Some(username), _) => Here::Elsewhere(username.clone()),
-                    (None, true) => Here::None(
-                        "no GitHub account is signed in; `fob add github`, then `fob login`"
-                            .to_string(),
-                    ),
-                    (None, false) => Here::None(OUTSIDE.to_string()),
-                },
+        let (choice, unreadable) =
+            github::choose_for_git_with_warnings(&self.config, username.as_deref())?;
+        let here = match choice {
+            GitChoice::Use { integration, login } => {
+                Here::Account(github::profile_id(&integration, &login))
+            }
+            GitChoice::Refuse(_) if !in_repo && username.is_none() => {
+                Here::None(OUTSIDE.to_string())
+            }
+            GitChoice::Refuse(why) => Here::None(why),
+            GitChoice::NotOurs => match (&username, in_repo) {
+                (Some(username), _) => Here::Elsewhere(username.clone()),
+                (None, true) => Here::None(
+                    "no GitHub account is signed in; `fob add github`, then `fob login`"
+                        .to_string(),
+                ),
+                (None, false) => Here::None(OUTSIDE.to_string()),
             },
-        )
+        };
+        Ok((here, unreadable))
     }
 
     /// `fob gh <args>`: runs the real gh with the token of the account for
@@ -1277,20 +1326,41 @@ impl App {
                 "fob: ignoring GH_TOKEN/GITHUB_TOKEN from the environment; gh gets the token of this repository's account"
             );
         }
-        let accounts = self.github_accounts()?;
+        let (accounts, failed) = self.github_accounts();
         let explicit = std::env::var("OMNIFOB_PROFILE").ok();
+        let mut skipped: Vec<UnreadableSignIn> = failed
+            .iter()
+            .map(|f| UnreadableSignIn {
+                integration: f.integration.clone(),
+                error: f.error.clone(),
+            })
+            .collect();
         let picked = pick(
             &accounts,
+            &failed,
             explicit.as_deref(),
             owner.as_deref(),
             || match self.account_here() {
-                Ok(here) => here,
+                Ok((here, more)) => {
+                    for u in more {
+                        if !skipped.iter().any(|s| s.integration == u.integration) {
+                            skipped.push(u);
+                        }
+                    }
+                    here
+                }
                 Err(e) => {
                     tracing::debug!("finding this repository's account: {e:#}");
                     Here::None(format!("{e:#}"))
                 }
             },
         )?;
+        for u in &skipped {
+            eprintln!(
+                "fob: warning: skipping '{}': could not read its sign-in ({}); unlock the keychain or run `fob login {}`",
+                u.integration, u.error, u.integration
+            );
+        }
         let (token, profile_id) = match picked {
             Picked::Profile(id) => {
                 if crate::agent::active() && !self.config.agent.allows(&id) {
@@ -1644,19 +1714,19 @@ quoted: \"pr list --search \\\"is:open\\\"\"
         let here_me = || Here::Account("me/octocat/github".into());
         // -R silver/x from a repository of the other account: silver's.
         assert_eq!(
-            pick(&accounts, None, Some("silver"), here_me).unwrap(),
+            pick(&accounts, &[], None, Some("silver"), here_me).unwrap(),
             Picked::Profile("silver/jdoe-silver/github".into())
         );
         assert_eq!(
-            pick(&accounts, None, Some("OctoCat"), here_me).unwrap(),
+            pick(&accounts, &[], None, Some("OctoCat"), here_me).unwrap(),
             Picked::Profile("me/octocat/github".into())
         );
         // An owner both belong to: the current repository's, if it is one.
         assert_eq!(
-            pick(&accounts, None, Some("oss-club"), here_me).unwrap(),
+            pick(&accounts, &[], None, Some("oss-club"), here_me).unwrap(),
             Picked::Profile("me/octocat/github".into())
         );
-        let error = pick(&accounts, None, Some("oss-club"), || {
+        let error = pick(&accounts, &[], None, Some("oss-club"), || {
             Here::None("outside".into())
         })
         .unwrap_err()
@@ -1667,14 +1737,14 @@ quoted: \"pr list --search \\\"is:open\\\"\"
         );
         // An owner none belongs to (upstream), or none named: the repository's.
         assert_eq!(
-            pick(&accounts, None, Some("rust-lang"), here_me).unwrap(),
+            pick(&accounts, &[], None, Some("rust-lang"), here_me).unwrap(),
             Picked::Profile("me/octocat/github".into())
         );
         assert_eq!(
-            pick(&accounts, None, None, here_me).unwrap(),
+            pick(&accounts, &[], None, None, here_me).unwrap(),
             Picked::Profile("me/octocat/github".into())
         );
-        let error = pick(&accounts, None, None, || {
+        let error = pick(&accounts, &[], None, None, || {
             Here::None("run gh in a repository".into())
         })
         .unwrap_err()
@@ -1684,17 +1754,18 @@ quoted: \"pr list --search \\\"is:open\\\"\"
         // other credential helpers; an owner fob knows still wins.
         let elsewhere = || Here::Elsewhere("mona-client".into());
         assert_eq!(
-            pick(&accounts, None, None, elsewhere).unwrap(),
+            pick(&accounts, &[], None, None, elsewhere).unwrap(),
             Picked::Borrowed("mona-client".into())
         );
         assert_eq!(
-            pick(&accounts, None, Some("silver"), elsewhere).unwrap(),
+            pick(&accounts, &[], None, Some("silver"), elsewhere).unwrap(),
             Picked::Profile("silver/jdoe-silver/github".into())
         );
         // An explicit profile wins, without asking git.
         assert_eq!(
             pick(
                 &accounts,
+                &[],
                 Some("silver/jdoe-silver/github"),
                 Some("octocat"),
                 || unreachable!()
@@ -1704,9 +1775,39 @@ quoted: \"pr list --search \\\"is:open\\\"\"
         );
         // One that is not a GitHub account is ignored.
         assert_eq!(
-            pick(&accounts, Some("aws/dev/Admin"), None, here_me).unwrap(),
+            pick(&accounts, &[], Some("aws/dev/Admin"), None, here_me).unwrap(),
             Picked::Profile("me/octocat/github".into())
         );
+
+        // A failed account does not block picking a healthy one, but fails
+        // with cause and fix when it is the account named or matched.
+        let failed = vec![FailedAccount {
+            account: account("broken/work-user/github", "work-user", &["work-org"]),
+            integration: "broken".into(),
+            error: "keychain locked".into(),
+        }];
+        assert_eq!(
+            pick(&accounts, &failed, None, Some("silver"), here_me).unwrap(),
+            Picked::Profile("silver/jdoe-silver/github".into())
+        );
+        let err = pick(&accounts, &failed, None, Some("work-org"), here_me)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("broken"), "{err}");
+        assert!(err.contains("keychain locked"), "{err}");
+        assert!(err.contains("fob login broken"), "{err}");
+        let err = pick(
+            &accounts,
+            &failed,
+            Some("broken/work-user/github"),
+            None,
+            here_me,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("broken"), "{err}");
+        assert!(err.contains("keychain locked"), "{err}");
+        assert!(err.contains("fob login broken"), "{err}");
     }
 
     #[cfg(unix)]
