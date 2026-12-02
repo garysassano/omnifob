@@ -686,3 +686,36 @@ async fn the_users_console_comes_from_a_federated_session() {
         "{url}"
     );
 }
+
+#[tokio::test]
+async fn assume_role_duration_rejection_hints_at_max_session_duration() {
+    let (_guard, server) = setup().await;
+    let config = config("");
+    login(&server, "dur", &config).await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetSessionToken"))
+        .respond_with(sts("GetSessionToken", &temporary("ASIASESSION")))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=AssumeRole"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .insert_header("content-type", "text/xml")
+                .set_body_string(
+                    r#"<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Type>Sender</Type><Code>ValidationError</Code><Message>The requested DurationSeconds exceeds the MaxSessionDuration set for this role.</Message></Error><RequestId>1</RequestId></ErrorResponse>"#,
+                ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let err = aws::iam::role_credentials("dur", &config, "prod", "dur/prod/Deploy", None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("2700 seconds"), "{err}");
+    assert!(err.contains("MaxSessionDuration"), "{err}");
+    assert!(err.contains("lower its `duration` (or --ttl)"), "{err}");
+}
