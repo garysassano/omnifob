@@ -277,10 +277,9 @@ fn id_token_email(id_token: &str) -> Option<String> {
 }
 
 async fn exchange(form: &[(&str, &str)]) -> std::result::Result<TokenResponse, ExchangeError> {
-    let response = crate::http::client()
-        .post(url(Endpoint::Token))
-        .form(form)
-        .send()
+    let http = crate::http::client();
+    let endpoint = url(Endpoint::Token);
+    let response = crate::http::send_with_retry(false, || http.post(&endpoint).form(form))
         .await
         .map_err(|e| ExchangeError::Other(e.into()))?;
     let status = response.status();
@@ -583,17 +582,21 @@ async fn list_projects_with(
     let mut projects = Vec::new();
     let mut page_token: Option<String> = None;
     loop {
-        let mut request = http
-            .get(url(Endpoint::Projects))
-            .bearer_auth(token)
-            .query(&[("filter", "lifecycleState:ACTIVE")]);
-        if let Some(qp) = quota_project {
-            request = request.header("x-goog-user-project", qp);
-        }
-        if let Some(t) = &page_token {
-            request = request.query(&[("pageToken", t)]);
-        }
-        let response = request.send().await?;
+        let endpoint = url(Endpoint::Projects);
+        let response = crate::http::send_with_retry(true, || {
+            let mut request = http
+                .get(&endpoint)
+                .bearer_auth(token)
+                .query(&[("filter", "lifecycleState:ACTIVE")]);
+            if let Some(qp) = quota_project {
+                request = request.header("x-goog-user-project", qp);
+            }
+            if let Some(t) = &page_token {
+                request = request.query(&[("pageToken", t)]);
+            }
+            request
+        })
+        .await?;
         let status = response.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(Unauthorized.into());
@@ -779,18 +782,20 @@ async fn impersonate(
             .map(|d| format!("projects/-/serviceAccounts/{d}"))
             .collect(),
     };
-    let mut call = crate::http::client()
-        .post(format!(
-            "{}{}:generateAccessToken",
-            url(Endpoint::GenerateAccessToken),
-            sa.email
-        ))
-        .bearer_auth(token)
-        .json(&request);
-    if let Some(qp) = quota_project {
-        call = call.header("x-goog-user-project", qp);
-    }
-    let response = call.send().await?;
+    let http = crate::http::client();
+    let endpoint = format!(
+        "{}{}:generateAccessToken",
+        url(Endpoint::GenerateAccessToken),
+        sa.email
+    );
+    let response = crate::http::send_with_retry(false, || {
+        let mut call = http.post(&endpoint).bearer_auth(token).json(&request);
+        if let Some(qp) = quota_project {
+            call = call.header("x-goog-user-project", qp);
+        }
+        call
+    })
+    .await?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(Unauthorized.into());

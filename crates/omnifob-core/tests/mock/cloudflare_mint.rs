@@ -1139,7 +1139,7 @@ async fn logout_goes_on_past_an_account_that_fails_and_remembers_what_is_left() 
         "messages": [],
         "result": null
     }));
-    cf.deletes("acct-a", "a1", refused, 1).await;
+    cf.deletes("acct-a", "a1", refused, 4).await;
     cf.deletes("acct-a", "a2", ok(json!({ "id": "a2" })), 1)
         .await;
     cf.deletes("acct-b", "b1", ok(json!({ "id": "b1" })), 1)

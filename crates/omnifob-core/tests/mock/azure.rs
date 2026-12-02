@@ -836,6 +836,52 @@ async fn exclude_tenants_and_sovereign_cloud_endpoints_work() {
     assert!(!azure::session_matches("gov", &azure_config("cloud = \"china\"")).unwrap());
 }
 
+#[tokio::test]
+async fn transient_429_and_503_are_retried_with_retry_after() {
+    let (_guard, server) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/subscriptions/sub-a"))
+        .respond_with(
+            ResponseTemplate::new(429)
+                .insert_header("Retry-After", "0")
+                .set_body_string("slow down"),
+        )
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/subscriptions/sub-a"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("busy"))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/subscriptions/sub-a"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "subscriptionId": "sub-a",
+            "displayName": "Recovered",
+            "state": "Enabled",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let creds = omnifob_core::Credentials {
+        env: [
+            ("AZURE_ACCESS_TOKEN".into(), "tok".into()),
+            ("AZURE_SUBSCRIPTION_ID".into(), "sub-a".into()),
+        ]
+        .into_iter()
+        .collect(),
+        ..Default::default()
+    };
+    let said = azure::check_subscription(&azure_config(""), &creds)
+        .await
+        .unwrap();
+    assert_eq!(said, "reads subscription Recovered");
+}
+
 /// The managed identity endpoint turns each form of `resource` into the
 /// scope the Azure CLI would ask for, and refuses every way of naming a
 /// user-assigned identity.

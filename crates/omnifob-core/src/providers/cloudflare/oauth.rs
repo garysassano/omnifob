@@ -291,14 +291,17 @@ async fn exchange(form: &[(&str, &str)]) -> std::result::Result<TokenResponse, E
     let mut body = reqwest::Url::parse("http://localhost/").expect("valid URL");
     body.query_pairs_mut().extend_pairs(form);
     let other = |e: reqwest::Error| ExchangeError::Other(e.into());
-    let response = crate::http::client()
-        .post(format!("{}/oauth2/token", dash()))
-        .header("Content-Type", "application/x-www-form-urlencoded")
-        .header("Accept", "application/json")
-        .body(body.query().unwrap_or_default().to_string())
-        .send()
-        .await
-        .map_err(other)?;
+    let http = crate::http::client();
+    let endpoint = format!("{}/oauth2/token", dash());
+    let encoded = body.query().unwrap_or_default().to_string();
+    let response = crate::http::send_with_retry(false, || {
+        http.post(&endpoint)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Accept", "application/json")
+            .body(encoded.clone())
+    })
+    .await
+    .map_err(other)?;
     let status = response.status();
     let text = response.text().await.map_err(other)?;
     if !status.is_success() {
