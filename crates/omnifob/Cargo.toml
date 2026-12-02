@@ -24,7 +24,7 @@ jiff.workspace = true
 omnifob-core = { version = "0.16.1", path = "../omnifob-core" }
 open = "5.4.5"
 serde_json.workspace = true
-tokio = { workspace = true, features = ["macros", "process", "rt", "signal"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "signal", "time"] }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 

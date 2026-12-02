@@ -313,7 +313,7 @@ git names the account in `credential.https://github.com.username`, which an `inc
 - Without one, the only signed-in account answers; with several, git is refused and told to set the username.
 - An account no integration signs in as, and other hosts, are left to the next helper. `gist.github.com` uses the github.com accounts.
 - `store` and `erase` change nothing: tokens come only from `fob login`.
-- Under a coding agent, an account `[agent] profiles` leaves out is refused.
+- Under a coding agent, an account `[agent] profiles` leaves out — including one fob does not hold — is refused instead of passed to another helper.
 
 ### gh
 
