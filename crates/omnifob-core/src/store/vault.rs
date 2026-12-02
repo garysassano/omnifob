@@ -654,7 +654,7 @@ pub struct Rekeyed {
 ///
 /// Every sealed file, of every service, is opened before anything is written.
 /// The new header and files are staged beside the old ones under
-/// [`REKEY_MARKER`] and committed by renaming the header into place, with the
+/// a `rekey.pending` marker and committed by renaming the header into place, with the
 /// vault's lock held exclusively, so other processes neither seal with the old
 /// key meanwhile nor see a mix of keys; one that stops part-way is finished
 /// or undone by the next process that opens the vault.
