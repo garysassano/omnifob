@@ -19,6 +19,11 @@ pub struct AwsSsoConfig {
     /// Region exported as `AWS_REGION` for every profile of this integration.
     #[serde(default)]
     pub region: Option<String>,
+    /// Default `RoleSessionName` for chained and cross-partition roles of this
+    /// integration that do not set their own. Unset, defaults to "omnifob", or
+    /// "omnifob-agent" when `[agent] mark = true`.
+    #[serde(default)]
+    pub session_name: Option<String>,
     /// OIDC scopes. `sso:account:access` makes Identity Center issue a refresh
     /// token, so sessions renew without a browser until the portal session ends.
     #[serde(default = "default_sso_scopes")]
@@ -60,6 +65,9 @@ impl AwsSsoConfig {
         if let Some(region) = &self.region {
             check_region("region", region)?;
             check_same_partition("region", region, "sso_region", &self.sso_region)?;
+        }
+        if let Some(name) = &self.session_name {
+            check_session_name(name)?;
         }
         if self.scopes.is_empty() || self.scopes.iter().any(|s| s.trim().is_empty()) {
             return Err(
@@ -556,11 +564,12 @@ impl CrossPartitionRole {
             .unwrap_or_else(|| portal.default_source_region())
     }
 
-    /// `RoleSessionName`: `session_name`, else "omnifob" ("omnifob-agent"
-    /// for a coding agent).
-    pub fn session_name(&self) -> &str {
+    /// `RoleSessionName`: the role's `session_name`, else the portal's, else
+    /// "omnifob" ("omnifob-agent" when `[agent] mark = true`).
+    pub fn session_name<'a>(&'a self, portal: &'a AwsSsoConfig) -> &'a str {
         self.session_name
             .as_deref()
+            .or(portal.session_name.as_deref())
             .unwrap_or(crate::providers::aws::default_session_name())
     }
 
@@ -726,6 +735,11 @@ pub struct AwsIamConfig {
     /// us-east-1 when unset, and no region is exported.
     #[serde(default)]
     pub region: Option<String>,
+    /// Default `RoleSessionName` for roles of this integration that do not set
+    /// their own. Unset, defaults to "omnifob", or "omnifob-agent" when
+    /// `[agent] mark = true`.
+    #[serde(default)]
+    pub session_name: Option<String>,
     /// The user's MFA device; sessions then carry MFA, which roles requiring
     /// it accept.
     #[serde(default)]
@@ -751,6 +765,9 @@ impl AwsIamConfig {
         check_not_blank("mfa_serial", self.mfa_serial.as_deref())?;
         if let Some(region) = &self.region {
             check_region("region", region)?;
+        }
+        if let Some(name) = &self.session_name {
+            check_session_name(name)?;
         }
         for (label, role) in &self.roles {
             if let Some(region) = &role.region {
@@ -825,6 +842,11 @@ pub struct AwsLoginConfig {
     /// Middle segment of the profile's id; defaults to the account ID.
     #[serde(default)]
     pub account: Option<String>,
+    /// Default `RoleSessionName` for roles of this integration that do not set
+    /// their own. Unset, defaults to "omnifob", or "omnifob-agent" when
+    /// `[agent] mark = true`.
+    #[serde(default)]
+    pub session_name: Option<String>,
     /// Roles assumed with the console sign-in's credentials, keyed by a
     /// label that becomes the middle of the profile id. STS counts these as
     /// role chaining, so they last at most an hour.
@@ -843,6 +865,9 @@ impl AwsLoginConfig {
         if let Some(region) = &self.region {
             check_region("region", region)?;
             check_same_partition("region", region, "login_region", &self.login_region)?;
+        }
+        if let Some(name) = &self.session_name {
+            check_session_name(name)?;
         }
         for (label, role) in &self.roles {
             role.validate(&self.login_region)
@@ -1134,7 +1159,6 @@ mod tests {
         let role = cross_partition("us-east-1", "", GOV_ROLE).unwrap();
         assert_eq!(role.signing_algorithm, SigningAlgorithm::Es384);
         assert_eq!(role.signing_algorithm.as_str(), "ES384");
-        assert_eq!(role.session_name(), "omnifob");
         assert_eq!(role.duration, None);
         assert_eq!(role.duration_or_default(), SignedDuration::from_hours(1));
         assert_eq!(role.role_name(), "Audit");
@@ -1162,6 +1186,12 @@ mod tests {
             c.cross_partition["gov-audit"].source_region(&c),
             "us-east-1"
         );
+        assert_eq!(c.cross_partition["gov-audit"].session_name(&c), "omnifob");
+        let c_named = portal("session_name = \"alice\"");
+        assert_eq!(
+            c_named.cross_partition["gov-audit"].session_name(&c_named),
+            "alice"
+        );
         let c = portal("region = \"eu-west-1\"");
         assert_eq!(
             c.cross_partition["gov-audit"].source_region(&c),
@@ -1176,7 +1206,7 @@ mod tests {
         );
         let role = cross_partition("us-east-1", "", &all).unwrap();
         assert_eq!(role.signing_algorithm, SigningAlgorithm::Rs256);
-        assert_eq!(role.session_name(), "me@example.com");
+        assert_eq!(role.session_name(&c_named), "me@example.com");
         assert_eq!(role.duration, Some(SignedDuration::from_hours(12)));
         // Written back the way it is read (for a later `fob import`).
         let back: CrossPartitionRole = toml::from_str(&toml::to_string(&role).unwrap()).unwrap();

@@ -257,7 +257,10 @@ pub async fn role_credentials(
         let key = stored_key(integration)?;
         let request = RoleRequest {
             role_arn: &role.role_arn,
-            session_name: role.session_name.as_deref(),
+            session_name: role
+                .session_name
+                .as_deref()
+                .or(config.session_name.as_deref()),
             source_identity: role.source_identity.as_deref(),
             external_id: role.external_id.as_deref(),
             mfa_serial: config.mfa_serial.as_deref(),
@@ -281,7 +284,10 @@ pub async fn role_credentials(
     let session = session_credentials(integration, config, profile_id, None, false).await?;
     let request = RoleRequest {
         role_arn: &role.role_arn,
-        session_name: role.session_name.as_deref(),
+        session_name: role
+            .session_name
+            .as_deref()
+            .or(config.session_name.as_deref()),
         source_identity: role.source_identity.as_deref(),
         external_id: role.external_id.as_deref(),
         // The session already carries the MFA.
