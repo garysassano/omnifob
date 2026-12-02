@@ -67,6 +67,7 @@ via_account_id = "111111111111"
 via_role = "AdministratorAccess"
 role_arn = "arn:aws:iam::222222222222:role/Deploy"
 session_name = "me"          # optional, like role_session_name
+source_identity = "me"       # optional: STS SourceIdentity (requires sts:SetSourceIdentity)
 external_id = "..."          # optional
 region = "us-east-1"         # optional, defaults to the integration's
 mfa_serial = "arn:aws:iam::111111111111:mfa/me"  # optional: asks for a code per session
@@ -83,7 +84,7 @@ role_name = "admin-root"         # assumed as arn:aws:iam::<account>:role/admin-
 path = "/ops/"                   # optional IAM path, "/" by default
 accounts = ["111111111111"]      # optional: only these accounts
 exclude_accounts = []            # optional: leave these out
-# session_name, external_id, region, mfa_serial and duration as for chained roles
+# session_name, source_identity, external_id, region, mfa_serial and duration as for chained roles
 ```
 
 ### Finding roles to chain

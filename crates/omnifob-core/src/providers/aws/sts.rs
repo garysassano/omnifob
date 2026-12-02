@@ -41,6 +41,7 @@ pub(crate) const ROLE_MAX: SignedDuration = SignedDuration::from_hours(12);
 pub(crate) struct RoleRequest<'a> {
     pub role_arn: &'a str,
     pub session_name: Option<&'a str>,
+    pub source_identity: Option<&'a str>,
     pub external_id: Option<&'a str>,
     /// The MFA device whose code the role's trust policy requires.
     pub mfa_serial: Option<&'a str>,
@@ -133,6 +134,7 @@ pub(crate) async fn assume_role(
                 .session_name
                 .unwrap_or(super::default_session_name()),
         )
+        .set_source_identity(request.source_identity.map(str::to_string))
         .set_external_id(request.external_id.map(str::to_string))
         .duration_seconds(duration_seconds);
     if let Some(serial) = request.mfa_serial {

@@ -730,6 +730,7 @@ async fn search(
                     via_role: source.via_role.clone(),
                     role_arn: role.arn.clone(),
                     session_name: None,
+                    source_identity: None,
                     external_id: None,
                     region: None,
                     mfa_serial: None,

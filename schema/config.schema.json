@@ -245,6 +245,10 @@
           "description": "`RoleSessionName`; defaults to \"omnifob\", or \"omnifob-agent\" for\nsessions a coding agent starts.",
           "type": "string"
         },
+        "source_identity": {
+          "description": "`SourceIdentity` set on the assumed session, for trust policies that\nrequire `sts:SetSourceIdentity`.",
+          "type": "string"
+        },
         "via_account_id": {
           "description": "Account of the Identity Center role to start from.",
           "type": "string"
@@ -304,6 +308,10 @@
         },
         "session_name": {
           "description": "`RoleSessionName`; defaults to \"omnifob\", or \"omnifob-agent\" for\nsessions a coding agent starts.",
+          "type": "string"
+        },
+        "source_identity": {
+          "description": "`SourceIdentity` set on the assumed session, for trust policies that\nrequire `sts:SetSourceIdentity`.",
           "type": "string"
         },
         "via_role": {
@@ -610,6 +618,10 @@
         },
         "session_name": {
           "description": "`RoleSessionName`; defaults to \"omnifob\", or \"omnifob-agent\" for\nsessions a coding agent starts.",
+          "type": "string"
+        },
+        "source_identity": {
+          "description": "`SourceIdentity` set on the assumed session, for trust policies that\nrequire `sts:SetSourceIdentity`.",
           "type": "string"
         }
       },
@@ -1261,6 +1273,10 @@
         },
         "session_name": {
           "description": "`RoleSessionName`; defaults to \"omnifob\", or \"omnifob-agent\" for\nsessions a coding agent starts.",
+          "type": "string"
+        },
+        "source_identity": {
+          "description": "`SourceIdentity` set on the assumed session, for trust policies that\nrequire `sts:SetSourceIdentity`.",
           "type": "string"
         }
       },

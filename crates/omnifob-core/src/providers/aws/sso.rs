@@ -1354,6 +1354,7 @@ pub async fn chained_credentials(
     let request = RoleRequest {
         role_arn: &role.role_arn,
         session_name: role.session_name.as_deref(),
+        source_identity: role.source_identity.as_deref(),
         external_id: role.external_id.as_deref(),
         mfa_serial: role.mfa_serial.as_deref(),
         duration,

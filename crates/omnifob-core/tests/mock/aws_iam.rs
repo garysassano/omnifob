@@ -719,3 +719,44 @@ async fn assume_role_duration_rejection_hints_at_max_session_duration() {
     assert!(err.contains("MaxSessionDuration"), "{err}");
     assert!(err.contains("lower its `duration` (or --ttl)"), "{err}");
 }
+
+#[tokio::test]
+async fn assume_role_sends_configured_source_identity() {
+    let (_guard, server) = setup().await;
+    let text = r#"
+        [integrations.legacy]
+        type = "aws-iam"
+        region = "eu-west-1"
+
+        [integrations.legacy.roles.prod]
+        role_arn = "arn:aws:iam::222222222222:role/Deploy"
+        source_identity = "alice"
+    "#;
+    let Integration::AwsIam(config) = Config::parse(text)
+        .unwrap()
+        .integrations
+        .remove("legacy")
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    login(&server, "si", &config).await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetSessionToken"))
+        .respond_with(sts("GetSessionToken", &temporary("ASIASESSION")))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=AssumeRole"))
+        .and(body_string_contains("SourceIdentity=alice"))
+        .respond_with(sts("AssumeRole", &temporary("ASIAROLE")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let creds = aws::iam::role_credentials("si", &config, "prod", "si/prod/Deploy", None)
+        .await
+        .unwrap();
+    assert_eq!(creds.env["AWS_ACCESS_KEY_ID"], "ASIAROLE");
+}

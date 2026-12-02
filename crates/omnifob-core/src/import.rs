@@ -454,6 +454,7 @@ pub fn aws_import(text: &str) -> AwsImport {
                 via_role: role_name.clone(),
                 role_arn: role_arn.clone(),
                 session_name: keys.get("role_session_name").cloned(),
+                source_identity: keys.get("source_identity").cloned(),
                 external_id: keys.get("external_id").cloned(),
                 region: keys.get("region").cloned(),
                 mfa_serial: keys.get("mfa_serial").cloned(),
@@ -513,6 +514,7 @@ pub fn aws_import(text: &str) -> AwsImport {
             crate::config::IamRole {
                 role_arn: role_arn.clone(),
                 session_name: keys.get("role_session_name").cloned(),
+                source_identity: keys.get("source_identity").cloned(),
                 external_id: keys.get("external_id").cloned(),
                 region: keys.get("region").cloned(),
                 duration,
@@ -720,6 +722,7 @@ pub fn fold_chained(
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
         Option<jiff::SignedDuration>,
     );
     let mut groups: BTreeMap<Key, Vec<String>> = BTreeMap::new();
@@ -735,6 +738,7 @@ pub fn fold_chained(
             path,
             name,
             role.session_name.clone(),
+            role.source_identity.clone(),
             role.external_id.clone(),
             role.region.clone(),
             role.mfa_serial.clone(),
@@ -748,8 +752,17 @@ pub fn fold_chained(
         if labels.len() < FOLD_MIN {
             continue;
         }
-        let (via_role, path, role_name, session_name, external_id, region, mfa_serial, duration) =
-            key;
+        let (
+            via_role,
+            path,
+            role_name,
+            session_name,
+            source_identity,
+            external_id,
+            region,
+            mfa_serial,
+            duration,
+        ) = key;
         let mut accounts: Vec<String> = labels
             .iter()
             .filter_map(|l| chained.remove(l))
@@ -773,6 +786,7 @@ pub fn fold_chained(
                 accounts,
                 exclude_accounts: Vec::new(),
                 session_name,
+                source_identity,
                 external_id,
                 region,
                 mfa_serial,
