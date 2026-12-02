@@ -475,6 +475,18 @@ pub fn is_signed_in(integration: &str) -> anyhow::Result<bool> {
     Ok(store::get::<Stored>(&token_key(integration))?.is_some())
 }
 
+pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::providers::SignIn> {
+    Ok(match store::read::<Stored>(&token_key(integration))? {
+        store::Read::Present(_) => crate::providers::SignIn::Token,
+        store::Read::Absent => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NeverSignedIn)
+        }
+        store::Read::Unreadable => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::OlderRelease)
+        }
+    })
+}
+
 /// Whether the stored sign-in belongs to the configured OAuth client: its
 /// refresh token renews only with that one. `false` when none is stored.
 pub fn session_matches(integration: &str, config: &GcpConfig) -> anyhow::Result<bool> {

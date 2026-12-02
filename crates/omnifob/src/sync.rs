@@ -664,7 +664,7 @@ fn sign_in_state(config: &omnifob_core::Config, integration: &str) -> SignInStat
         return SignInState::Unknown;
     };
     match providers::sign_in(integration, found) {
-        Ok(providers::SignIn::SignedOut) => SignInState::SignedOut,
+        Ok(providers::SignIn::SignedOut(_)) => SignInState::SignedOut,
         Ok(providers::SignIn::Token) => SignInState::SignedIn,
         Ok(providers::SignIn::Session { expires_at, .. }) if expires_at > Timestamp::now() => {
             SignInState::SignedIn

@@ -590,6 +590,18 @@ pub fn is_signed_in(integration: &str) -> anyhow::Result<bool> {
     Ok(store::get::<Stored>(&token_key(integration))?.is_some())
 }
 
+pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::providers::SignIn> {
+    Ok(match store::read::<Stored>(&token_key(integration))? {
+        store::Read::Present(_) => crate::providers::SignIn::Token,
+        store::Read::Absent => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NeverSignedIn)
+        }
+        store::Read::Unreadable => {
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::OlderRelease)
+        }
+    })
+}
+
 /// Whether the stored sign-in was made for the configured tenant (or the
 /// tenant is the one it signed in to). `false` when none is stored.
 pub fn session_matches(integration: &str, config: &AzureConfig) -> anyhow::Result<bool> {
