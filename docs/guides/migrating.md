@@ -150,18 +150,66 @@ Then remove the token from the CLI's own file (`hcloud context delete`, `doctl a
 
 ## gh and Git Credential Manager
 
-Each GitHub account becomes a `github` integration, and git asks fob for its tokens instead of Git Credential Manager:
+Each GitHub account becomes a `github` integration:
 
 ```sh
-fob add github client            # one per account, named by its username
-fob login client                 # through your own OAuth app, as gh does through its own; the first sign-in registers it
-git config --global --add credential.https://github.com.helper ''
-git config --global --add credential.https://github.com.helper '!fob git-credential'
-# optional: Git Credential Manager after fob, for accounts that stay with it
-git config --global --add credential.https://github.com.helper "$(git config --global --get credential.helper)"
+fob add github me       # one per account, named by its GitHub username
+fob login me            # through your own OAuth app, as gh does through its own; the first sign-in registers it
 ```
 
-Keep setting `credential.https://github.com.username` per directory through `includeIf`, as Git Credential Manager needed: git sends it, and fob answers for that account. `fob exec client/<login>/github -- gh pr list` gives gh the account's token. A gh wrapper that picked the account per directory is replaced by `fob shim gh --force`, which writes `gh` where the wrapper was (`~/.local/bin` unless `--dir`). An account can stay with Git Credential Manager: with it after fob's helper, git falls through to it for that account, and the gh shim borrows its token. Once every account has moved, remove them from Git Credential Manager (`git credential-manager github logout <login>`) and from gh (`gh auth logout`).
+### From Git Credential Manager
+
+Point git's `github.com` credential helper at `fob git-credential`:
+
+```sh
+git config --global --unset-all credential.https://github.com.helper || true
+git config --global --add credential.https://github.com.helper ''
+git config --global --add credential.https://github.com.helper '!fob git-credential'
+```
+
+To move one account at a time and leave the rest with Git Credential Manager, append your existing helper after fob's (only when you have one set; appending an empty string clears `!fob git-credential`):
+
+```sh
+gcm="$(git config --global --get credential.helper || true)"
+[ -n "$gcm" ] && git config --global --add credential.https://github.com.helper "$gcm"
+```
+
+Keep setting `credential.https://github.com.username` per directory through `includeIf`, as Git Credential Manager needed: git sends it, and fob answers for that account. A hand-written `gh` wrapper that picked the account per directory is replaced by `fob shim gh --force`, which writes `gh` where the wrapper was (`~/.local/bin` unless `--dir`). For accounts that stay with Git Credential Manager, git falls through to it and the `gh` shim borrows its token.
+
+Once every GitHub account has moved, drop the Git Credential Manager line from `[credential "https://github.com"]`, remove the accounts from Git Credential Manager (`git-credential-manager github logout <login>`, or on WSL call the Windows `.exe` returned by `git config --global --get credential.helper`), and revoke **Git Credential Manager** under `https://github.com/settings/applications` if no other machine uses it.
+
+### From `gh auth login`
+
+Log out of `gh` **before** installing the shim (`fob shim gh` blocks `gh auth logout`; afterwards, call the real binary by full path, such as `/usr/bin/gh auth logout`):
+
+```sh
+gh auth logout
+fob shim gh
+```
+
+If you ran `gh auth setup-git`, replace both the `github.com` and `gist.github.com` helpers it wrote (`fob git-credential` serves both):
+
+```sh
+for host in https://github.com https://gist.github.com; do
+  git config --global --unset-all "credential.${host}.helper" || true
+  git config --global --add "credential.${host}.helper" ''
+  git config --global --add "credential.${host}.helper" '!fob git-credential'
+done
+```
+
+- **One account:** no `credential.https://github.com.username` or `includeIf` is needed; git and the `gh` shim pick your only signed-in account automatically.
+- **Several accounts (`gh auth switch`):** map each directory tree to its username in `~/.gitconfig` so git and `gh` choose by repository rather than an active account:
+
+  ```ini
+  [credential "https://github.com"]
+  	username = octocat
+  [includeIf "gitdir:~/git-client/"]
+  	path = ~/git-client/.gitconfig   # sets credential.https://github.com.username = jdoe-client
+  ```
+
+- **Migrating gradually:** unlike Git Credential Manager, `gh auth git-credential` answers only for `gh`'s single active account (and must be referenced by the real `gh` binary's full path so it bypasses the shim), so moving all accounts from `gh` at once is simpler.
+
+Once every machine has moved, revoke **GitHub CLI** under `https://github.com/settings/applications` (Authorized OAuth Apps). `fob exec <profile> -- gh ...` always overrides the chosen account for one command.
 
 ## direnv and per-project `AWS_PROFILE`
 
