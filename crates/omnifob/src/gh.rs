@@ -759,13 +759,21 @@ pub(crate) fn pick(
 /// fob.
 pub(crate) const PASS_VAR: &str = "OMNIFOB_GIT_CREDENTIAL_PASS";
 
+/// How long `borrowed_token` waits for git's other credential helpers before
+/// stopping them, so a helper that ignores non-interactive flags cannot hang
+/// `fob gh`.
+const BORROWED_TOKEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Cap on bytes read from `git credential fill` so a misbehaving helper cannot
+/// fill memory.
+const MAX_BORROWED_OUTPUT: usize = 64 * 1024;
+
 /// The token git's other credential helpers hold for `username` on
 /// github.com: `git credential fill` outside any repository (so no
 /// repository's helpers answer), with fob's own helper passing, prompts
 /// off (Git Credential Manager on WSL sees `GCM_INTERACTIVE` only through
 /// `WSLENV`), and the answer refused unless it is for `username`.
-fn borrowed_token(username: &str) -> anyhow::Result<String> {
-    use std::io::Write;
+async fn borrowed_token(username: &str) -> anyhow::Result<String> {
     if username.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
         bail!(
             "git returned an invalid username for github.com; refusing to ask credential helpers"
@@ -775,23 +783,88 @@ fn borrowed_token(username: &str) -> anyhow::Result<String> {
         Ok(v) if !v.is_empty() => format!("{v}:GIT_TERMINAL_PROMPT/w:GCM_INTERACTIVE/w"),
         _ => "GIT_TERMINAL_PROMPT/w:GCM_INTERACTIVE/w".to_string(),
     };
-    let mut child = git()
-        .args(["-C", "/", "credential", "fill"])
+    let mut cmd = tokio::process::Command::new("git");
+    for var in GIT_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.env_remove(omnifob_core::context::VAULT_PASSPHRASE_VAR);
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(|n| n.starts_with("GIT_CONFIG_")) {
+            cmd.env_remove(name);
+        }
+    }
+    cmd.args(["-C", "/", "credential", "fill"])
         .env(PASS_VAR, "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GCM_INTERACTIVE", "never")
         .env("WSLENV", wslenv)
         .env_remove("GIT_ASKPASS")
-        .env_remove("SSH_ASKPASS")
+        .env_remove("SSH_ASKPASS");
+    read_borrowed_token(cmd, username, BORROWED_TOKEN_TIMEOUT).await
+}
+
+async fn read_borrowed_token(
+    mut cmd: tokio::process::Command,
+    username: &str,
+    timeout: std::time::Duration,
+) -> anyhow::Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut child = cmd
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
         .spawn()
         .context("running git credential fill")?;
-    child.stdin.take().context("git's stdin")?.write_all(
-        format!("protocol=https\nhost=github.com\nusername={username}\n\n").as_bytes(),
-    )?;
-    let out = child.wait_with_output()?;
-    let text = String::from_utf8_lossy(&out.stdout);
+    let mut stdin = child.stdin.take().context("git's stdin")?;
+    let mut stdout = child.stdout.take().context("git's stdout")?;
+    let payload = format!("protocol=https\nhost=github.com\nusername={username}\n\n");
+
+    let run = async {
+        // Ignore BrokenPipe if git exits before consuming stdin; wait() below
+        // finishes it and the output check reports any missing token.
+        if let Err(e) = stdin.write_all(payload.as_bytes()).await
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            return Err(e);
+        }
+        drop(stdin);
+        let mut out = Vec::new();
+        (&mut stdout)
+            .take(MAX_BORROWED_OUTPUT as u64 + 1)
+            .read_to_end(&mut out)
+            .await?;
+        if out.len() > MAX_BORROWED_OUTPUT {
+            return Ok((out, true));
+        }
+        let _ = child.wait().await?;
+        Ok((out, false))
+    };
+
+    let (out, truncated) = match tokio::time::timeout(timeout, run).await {
+        Ok(res) => res.context("running git credential fill")?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let waited = if timeout.as_secs() > 0 {
+                format!("{}s", timeout.as_secs())
+            } else {
+                format!("{}ms", timeout.as_millis())
+            };
+            bail!(
+                "git's credential helpers did not answer for {username} within {waited}; stopped (a helper may be waiting for a prompt)"
+            );
+        }
+    };
+    if truncated {
+        let _ = child.kill().await;
+        bail!(
+            "git's credential helpers printed more than {} KiB for {username}; stopped",
+            MAX_BORROWED_OUTPUT / 1024
+        );
+    }
+
+    let text = String::from_utf8_lossy(&out);
     let field = |name: &str| {
         text.lines()
             .find_map(|l| l.strip_prefix(&format!("{name}=")))
@@ -804,9 +877,14 @@ fn borrowed_token(username: &str) -> anyhow::Result<String> {
         (Some(u), Some(_)) => bail!(
             "git's credential helpers answered for {u} when {username} was asked for; refusing to act as the wrong account"
         ),
-        _ => bail!(
-            "git names {username} here (credential.https://github.com.username), no github integration signs in as that account, and no other credential helper has its token; add one (`fob add github`), or sign {username} in to your credential helper"
-        ),
+        _ => Err(Coded::new(
+            Code::LoginRequired,
+            format!(
+                "git names {username} here (credential.https://github.com.username), no github integration signs in as that account, and no other credential helper has its token; add one (`fob add github`), or sign {username} in to your credential helper"
+            ),
+        )
+        .with("account", username)
+        .into()),
     }
 }
 
@@ -1247,7 +1325,7 @@ impl App {
                 tracing::debug!(
                     "gh runs as {username}, with a token from git's other credential helpers"
                 );
-                (borrowed_token(&username)?, None)
+                (borrowed_token(&username).await?, None)
             }
         };
         let mut cmd = Command::new(&gh);
@@ -1629,5 +1707,69 @@ quoted: \"pr list --search \\\"is:open\\\"\"
             pick(&accounts, Some("aws/dev/Admin"), None, here_me).unwrap(),
             Picked::Profile("me/octocat/github".into())
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_borrowed_token_handles_success_missing_wrong_user_and_timeout() {
+        let sh = |script: &str| {
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", script]);
+            cmd
+        };
+        let timeout = std::time::Duration::from_secs(5);
+
+        // Matching username returns the token (case-insensitive login match).
+        let token = read_borrowed_token(
+            sh("printf 'username=Mona-Client\\r\\npassword=tok-123\\r\\n'"),
+            "mona-client",
+            timeout,
+        )
+        .await
+        .unwrap();
+        assert_eq!(token, "tok-123");
+
+        // Missing token produces a LoginRequired coded error.
+        let err = read_borrowed_token(sh("exit 0"), "mona-client", timeout)
+            .await
+            .unwrap_err();
+        let coded = err
+            .downcast_ref::<Coded>()
+            .expect("missing borrowed token should carry Code::LoginRequired");
+        assert_eq!(coded.code(), Code::LoginRequired);
+
+        // Wrong username is refused.
+        let err = read_borrowed_token(
+            sh("printf 'username=someone-else\\npassword=tok-wrong\\n'"),
+            "mona-client",
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("refusing to act as the wrong account"),
+            "{err}"
+        );
+
+        // A helper that hangs is stopped after the timeout.
+        let err = read_borrowed_token(
+            sh("sleep 10"),
+            "mona-client",
+            std::time::Duration::from_millis(100),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("did not answer"), "{err}");
+
+        // Overlong output is stopped rather than filling memory.
+        let err = read_borrowed_token(
+            sh("head -c 70000 /dev/zero | tr '\\0' a"),
+            "mona-client",
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("more than 64 KiB"), "{err}");
     }
 }

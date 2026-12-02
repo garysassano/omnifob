@@ -125,12 +125,11 @@ fn safe_protocol_value(value: &str) -> bool {
     !value.contains(['\n', '\r', '\0'])
 }
 
-/// Answers `get` for `request`. `agent_allows` says whether a coding agent
-/// may use a profile id, and is `None` when no agent runs this.
+/// Answers `get` for `request`. `agent` is true when a coding agent runs this.
 pub(crate) async fn answer(
     config: &Config,
     request: &Request,
-    agent_allows: Option<&dyn Fn(&str) -> bool>,
+    agent: bool,
 ) -> anyhow::Result<Reply> {
     let (Some(protocol), Some(host)) = (request.protocol.as_deref(), request.host.as_deref())
     else {
@@ -146,14 +145,23 @@ pub(crate) async fn answer(
         Err(e) => return Ok(Reply::Refuse(format!("{e:#}"))),
     };
     let (integration, login) = match choice {
-        GitChoice::NotOurs => return Ok(Reply::Pass),
+        GitChoice::NotOurs => {
+            if agent && config.agent.profiles.is_some() {
+                let why = match request.username.as_deref() {
+                    Some(username) => format!(
+                        "GitHub account '{username}' is outside fob ([agent] profiles restricts agents); ask the user to run the git command"
+                    ),
+                    None => "GitHub is outside fob ([agent] profiles restricts agents); ask the user to run the git command".to_string(),
+                };
+                return Ok(Reply::Refuse(why));
+            }
+            return Ok(Reply::Pass);
+        }
         GitChoice::Refuse(why) => return Ok(Reply::Refuse(why)),
         GitChoice::Use { integration, login } => (integration, login),
     };
     let id = github::profile_id(&integration, &login);
-    if let Some(allows) = agent_allows
-        && !allows(&id)
-    {
+    if agent && !config.agent.allows(&id) {
         return Ok(Reply::Refuse(format!(
             "{id} is not open to agents ([agent] profiles in the config); ask the user to run the git command"
         )));
@@ -191,10 +199,7 @@ impl App {
         if operation != "get" || std::env::var_os(crate::gh::PASS_VAR).is_some() {
             return Ok(ExitCode::SUCCESS);
         }
-        let allows = |id: &str| self.config.agent.allows(id);
-        let agent_allows: Option<&dyn Fn(&str) -> bool> =
-            crate::agent::active().then_some(&allows as &dyn Fn(&str) -> bool);
-        let reply = answer(&self.config, &request, agent_allows).await?;
+        let reply = answer(&self.config, &request, crate::agent::active()).await?;
         let mut out = std::io::stdout().lock();
         match reply {
             Reply::Pass => {}
@@ -309,7 +314,7 @@ mod tests {
                 authtype_capable: false,
             };
             assert_eq!(
-                answer(&config, &request, None).await.unwrap(),
+                answer(&config, &request, false).await.unwrap(),
                 Reply::Pass,
                 "{protocol}://{host}"
             );
@@ -321,6 +326,53 @@ mod tests {
             username: Some("stranger".into()),
             authtype_capable: false,
         };
-        assert_eq!(answer(&config, &request, None).await.unwrap(), Reply::Pass);
+        assert_eq!(answer(&config, &request, false).await.unwrap(), Reply::Pass);
+    }
+
+    #[tokio::test]
+    async fn agent_profiles_refuse_github_accounts_outside_fob() {
+        let restricted = Config::parse(
+            "[agent]\nprofiles = [\"gh/*/*\"]\n\n[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n",
+        )
+        .unwrap();
+        let unrestricted =
+            Config::parse("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n")
+                .unwrap();
+
+        let github_other = Request {
+            protocol: Some("https".into()),
+            host: Some("github.com".into()),
+            username: Some("stranger".into()),
+            authtype_capable: false,
+        };
+        // Restricted agent on github.com refuses instead of falling through to
+        // another credential helper, matching `fob gh`.
+        let Reply::Refuse(why) = answer(&restricted, &github_other, true).await.unwrap() else {
+            panic!("expected Reply::Refuse for borrowed account under [agent] profiles");
+        };
+        assert!(why.contains("stranger"), "{why}");
+        assert!(why.contains("[agent] profiles"), "{why}");
+
+        // Without [agent] profiles, or for a person, it still passes through.
+        assert_eq!(
+            answer(&unrestricted, &github_other, true).await.unwrap(),
+            Reply::Pass
+        );
+        assert_eq!(
+            answer(&restricted, &github_other, false).await.unwrap(),
+            Reply::Pass
+        );
+
+        // Non-GitHub hosts still pass through even under a restricted agent.
+        let gitlab = Request {
+            protocol: Some("https".into()),
+            host: Some("gitlab.com".into()),
+            username: Some("stranger".into()),
+            authtype_capable: false,
+        };
+        assert_eq!(
+            answer(&restricted, &gitlab, true).await.unwrap(),
+            Reply::Pass
+        );
     }
 }

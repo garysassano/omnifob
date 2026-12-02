@@ -4678,6 +4678,18 @@ async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
         stderr.contains("no other credential helper has its token"),
         "{stderr}"
     );
+    // Under a coding agent, the missing borrowed token also carries the
+    // `login_required` error code.
+    let output = fob
+        .command(&["gh", "pr", "list"])
+        .current_dir(&repo)
+        .env("PATH", path(&bin))
+        .env("CLAUDECODE", "1")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (_, stderr) = texts(&output);
+    assert!(stderr.contains("\"code\":\"login_required\""), "{stderr}");
     std::fs::write(
         fob.home().join(".gitconfig"),
         "[credential \"https://github.com\"]\n\tusername = octocat\n",
@@ -4773,6 +4785,33 @@ async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
         stderr.contains("\"code\":\"not_open_to_agents\""),
         "{stderr}"
     );
+
+    // `fob git-credential` refuses an account outside fob under an agent
+    // restricted by `[agent] profiles`, instead of passing through to GCM.
+    let output = fob
+        .command(&["git-credential", "get"])
+        .env("CLAUDECODE", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut child = output;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"protocol=https\nhost=github.com\nusername=mona-client\n\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let (stdout, stderr) = texts(&out);
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(stdout.trim(), "quit=1");
+        assert!(stderr.contains("mona-client"), "{stderr}");
+        assert!(stderr.contains("[agent] profiles"), "{stderr}");
+    }
 
     // `fob git-credential` records an audit entry too.
     let output = fob.run_with_stdin(
