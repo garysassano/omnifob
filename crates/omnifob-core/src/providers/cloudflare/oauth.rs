@@ -46,8 +46,10 @@ const PERMISSION_SCOPES: &[(&str, &str)] = &[
     ("AI Search Write", "ai-search.write"),
     ("Artifacts Write", "artifacts.write"),
     ("Browser Run Write", "browser-rendering.write"),
+    ("Cache Purge", "cache-purge.write"),
     ("CF Agents Write", "cf-agents.write"),
     ("Cloudchamber Write", "cloudchamber.write"),
+    ("D1 Read", "d1.read"),
     ("D1 Write", "d1.write"),
     ("DNS Read", "dns.read"),
     ("DNS Write", "dns.write"),
@@ -56,8 +58,10 @@ const PERMISSION_SCOPES: &[(&str, &str)] = &[
     ("Hyperdrive Write", "query-cache.write"),
     ("Images Write", "images.write"),
     ("Memberships Read", "memberships.read"),
+    ("Pages Read", "page.read"),
     ("Pages Write", "page.write"),
     ("Pipelines Write", "pipelines.write"),
+    ("Queues Read", "queues.read"),
     ("Queues Write", "queues.write"),
     ("Secrets Store Write", "secrets-store.write"),
     ("User Details Read", "user-details.read"),
@@ -65,14 +69,26 @@ const PERMISSION_SCOPES: &[(&str, &str)] = &[
     ("Workers AI Write", "ai.write"),
     ("Workers CI Write", "workers-ci.write"),
     ("Workers Containers Write", "containers.write"),
+    ("Workers KV Storage Read", "workers-kv-storage.read"),
     ("Workers KV Storage Write", "workers-kv-storage.write"),
     ("Workers Observability Write", "workers-observability.write"),
+    (
+        "Workers R2 Storage Bucket Item Read",
+        "workers-r2-storage-bucket-item.read",
+    ),
+    (
+        "Workers R2 Storage Bucket Item Write",
+        "workers-r2-storage-bucket-item.write",
+    ),
+    ("Workers R2 Storage Read", "workers-r2.read"),
     ("Workers R2 Storage Write", "workers-r2.write"),
     ("Workers Routes Write", "workers-routes.write"),
     ("Workers Scripts Read", "workers-scripts.read"),
     ("Workers Scripts Write", "workers-scripts.write"),
     ("Workers Tail Read", "workers-tail.read"),
     ("Zone Read", "zone.read"),
+    ("Zone Settings Read", "zone-settings.read"),
+    ("Zone Settings Write", "zone-settings.write"),
 ];
 
 /// The scope a permission needs, accepting the dashboard's "Edit" for "Write".
@@ -145,9 +161,13 @@ pub fn scopes(config: &CloudflareConfig) -> Vec<String> {
     if let Some(scopes) = &config.scopes {
         return scopes.clone();
     }
+    let account_owned = config.minting() == crate::config::CloudflareTokenType::Account;
     let mut scopes: Vec<String> = BASE_SCOPES.iter().map(|s| s.to_string()).collect();
     for template in super::templates(config).values() {
         for permission in template.permissions.iter().chain(&template.optional) {
+            if account_owned && permission.eq_ignore_ascii_case("User Details Read") {
+                continue;
+            }
             match scope_for(permission) {
                 Some(scope) => scopes.push(scope.to_string()),
                 None => tracing::warn!(
@@ -598,8 +618,38 @@ mod tests {
     #[test]
     fn permissions_map_to_scopes() {
         assert_eq!(scope_for("Pages Write"), Some("page.write"));
+        assert_eq!(scope_for("Pages Read"), Some("page.read"));
+        assert_eq!(scope_for("D1 Read"), Some("d1.read"));
+        assert_eq!(scope_for("Queues Read"), Some("queues.read"));
+        assert_eq!(
+            scope_for("Workers KV Storage Read"),
+            Some("workers-kv-storage.read")
+        );
+        assert_eq!(
+            scope_for("Workers R2 Storage Read"),
+            Some("workers-r2.read")
+        );
+        assert_eq!(
+            scope_for("Workers R2 Storage Bucket Item Read"),
+            Some("workers-r2-storage-bucket-item.read")
+        );
+        assert_eq!(scope_for("Cache Purge"), Some("cache-purge.write"));
+        assert_eq!(scope_for("Zone Settings Read"), Some("zone-settings.read"));
+        assert_eq!(scope_for("Zone Settings Edit"), Some("zone-settings.write"));
         assert_eq!(scope_for("hyperdrive edit"), Some("query-cache.write"));
-        assert_eq!(scope_for("Cache Purge"), None);
+        assert_eq!(scope_for("Made Up Permission"), None);
+    }
+
+    #[test]
+    fn account_owned_oauth_skips_user_details_read() {
+        let cfg = crate::Config::parse(
+            "[integrations.cf]\ntype = \"cloudflare-oauth\"\nclient_id = \"cid\"\n",
+        )
+        .unwrap();
+        let crate::Integration::Cloudflare(cf) = &cfg.integrations["cf"] else {
+            panic!()
+        };
+        assert!(!scopes(cf).iter().any(|s| s == "user-details.read"));
     }
 
     #[test]

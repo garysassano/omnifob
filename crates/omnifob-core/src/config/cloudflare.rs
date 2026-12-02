@@ -12,12 +12,16 @@ use super::{check_name, duration, opt_duration};
 #[serde(deny_unknown_fields)]
 pub struct CloudflareConfig {
     /// Account to mint tokens for. When omitted, every account the bootstrap
-    /// token can list is discovered.
+    /// token can list is discovered. Mutually exclusive with `accounts`.
     #[serde(default)]
     pub account_id: Option<String>,
     /// Display name for `account_id`; defaults to the ID.
     #[serde(default)]
     pub account_name: Option<String>,
+    /// Restrict discovered accounts to these Cloudflare account IDs. Mutually
+    /// exclusive with `account_id`.
+    #[serde(default)]
+    pub accounts: Option<Vec<String>>,
     /// `cloudflare-token`: who owns minted tokens, the user or the account.
     // OAuth leaves it at the default yet mints account-owned tokens, so code
     // that acts on the owner reads `CloudflareConfig::minting` instead.
@@ -98,6 +102,9 @@ impl CloudflareConfig {
                     .to_string(),
             );
         }
+        if self.account_id.is_some() && self.accounts.is_some() {
+            return Err("set either account_id or accounts, not both".to_string());
+        }
         if let Some(id) = self.account_id.as_deref() {
             if id.trim().is_empty() {
                 return Err("account_id must not be empty".to_string());
@@ -107,6 +114,21 @@ impl CloudflareConfig {
                 return Err(format!(
                     "account_id '{id}' must be a Cloudflare account ID: letters and digits only"
                 ));
+            }
+        }
+        if let Some(accounts) = &self.accounts {
+            if accounts.is_empty() {
+                return Err(
+                    "accounts must list at least one Cloudflare account ID; omit it to keep every account"
+                        .to_string(),
+                );
+            }
+            for id in accounts {
+                if id.trim().is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    return Err(format!(
+                        "accounts '{id}' must be a Cloudflare account ID: letters and digits only"
+                    ));
+                }
             }
         }
         check_cloudflare_ttl("ttl", self.ttl)?;
@@ -394,10 +416,26 @@ mod tests {
                 "[integrations.c.templates.p]\npermissions = [\"DNS Write\"]\nzones = [\"*.example.com\"]",
                 "templates.p.zones: '*.example.com' is neither",
             ),
+            (
+                "token",
+                "account_id = \"abc\"\naccounts = [\"abc\"]",
+                "set either account_id or accounts, not both",
+            ),
+            (
+                "token",
+                "accounts = []",
+                "accounts must list at least one Cloudflare account ID",
+            ),
+            (
+                "token",
+                "accounts = [\"bad-id\"]",
+                "accounts 'bad-id' must be a Cloudflare account ID",
+            ),
         ] {
             let error = cf(kind, extra).unwrap_err();
             assert!(error.contains(message), "{extra}: {error}");
         }
         assert!(cf("token", "token_type = \"account\"\naccount_id = \"abc\"").is_ok());
+        assert!(cf("token", "accounts = [\"abc123\", \"def456\"]").is_ok());
     }
 }
