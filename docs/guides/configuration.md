@@ -99,7 +99,7 @@ Roles that no file names and Identity Center does not list, such as an administr
 - It also searches an `aws-iam` integration's IAM user and an `aws-login` integration's console identity, in their own account, and writes what it finds as `roles` tables.
 - It needs `iam:ListRoles` and `iam:SimulatePrincipalPolicy`. When the simulator is refused, as it is for `ReadOnlyAccess` and `SecurityAudit`, it reads the source's own policies instead and marks the result as an estimate; when those cannot be read either, `--trust-only` lists the roles whose trust policy lets the source in, unchecked and never written.
 
-It assumes nothing (so no `AssumeRole` reaches CloudTrail), and is a guess: resource control policies, and trust-policy conditions other than those on the permission set's own ARN, account and type, are not checked, and it says which conditions a role needs (an external ID, MFA, a tag).
+It assumes nothing (so no `AssumeRole` reaches CloudTrail), and is a guess: resource control policies, and trust-policy conditions other than those on the permission set's own ARN, account, type and (when `organizations:DescribeOrganization` is permitted) organization ID, are not checked, and it says which conditions a role needs (an external ID, MFA, a tag).
 
 ### Roles in another partition
 
