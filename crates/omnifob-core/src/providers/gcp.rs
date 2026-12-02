@@ -562,12 +562,15 @@ struct Project {
 /// Every active project the account can see.
 async fn list_projects(integration: &str, config: &GcpConfig) -> Result<Vec<Project>> {
     with_access_token(integration, config, |token| async move {
-        list_projects_with(&token).await
+        list_projects_with(&token, config.quota_project.as_deref()).await
     })
     .await
 }
 
-async fn list_projects_with(token: &str) -> anyhow::Result<Vec<Project>> {
+async fn list_projects_with(
+    token: &str,
+    quota_project: Option<&str>,
+) -> anyhow::Result<Vec<Project>> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Page {
@@ -584,6 +587,9 @@ async fn list_projects_with(token: &str) -> anyhow::Result<Vec<Project>> {
             .get(url(Endpoint::Projects))
             .bearer_auth(token)
             .query(&[("filter", "lifecycleState:ACTIVE")]);
+        if let Some(qp) = quota_project {
+            request = request.header("x-goog-user-project", qp);
+        }
         if let Some(t) = &page_token {
             request = request.query(&[("pageToken", t)]);
         }
@@ -660,7 +666,12 @@ pub async fn discover(integration: &str, config: &GcpConfig) -> Result<Vec<Profi
     Ok(profiles)
 }
 
-fn token_credentials(token: String, project: Option<&str>, expires_at: Timestamp) -> Credentials {
+fn token_credentials(
+    token: String,
+    project: Option<&str>,
+    quota_project: Option<&str>,
+    expires_at: Timestamp,
+) -> Credentials {
     let mut creds = Credentials {
         expires_at: Some(expires_at),
         ..Credentials::default()
@@ -678,6 +689,16 @@ fn token_credentials(token: String, project: Option<&str>, expires_at: Timestamp
             .env
             .insert("GOOGLE_CLOUD_PROJECT".into(), project.to_string());
     }
+    if let Some(quota_project) = quota_project {
+        creds.env.insert(
+            "GOOGLE_CLOUD_QUOTA_PROJECT".into(),
+            quota_project.to_string(),
+        );
+        creds.env.insert(
+            "CLOUDSDK_BILLING_QUOTA_PROJECT".into(),
+            quota_project.to_string(),
+        );
+    }
     creds
 }
 
@@ -691,6 +712,7 @@ pub async fn user_credentials(
     Ok(token_credentials(
         stored.access_token,
         Some(project_id),
+        config.quota_project.as_deref(),
         stored.expires_at,
     ))
 }
@@ -709,17 +731,27 @@ pub async fn service_account_credentials(
     if !(SignedDuration::from_mins(15)..=SignedDuration::from_hours(12)).contains(&lifetime) {
         return Err(anyhow!("a service account token lasts 15 minutes to 12 hours").into());
     }
+    let quota_project = sa
+        .quota_project
+        .as_deref()
+        .or(config.quota_project.as_deref());
     let (access_token, expires_at) = with_access_token(integration, config, |token| async move {
-        impersonate(&token, sa, lifetime).await
+        impersonate(&token, sa, lifetime, quota_project).await
     })
     .await?;
-    Ok(token_credentials(access_token, sa.project(), expires_at))
+    Ok(token_credentials(
+        access_token,
+        sa.project(),
+        quota_project,
+        expires_at,
+    ))
 }
 
 async fn impersonate(
     token: &str,
     sa: &GcpServiceAccount,
     lifetime: SignedDuration,
+    quota_project: Option<&str>,
 ) -> anyhow::Result<(String, Timestamp)> {
     #[derive(Serialize)]
     struct Request<'a> {
@@ -747,16 +779,18 @@ async fn impersonate(
             .map(|d| format!("projects/-/serviceAccounts/{d}"))
             .collect(),
     };
-    let response = crate::http::client()
+    let mut call = crate::http::client()
         .post(format!(
             "{}{}:generateAccessToken",
             url(Endpoint::GenerateAccessToken),
             sa.email
         ))
         .bearer_auth(token)
-        .json(&request)
-        .send()
-        .await?;
+        .json(&request);
+    if let Some(qp) = quota_project {
+        call = call.header("x-goog-user-project", qp);
+    }
+    let response = call.send().await?;
     let status = response.status();
     if status == reqwest::StatusCode::UNAUTHORIZED {
         return Err(Unauthorized.into());
@@ -848,6 +882,7 @@ mod tests {
         let sa = |email: &str| GcpServiceAccount {
             email: email.into(),
             project: None,
+            quota_project: None,
             lifetime: None,
             delegates: vec![],
             scopes: None,

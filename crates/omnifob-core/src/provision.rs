@@ -475,15 +475,34 @@ fn transient(e: &crate::Error) -> bool {
 /// client libraries refresh with a `refresh_token` grant at `token_url`.
 /// Here the URL is the loopback endpoint and the "refresh token" its
 /// secret, which means nothing anywhere else; no Google token is written.
-pub fn gcp_adc_file_body(token_url: &str, secret: &str) -> Value {
-    json!({
+pub fn gcp_adc_file_body(token_url: &str, secret: &str, quota_project: Option<&str>) -> Value {
+    let mut body = json!({
         "type": "external_account_authorized_user",
         "client_id": "omnifob",
         "client_secret": "omnifob",
         "refresh_token": secret,
         "token_url": token_url,
         "universe_domain": "googleapis.com",
-    })
+    });
+    if let Some(qp) = quota_project {
+        body["quota_project_id"] = qp.into();
+    }
+    body
+}
+
+fn gcp_quota_project<'a>(config: &'a Config, profile: &Profile) -> Option<&'a str> {
+    let crate::Integration::Gcp(gcp) = config.integrations.get(&profile.integration)? else {
+        return None;
+    };
+    match &profile.target {
+        Target::GcpServiceAccount { label, .. } => gcp
+            .service_accounts
+            .get(label)
+            .and_then(|sa| sa.quota_project.as_deref())
+            .or(gcp.quota_project.as_deref()),
+        Target::Gcp { .. } => gcp.quota_project.as_deref(),
+        _ => None,
+    }
 }
 
 /// A profile's Google access token and when it ends.
@@ -507,7 +526,12 @@ pub async fn gcp_adc_endpoint(
     let listener = serve::bind().await?;
     let port = listener.local_addr()?.port();
     let secret = serve::secret()?;
-    let body = gcp_adc_file_body(&format!("http://127.0.0.1:{port}/token"), &secret);
+    let quota_project = gcp_quota_project(&config, &profile);
+    let body = gcp_adc_file_body(
+        &format!("http://127.0.0.1:{port}/token"),
+        &secret,
+        quota_project,
+    );
     let file = TempFile::create(".json", &serde_json::to_vec_pretty(&body)?)?;
     let state = Arc::new((config, profile, secret, Served::default()));
     let handler = move |request: Request| {
@@ -942,7 +966,8 @@ mod tests {
 
     #[test]
     fn google_files_hold_no_google_token() {
-        let adc = gcp_adc_file_body("http://127.0.0.1:1/token", "s");
+        let adc = gcp_adc_file_body("http://127.0.0.1:1/token", "s", Some("billing-proj"));
+        assert_eq!(adc["quota_project_id"], "billing-proj");
         assert_eq!(adc["type"], "external_account_authorized_user");
         assert_eq!(adc["refresh_token"], "s");
         let adc = gcp_executable_adc(

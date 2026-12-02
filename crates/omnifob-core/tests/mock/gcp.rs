@@ -799,3 +799,60 @@ async fn the_token_file_holds_the_token_for_gcloud() {
     .to_string();
     assert!(err.contains("not a Google Cloud profile"), "{err}");
 }
+
+#[tokio::test]
+async fn quota_project_exports_vars_and_sends_user_project_header() {
+    let (_guard, server) = setup().await;
+    let config = gcp_config("quota_project = \"billing-1\"");
+    browser_login(&server, "qp", &config).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "user-access-2",
+            "expires_in": 3599,
+        })))
+        .mount(&server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/v1/projects"))
+        .and(wiremock::matchers::header(
+            "x-goog-user-project",
+            "billing-1",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "projects": [{ "projectId": "proj-a", "name": "Proj A" }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let profiles = gcp::discover("qp", &config).await.unwrap();
+    assert!(profiles.iter().any(|p| p.id == "qp/proj-a/user"));
+
+    let creds = gcp::user_credentials("qp", &config, "proj-a")
+        .await
+        .unwrap();
+    assert_eq!(creds.env["GOOGLE_CLOUD_QUOTA_PROJECT"], "billing-1");
+    assert_eq!(creds.env["CLOUDSDK_BILLING_QUOTA_PROJECT"], "billing-1");
+
+    Mock::given(method("POST"))
+        .and(path(
+            "/v1/projects/-/serviceAccounts/deploy@proj-b.iam.gserviceaccount.com:generateAccessToken",
+        ))
+        .and(wiremock::matchers::header(
+            "x-goog-user-project",
+            "billing-1",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "accessToken": "sa-tok",
+            "expireTime": "2100-01-01T00:00:00Z",
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let sa_creds = gcp::service_account_credentials("qp", &config, "deploy", None)
+        .await
+        .unwrap();
+    assert_eq!(sa_creds.env["GOOGLE_CLOUD_QUOTA_PROJECT"], "billing-1");
+}

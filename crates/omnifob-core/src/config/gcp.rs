@@ -18,6 +18,11 @@ pub struct GcpConfig {
     /// can see, listed at `fob sync`.
     #[serde(default)]
     pub projects: Option<Vec<String>>,
+    /// Quota and billing project (`GOOGLE_CLOUD_QUOTA_PROJECT`,
+    /// `CLOUDSDK_BILLING_QUOTA_PROJECT`, `x-goog-user-project`, and
+    /// `quota_project_id` in ADC files).
+    #[serde(default)]
+    pub quota_project: Option<String>,
     /// An OAuth client of your own (a Desktop app client) instead of the one
     /// gcloud ships. Both or neither.
     #[serde(default)]
@@ -41,6 +46,7 @@ impl GcpConfig {
         }
         super::check_not_blank("client_id", self.client_id.as_deref())?;
         super::check_not_blank("client_secret", self.client_secret.as_deref())?;
+        super::check_not_blank("quota_project", self.quota_project.as_deref())?;
         if let Some(projects) = &self.projects
             && (projects.is_empty() || projects.iter().any(|p| p.trim().is_empty()))
         {
@@ -55,6 +61,10 @@ impl GcpConfig {
             super::check_not_blank(
                 &format!("service_accounts.{label}.project"),
                 sa.project.as_deref(),
+            )?;
+            super::check_not_blank(
+                &format!("service_accounts.{label}.quota_project"),
+                sa.quota_project.as_deref(),
             )?;
             if let Some(scopes) = &sa.scopes
                 && (scopes.is_empty() || scopes.iter().any(|s| s.trim().is_empty()))
@@ -116,6 +126,10 @@ pub struct GcpServiceAccount {
     /// Exported as the project; defaults to the one in the email.
     #[serde(default)]
     pub project: Option<String>,
+    /// Quota and billing project for this service account; defaults to the
+    /// integration's `quota_project`.
+    #[serde(default)]
+    pub quota_project: Option<String>,
     /// Token lifetime; defaults to one hour, the most Google allows unless the
     /// organization policy `iam.allowServiceAccountCredentialLifetimeExtension`
     /// lists the account (then up to 12 hours).
