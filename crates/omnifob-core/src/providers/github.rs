@@ -1002,9 +1002,26 @@ pub enum GitChoice {
 /// Picks the account for a git request: the one whose login is `username`
 /// (git sends what `credential.https://github.com.username` says, which
 /// `includeIf` sets per directory), else the only signed-in account. A
-/// username no integration signs in as is left to other helpers without
-/// touching the keychain or vault.
-pub fn choose_for_git(config: &Config, username: Option<&str>) -> anyhow::Result<GitChoice> {
+/// A GitHub integration whose stored sign-in could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableSignIn {
+    pub integration: String,
+    pub error: String,
+}
+
+/// Formats a per-integration unreadable sign-in error with its cause and fix.
+fn unreadable_error(integration: &str, err: &str) -> String {
+    format!(
+        "could not read the sign-in of '{integration}': {err}; unlock the keychain or run `fob login {integration}`"
+    )
+}
+
+/// Like [`choose_for_git`], also returning any integrations skipped because
+/// their stored sign-in could not be read so callers can warn once.
+pub fn choose_for_git_with_warnings(
+    config: &Config,
+    username: Option<&str>,
+) -> anyhow::Result<(GitChoice, Vec<UnreadableSignIn>)> {
     let github_integrations: Vec<(&str, &str)> = config
         .integrations
         .iter()
@@ -1014,7 +1031,7 @@ pub fn choose_for_git(config: &Config, username: Option<&str>) -> anyhow::Result
         })
         .collect();
     if github_integrations.is_empty() {
-        return Ok(GitChoice::NotOurs);
+        return Ok((GitChoice::NotOurs, Vec::new()));
     }
     let names = |cs: &[(&str, &str)]| {
         cs.iter()
@@ -1028,34 +1045,46 @@ pub fn choose_for_git(config: &Config, username: Option<&str>) -> anyhow::Result
                 .into_iter()
                 .filter(|(_, login)| login.eq_ignore_ascii_case(username))
                 .collect();
-            Ok(match matching.as_slice() {
+            let choice = match matching.as_slice() {
                 [] => GitChoice::NotOurs,
-                [(integration, login)] => {
-                    if is_signed_in(integration)? {
-                        GitChoice::Use {
-                            integration: (*integration).to_string(),
-                            login: (*login).to_string(),
-                        }
-                    } else {
-                        GitChoice::Refuse(format!(
-                            "'{integration}' signs in as {username} but is signed out; run `fob login {integration}`"
-                        ))
-                    }
-                }
+                [(integration, login)] => match is_signed_in(integration) {
+                    Ok(true) => GitChoice::Use {
+                        integration: (*integration).to_string(),
+                        login: (*login).to_string(),
+                    },
+                    Ok(false) => GitChoice::Refuse(format!(
+                        "'{integration}' signs in as {username} but is signed out; run `fob login {integration}`"
+                    )),
+                    Err(e) => bail!("{}", unreadable_error(integration, &format!("{e:#}"))),
+                },
                 several => GitChoice::Refuse(format!(
                     "several integrations sign in as {username}: {}; keep one",
                     names(several)
                 )),
-            })
+            };
+            Ok((choice, Vec::new()))
         }
         None => {
             let mut signed_in = Vec::new();
+            let mut unreadable = Vec::new();
             for (integration, login) in github_integrations {
-                if is_signed_in(integration)? {
-                    signed_in.push((integration, login));
+                match is_signed_in(integration) {
+                    Ok(true) => signed_in.push((integration, login)),
+                    Ok(false) => {}
+                    Err(e) => unreadable.push(UnreadableSignIn {
+                        integration: integration.to_string(),
+                        error: format!("{e:#}"),
+                    }),
                 }
             }
-            Ok(match signed_in.as_slice() {
+            let choice = match signed_in.as_slice() {
+                [] if !unreadable.is_empty() => {
+                    let details: Vec<String> = unreadable
+                        .iter()
+                        .map(|u| unreadable_error(&u.integration, &u.error))
+                        .collect();
+                    bail!("{}", details.join("; "));
+                }
                 [] => GitChoice::NotOurs,
                 [(integration, login)] => GitChoice::Use {
                     integration: (*integration).to_string(),
@@ -1065,9 +1094,26 @@ pub fn choose_for_git(config: &Config, username: Option<&str>) -> anyhow::Result
                     "several GitHub accounts are signed in ({}) and git named none; set `credential.https://github.com.username` for this repository, as an `includeIf` section of your git config can per directory",
                     names(several)
                 )),
-            })
+            };
+            Ok((choice, unreadable))
         }
     }
+}
+
+/// Chooses the `github` integration for a git credential request. A named
+/// username no integration signs in as is left to other helpers without
+/// touching the keychain or vault.
+pub fn choose_for_git(config: &Config, username: Option<&str>) -> anyhow::Result<GitChoice> {
+    let (choice, unreadable) = choose_for_git_with_warnings(config, username)?;
+    for skipped in unreadable {
+        tracing::warn!(
+            "skipping '{}': could not read its sign-in ({}); unlock the keychain or run `fob login {}`",
+            skipped.integration,
+            skipped.error,
+            skipped.integration
+        );
+    }
+    Ok(choice)
 }
 
 /// The token and optional expiry of `integration`, for answering git.

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
 
-use omnifob_core::providers::github::{self, GitChoice};
+use omnifob_core::providers::github::{self, GitChoice, UnreadableSignIn};
 use omnifob_core::{Config, Integration};
 
 use crate::App;
@@ -126,24 +126,37 @@ fn safe_protocol_value(value: &str) -> bool {
 }
 
 /// Answers `get` for `request`. `agent` is true when a coding agent runs this.
+#[cfg(test)]
 pub(crate) async fn answer(
     config: &Config,
     request: &Request,
     agent: bool,
 ) -> anyhow::Result<Reply> {
+    let (reply, _) = answer_with_warnings(config, request, agent).await?;
+    Ok(reply)
+}
+
+/// Like [`answer`], also returning any GitHub integrations skipped because
+/// their stored sign-in could not be read.
+async fn answer_with_warnings(
+    config: &Config,
+    request: &Request,
+    agent: bool,
+) -> anyhow::Result<(Reply, Vec<UnreadableSignIn>)> {
     let (Some(protocol), Some(host)) = (request.protocol.as_deref(), request.host.as_deref())
     else {
-        return Ok(Reply::Pass);
+        return Ok((Reply::Pass, Vec::new()));
     };
     if !protocol.eq_ignore_ascii_case("https") || !github::serves_git_host(host) {
-        return Ok(Reply::Pass);
+        return Ok((Reply::Pass, Vec::new()));
     }
     // Fail closed with `quit=1` on keychain/vault errors for github.com
     // requests so git never silently falls through to another helper.
-    let choice = match github::choose_for_git(config, request.username.as_deref()) {
-        Ok(choice) => choice,
-        Err(e) => return Ok(Reply::Refuse(format!("{e:#}"))),
-    };
+    let (choice, unreadable) =
+        match github::choose_for_git_with_warnings(config, request.username.as_deref()) {
+            Ok(pair) => pair,
+            Err(e) => return Ok((Reply::Refuse(format!("{e:#}")), Vec::new())),
+        };
     let (integration, login) = match choice {
         GitChoice::NotOurs => {
             if agent && config.agent.profiles.is_some() {
@@ -153,23 +166,26 @@ pub(crate) async fn answer(
                     ),
                     None => "GitHub is outside fob ([agent] profiles restricts agents); ask the user to run the git command".to_string(),
                 };
-                return Ok(Reply::Refuse(why));
+                return Ok((Reply::Refuse(why), unreadable));
             }
-            return Ok(Reply::Pass);
+            return Ok((Reply::Pass, unreadable));
         }
-        GitChoice::Refuse(why) => return Ok(Reply::Refuse(why)),
+        GitChoice::Refuse(why) => return Ok((Reply::Refuse(why), unreadable)),
         GitChoice::Use { integration, login } => (integration, login),
     };
     let id = github::profile_id(&integration, &login);
     if agent && !config.agent.allows(&id) {
-        return Ok(Reply::Refuse(format!(
-            "{id} is not open to agents ([agent] profiles in the config); ask the user to run the git command"
-        )));
+        return Ok((
+            Reply::Refuse(format!(
+                "{id} is not open to agents ([agent] profiles in the config); ask the user to run the git command"
+            )),
+            unreadable,
+        ));
     }
     let Ok(Integration::GitHub(c)) = config.integration(&integration) else {
         unreachable!("choose_for_git picks GitHub integrations");
     };
-    Ok(match github::git_credential(&integration, c).await {
+    let reply = match github::git_credential(&integration, c).await {
         Ok((password, expires_at)) => {
             if !safe_protocol_value(&login) || !safe_protocol_value(&password) {
                 Reply::Refuse(format!(
@@ -185,7 +201,8 @@ pub(crate) async fn answer(
             }
         }
         Err(e) => Reply::Refuse(format!("{e:#}")),
-    })
+    };
+    Ok((reply, unreadable))
 }
 
 impl App {
@@ -199,7 +216,14 @@ impl App {
         if operation != "get" || std::env::var_os(crate::gh::PASS_VAR).is_some() {
             return Ok(ExitCode::SUCCESS);
         }
-        let reply = answer(&self.config, &request, crate::agent::active()).await?;
+        let (reply, unreadable) =
+            answer_with_warnings(&self.config, &request, crate::agent::active()).await?;
+        for u in &unreadable {
+            eprintln!(
+                "fob: warning: skipping '{}': could not read its sign-in ({}); unlock the keychain or run `fob login {}`",
+                u.integration, u.error, u.integration
+            );
+        }
         let mut out = std::io::stdout().lock();
         match reply {
             Reply::Pass => {}

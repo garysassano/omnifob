@@ -5107,6 +5107,105 @@ fn gh_passes_through_local_and_enterprise_commands_and_handles_bare_repos() {
     );
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn one_unreadable_github_sign_in_does_not_block_other_accounts() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = MockServer::start().await;
+    for (token, login, orgs) in [
+        ("tok-me", "octocat", json!([])),
+        ("tok-work", "jdoe-work", json!([{ "login": "work-org" }])),
+    ] {
+        let auth = format!("Bearer {token}");
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .and(wiremock::matchers::header("Authorization", auth.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "login": login })))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user/orgs"))
+            .and(wiremock::matchers::header("Authorization", auth.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(orgs))
+            .mount(&server)
+            .await;
+    }
+    let fob = Fob::new("github-unreadable").with_var("OMNIFOB_GITHUB_API", &server.uri());
+    fob.write_config(
+        "[integrations.me]\ntype = \"github\"\nusername = \"octocat\"\n\n[integrations.work]\ntype = \"github\"\nusername = \"jdoe-work\"\n",
+    );
+    for (name, token) in [("me", "tok-me"), ("work", "tok-work")] {
+        let output = fob.run_with_stdin(&["login", name, "--token-stdin"], token);
+        assert!(output.status.success(), "{}", texts(&output).1);
+    }
+
+    // Replace `work`'s stored token file with a directory so reading it raises
+    // an I/O error on every platform, simulating a locked/unreadable entry.
+    let work_secret = fob.secret("github/work/token");
+    std::fs::remove_file(&work_secret).unwrap();
+    std::fs::create_dir_all(&work_secret).unwrap();
+
+    let bin = fob.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("gh");
+    std::fs::write(&fake, "#!/bin/sh\necho \"token=$GH_TOKEN args=$*\"\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+
+    // `fob gh` targeting the healthy account warns about `work` and succeeds.
+    let output = fob
+        .command(&["gh", "pr", "list", "-R", "octocat/demo"])
+        .current_dir(&fob.root)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stdout, "token=tok-me args=pr list -R octocat/demo\n");
+    assert!(stderr.contains("fob: warning: skipping 'work'"), "{stderr}");
+
+    // `fob gh` targeting the unreadable account's org fails with cause and fix.
+    let output = fob
+        .command(&["gh", "pr", "list", "-R", "work-org/app"])
+        .current_dir(&fob.root)
+        .env("PATH", &path)
+        .output()
+        .unwrap();
+    let (_, stderr) = texts(&output);
+    assert!(!output.status.success());
+    assert!(stderr.contains("work"), "{stderr}");
+    assert!(stderr.contains("fob login work"), "{stderr}");
+    assert!(
+        !stderr.contains("fob: warning: skipping 'work'"),
+        "{stderr}"
+    );
+
+    // `fob git-credential get` without a username warns about `work` and
+    // answers with the remaining healthy account.
+    let output = fob.run_with_stdin(
+        &["git-credential", "get"],
+        "protocol=https\nhost=github.com\n\n",
+    );
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stdout.contains("username=octocat\n"), "{stdout}");
+    assert!(stdout.contains("password=tok-me\n"), "{stdout}");
+    assert!(stderr.contains("fob: warning: skipping 'work'"), "{stderr}");
+
+    // `fob git-credential get` naming the unreadable account fails closed
+    // with `quit=1`, naming the cause and fix.
+    let output = fob.run_with_stdin(
+        &["git-credential", "get"],
+        "protocol=https\nhost=github.com\nusername=jdoe-work\n\n",
+    );
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stdout, "quit=1\n");
+    assert!(stderr.contains("work"), "{stderr}");
+    assert!(stderr.contains("fob login work"), "{stderr}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn warnings_format_as_fob_warning_and_appear_in_json_output() {
     let server = MockServer::start().await;
