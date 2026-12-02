@@ -785,3 +785,99 @@ async fn integration_session_name_is_used_when_role_sets_none() {
         .unwrap();
     assert_eq!(creds.env["AWS_ACCESS_KEY_ID"], "ASIAROLE");
 }
+
+#[tokio::test]
+async fn discovery_evaluates_principal_org_id_via_describe_organization() {
+    use omnifob_core::providers::aws::discover::{Options, Origin, Source, discover_from};
+
+    let (_guard, server) = setup().await;
+    let config =
+        Config::parse("[integrations.legacy]\ntype = \"aws-iam\"\nregion = \"eu-west-1\"\n")
+            .unwrap();
+    let Integration::AwsIam(iam) = &config.integrations["legacy"] else {
+        unreachable!()
+    };
+    login(&server, "legacy", iam).await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetSessionToken"))
+        .respond_with(sts("GetSessionToken", &temporary("ASIASESSION")))
+        .mount(&server)
+        .await;
+    let encode = |s: &str| -> String {
+        s.bytes()
+            .map(|b| match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    (b as char).to_string()
+                }
+                _ => format!("%{b:02X}"),
+            })
+            .collect()
+    };
+    let role = |name: &str, org: &str| {
+        let trust = encode(&format!(
+            r#"{{"Statement":[{{"Effect":"Allow","Principal":{{"AWS":"arn:aws:iam::123456789012:root"}},"Action":"sts:AssumeRole","Condition":{{"StringEquals":{{"aws:PrincipalOrgID":"{org}"}}}}}}]}}"#
+        ));
+        format!(
+            "<member><Path>/</Path><RoleName>{name}</RoleName><Arn>arn:aws:iam::123456789012:role/{name}</Arn><AssumeRolePolicyDocument>{trust}</AssumeRolePolicyDocument></member>"
+        )
+    };
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=ListRoles"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+            "<ListRolesResponse><ListRolesResult><IsTruncated>false</IsTruncated><Roles>{}{}</Roles></ListRolesResult></ListRolesResponse>",
+            role("SameOrg", "o-abc1234567"),
+            role("OtherOrg", "o-other00000"),
+        )))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(wiremock::matchers::header(
+            "x-amz-target",
+            "AWSOrganizationsV20161128.DescribeOrganization",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"Organization": {"Id": "o-abc1234567"}})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=SimulatePrincipalPolicy"))
+        .and(body_string_contains("aws%3APrincipalOrgID"))
+        .and(body_string_contains("o-abc1234567"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(
+            r#"<SimulatePrincipalPolicyResponse><SimulatePrincipalPolicyResult><IsTruncated>false</IsTruncated><EvaluationResults><member><EvalActionName>sts:AssumeRole</EvalActionName><EvalResourceName>arn:aws:iam::123456789012:role/SameOrg</EvalResourceName><EvalDecision>allowed</EvalDecision></member></EvaluationResults></SimulatePrincipalPolicyResult></SimulatePrincipalPolicyResponse>"#,
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let profiles = aws::iam::discover("legacy", iam).await.unwrap();
+    let session = &profiles[0];
+    let origin = Origin::identity(&config, session).unwrap();
+    let discovery = discover_from(
+        "legacy",
+        &origin,
+        vec![Source {
+            account_id: "123456789012".into(),
+            segment: "123456789012".into(),
+            via_role: "session".into(),
+            profile_id: session.id.clone(),
+        }],
+        Options::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(discovery.found.len(), 1);
+    assert_eq!(discovery.found[0].label, "sameorg");
+    assert!(
+        discovery.found[0].conditions.is_empty(),
+        "{:?}",
+        discovery.found[0].conditions
+    );
+}

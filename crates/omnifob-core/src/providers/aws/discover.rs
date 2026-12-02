@@ -33,6 +33,9 @@ use crate::{Code, Credentials, Result};
 /// The variable the AWS CLI and SDKs read for IAM's endpoint.
 pub(crate) const IAM_ENDPOINT_VARIABLE: &str = "AWS_ENDPOINT_URL_IAM";
 
+/// The variable the AWS CLI and SDKs read for AWS Organizations' endpoint.
+pub(crate) const ORGANIZATIONS_ENDPOINT_VARIABLE: &str = "AWS_ENDPOINT_URL_ORGANIZATIONS";
+
 /// How many accounts are searched at once: each is a handful of IAM calls,
 /// and IAM throttles an account's callers together.
 const CONCURRENCY: usize = 4;
@@ -236,11 +239,30 @@ pub async fn discover_from(
         listers.push(lister);
         listings.extend(roles);
     }
+    // Best effort: resolve `aws:PrincipalOrgID` once per integration using the
+    // first lister of each distinct permission set / source until one succeeds.
+    let mut org_id: Option<String> = None;
+    let mut tried_roles = BTreeSet::new();
+    for lister in &listers {
+        let Ok(via_role) = &lister.listed else {
+            continue;
+        };
+        if !tried_roles.insert(via_role.as_str()) {
+            continue;
+        }
+        if let Some(iam) = lister.clients.made(via_role)
+            && let Some(id) = iam.describe_organization(partition).await
+        {
+            org_id = Some(id);
+            break;
+        }
+    }
     let listings = &listings;
+    let org_id = org_id.as_deref();
     let results: Vec<Result<Discovery>> = futures_util::stream::iter(
         listers
             .into_iter()
-            .map(|lister| search_account(lister, listings, partition, options)),
+            .map(|lister| search_account(lister, listings, partition, org_id, options)),
     )
     .buffer_unordered(CONCURRENCY)
     .collect()
@@ -384,6 +406,7 @@ async fn search_account(
     lister: Lister<'_>,
     listings: &[AccountRoles],
     partition: Partition,
+    org_id: Option<&str>,
     options: Options,
 ) -> Result<Discovery> {
     let Lister {
@@ -406,7 +429,17 @@ async fn search_account(
         }
     };
     for source in &sources {
-        match search(&mut clients, &lister, listings, partition, source, options).await {
+        match search(
+            &mut clients,
+            &lister,
+            listings,
+            partition,
+            org_id,
+            source,
+            options,
+        )
+        .await
+        {
             Ok((found, unreadable)) => {
                 discovery.found.extend(found);
                 discovery.unreadable.extend(unreadable);
@@ -560,6 +593,7 @@ async fn search(
     lister: &str,
     listings: &[AccountRoles],
     partition: Partition,
+    org_id: Option<&str>,
     source: &Source,
     options: Options,
 ) -> Result<(Vec<Found>, Vec<String>)> {
@@ -579,6 +613,7 @@ async fn search(
         root: &root,
         arn: &source_arn,
         user,
+        org_id,
     };
     let mut candidates = Vec::new();
     let mut unreadable = Vec::new();
@@ -1154,11 +1189,14 @@ impl Iam {
         let action = "iam:SimulatePrincipalPolicy";
         let mut decisions = Vec::new();
         let mut marker: Option<String> = None;
-        let context = [
+        let mut context = vec![
             ("aws:PrincipalArn", requester.arn),
             ("aws:PrincipalAccount", requester.account_id),
             ("aws:PrincipalType", requester.principal_type()),
         ];
+        if let Some(org_id) = requester.org_id {
+            context.push(("aws:PrincipalOrgID", org_id));
+        }
         let context_params: Vec<(String, String)> = context
             .iter()
             .enumerate()
@@ -1272,6 +1310,65 @@ impl Iam {
         Ok((status, response.text().await?))
     }
 
+    /// Best-effort `organizations:DescribeOrganization` to resolve
+    /// `aws:PrincipalOrgID`. Member accounts often lack this permission or are
+    /// not in an organization, so any refusal or error returns `None`.
+    async fn describe_organization(&self, partition: Partition) -> Option<String> {
+        use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
+        const TARGET: &str = "AWSOrganizationsV20161128.DescribeOrganization";
+        const JSON_CONTENT: &str = "application/x-amz-json-1.1";
+        let (host, region) = organizations_host(partition);
+        let url = service_endpoint(ORGANIZATIONS_ENDPOINT_VARIABLE)
+            .unwrap_or_else(|| format!("https://{host}/"));
+        let body = "{}";
+        let identity = self.creds.clone().into();
+        let params = aws_sigv4::sign::v4::SigningParams::builder()
+            .identity(&identity)
+            .region(region)
+            .name("organizations")
+            .time(std::time::SystemTime::now())
+            .settings(SigningSettings::default())
+            .build()
+            .ok()?
+            .into();
+        let signable = SignableRequest::new(
+            "POST",
+            url.as_str(),
+            [("content-type", JSON_CONTENT), ("x-amz-target", TARGET)].into_iter(),
+            SignableBody::Bytes(body.as_bytes()),
+        )
+        .ok()?;
+        let (instructions, _) = sign(signable, &params).ok()?.into_parts();
+        let mut request = self
+            .http
+            .post(&url)
+            .header("content-type", JSON_CONTENT)
+            .header("x-amz-target", TARGET)
+            .body(body);
+        for (name, value) in instructions.headers() {
+            request = request.header(name, value);
+        }
+        let response = match request.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!("organizations:DescribeOrganization failed: {e:#}");
+                return None;
+            }
+        };
+        if !response.status().is_success() {
+            tracing::debug!(
+                "organizations:DescribeOrganization returned HTTP {}",
+                response.status()
+            );
+            return None;
+        }
+        let parsed: Value = response.json().await.ok()?;
+        parsed["Organization"]["Id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    }
+
     /// The SigV4 headers for a POST of `body`.
     fn sign(&self, body: &str) -> anyhow::Result<Vec<(String, String)>> {
         use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
@@ -1312,6 +1409,22 @@ fn iam_host(partition: Partition) -> &'static str {
         Partition::China => "iam.cn-north-1.amazonaws.com.cn",
         Partition::UsGov => "iam.us-gov.amazonaws.com",
         Partition::EuropeanSovereign => "iam.eusc-de-east-1.amazonaws.eu",
+    }
+}
+
+/// AWS Organizations' global endpoint and signing Region per partition.
+fn organizations_host(partition: Partition) -> (&'static str, &'static str) {
+    match partition {
+        Partition::Aws => ("organizations.us-east-1.amazonaws.com", "us-east-1"),
+        Partition::China => (
+            "organizations.cn-northwest-1.amazonaws.com.cn",
+            "cn-northwest-1",
+        ),
+        Partition::UsGov => ("organizations.us-gov-west-1.amazonaws.com", "us-gov-west-1"),
+        Partition::EuropeanSovereign => (
+            "organizations.eusc-de-east-1.amazonaws.eu",
+            "eusc-de-east-1",
+        ),
     }
 }
 
@@ -1574,6 +1687,8 @@ struct Requester<'a> {
     arn: &'a str,
     /// An IAM user, rather than a role session.
     user: bool,
+    /// `aws:PrincipalOrgID`, when `organizations:DescribeOrganization` answered.
+    org_id: Option<&'a str>,
 }
 
 impl Requester<'_> {
@@ -1595,6 +1710,7 @@ impl Requester<'_> {
             "aws:principalaccount" => Some(self.account_id),
             "aws:principaltype" => Some(self.principal_type()),
             "aws:principalisawsservice" => Some("false"),
+            "aws:principalorgid" => self.org_id,
             _ => None,
         }
     }
@@ -2058,6 +2174,7 @@ mod tests {
         root: ROOT,
         arn: SOURCE,
         user: false,
+        org_id: None,
     };
 
     /// A trust policy of one statement, `fields` added to it.
@@ -2312,5 +2429,34 @@ mod tests {
         assert!(wildcard("*_pe_*", "AWSReservedSSO_pe_1"));
         assert!(!wildcard("a*c", "abcd"));
         assert!(!wildcard("abc", "ab"));
+    }
+
+    #[test]
+    fn principal_org_id_is_evaluated_when_known() {
+        let requester = Requester {
+            org_id: Some("o-abc1234567"),
+            ..REQUESTER
+        };
+        let doc = |org: &str| {
+            format!(
+                r#"{{"Version":"2012-10-17","Statement":[{{"Effect":"Allow","Principal":{{"AWS":"{ROOT}"}},"Action":"sts:AssumeRole","Condition":{{"StringEquals":{{"aws:PrincipalOrgID":"{org}"}}}}}}]}}"#
+            )
+        };
+        assert_eq!(
+            trusts(&encoded(&doc("o-abc1234567")), &requester)
+                .unwrap()
+                .map(|t| t.conditions),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            trusts(&encoded(&doc("o-other00000")), &requester).unwrap(),
+            None
+        );
+        assert_eq!(
+            trusts(&encoded(&doc("o-abc1234567")), &REQUESTER)
+                .unwrap()
+                .map(|t| t.conditions),
+            Some(vec!["requires the organization o-abc1234567".to_string()])
+        );
     }
 }

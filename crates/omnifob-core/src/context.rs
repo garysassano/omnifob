@@ -162,12 +162,13 @@ pub struct Endpoints {
 }
 
 /// The AWS APIs whose endpoint variable is read.
-const AWS_SERVICE_VARIABLES: [&str; 5] = [
+const AWS_SERVICE_VARIABLES: [&str; 6] = [
     "AWS_ENDPOINT_URL_SSO_OIDC",
     "AWS_ENDPOINT_URL_SSO",
     "AWS_ENDPOINT_URL_STS",
     "AWS_ENDPOINT_URL_SIGNIN",
     "AWS_ENDPOINT_URL_IAM",
+    "AWS_ENDPOINT_URL_ORGANIZATIONS",
 ];
 
 impl Endpoints {
