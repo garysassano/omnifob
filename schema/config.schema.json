@@ -314,8 +314,12 @@
           "description": "`SourceIdentity` set on the assumed session, for trust policies that\nrequire `sts:SetSourceIdentity`.",
           "type": "string"
         },
+        "via_account_id": {
+          "description": "Hub account of the Identity Center role to start from, for\nhub-and-spoke setups where one account's permission set assumes\n`role_name` across other accounts (`accounts`, or every account of the\nintegration when empty). Unset, the role is assumed in each account\nfrom that account's own `via_role`.",
+          "type": "string"
+        },
         "via_role": {
-          "description": "Name of the Identity Center role (permission set) to start from; the\nrule applies in every account where Identity Center gives it.",
+          "description": "Name of the Identity Center role (permission set) to start from; the\nrule applies in every account where Identity Center gives it (or from\n`via_account_id` when set).",
           "type": "string"
         }
       },

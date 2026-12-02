@@ -1235,21 +1235,70 @@ fn add_rules(
         return Ok(());
     }
     let partition = config.partition()?;
+    let known_accounts: std::collections::BTreeMap<String, String> = profiles
+        .iter()
+        .filter_map(|p| match &p.target {
+            Target::Aws { account_id, .. } => {
+                let segment = p.id.split('/').nth(1)?.to_string();
+                Some((account_id.clone(), segment))
+            }
+            _ => None,
+        })
+        .collect();
     for (label, rule) in &config.chained_rules {
-        let sources: Vec<(String, String)> = profiles
-            .iter()
-            .filter_map(|p| match &p.target {
-                Target::Aws {
-                    account_id,
-                    role_name,
-                    ..
-                } if *role_name == rule.via_role && rule.applies_to(account_id) => {
-                    let segment = p.id.split('/').nth(1)?.to_string();
-                    Some((segment, account_id.clone()))
+        let sources: Vec<(String, String)> = match &rule.via_account_id {
+            None => profiles
+                .iter()
+                .filter_map(|p| match &p.target {
+                    Target::Aws {
+                        account_id,
+                        role_name,
+                        ..
+                    } if *role_name == rule.via_role && rule.applies_to(account_id) => {
+                        let segment = p.id.split('/').nth(1)?.to_string();
+                        Some((segment, account_id.clone()))
+                    }
+                    _ => None,
+                })
+                .collect(),
+            Some(hub) => {
+                let has_hub = profiles.iter().any(|p| {
+                    matches!(
+                        &p.target,
+                        Target::Aws {
+                            account_id,
+                            role_name,
+                            ..
+                        } if account_id == hub && *role_name == rule.via_role
+                    )
+                });
+                if !has_hub {
+                    continue;
                 }
-                _ => None,
-            })
-            .collect();
+                if rule.accounts.is_empty() {
+                    known_accounts
+                        .iter()
+                        .filter(|(account_id, _)| rule.applies_to(account_id))
+                        .map(|(account_id, segment)| (segment.clone(), account_id.clone()))
+                        .collect()
+                } else {
+                    let mut seen = std::collections::BTreeSet::new();
+                    rule.accounts
+                        .iter()
+                        .filter(|account_id| {
+                            rule.applies_to(account_id) && seen.insert((*account_id).clone())
+                        })
+                        .map(|account_id| {
+                            let segment = known_accounts
+                                .get(account_id)
+                                .cloned()
+                                .unwrap_or_else(|| account_id.clone());
+                            (segment, account_id.clone())
+                        })
+                        .collect()
+                }
+            }
+        };
         for (segment, account_id) in sources {
             let role_arn = rule.role_for(&account_id, partition).role_arn;
             if config.chained.values().any(|c| c.role_arn == role_arn) {
@@ -1496,6 +1545,37 @@ mod tests {
         add_configured("acme", &config, &mut profiles).unwrap();
         let ids: Vec<_> = profiles.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["acme/dev/Admin", "acme/prod/Admin", "acme/prod/root"]);
+    }
+
+    #[test]
+    fn hub_and_spoke_chained_rules_expand_from_one_hub_account() {
+        let config = sso_config(
+            "[integrations.acme.chained_rules.org-admin]\n\
+             via_account_id = \"111111111111\"\n\
+             via_role = \"Admin\"\n\
+             role_name = \"OrganizationAccountAccessRole\"\n\
+             accounts = [\"222222222222\", \"333333333333\"]\n",
+        );
+        // Spoke 222222222222 is listed in the portal (gets its segment), while
+        // spoke 333333333333 is not (falls back to the account ID as segment).
+        let mut profiles = vec![role("mgmt", "111111111111"), role("prod", "222222222222")];
+        add_configured("acme", &config, &mut profiles).unwrap();
+        let ids: Vec<_> = profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "acme/mgmt/Admin",
+                "acme/prod/Admin",
+                "acme/prod/OrganizationAccountAccessRole",
+                "acme/333333333333/OrganizationAccountAccessRole",
+            ]
+        );
+        let generated = config.chained_role("org-admin", "333333333333").unwrap();
+        assert_eq!(generated.via_account_id, "111111111111");
+        assert_eq!(
+            generated.role_arn,
+            "arn:aws:iam::333333333333:role/OrganizationAccountAccessRole"
+        );
     }
 
     #[test]

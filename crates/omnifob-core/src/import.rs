@@ -715,6 +715,7 @@ pub fn fold_chained(
     BTreeMap<String, crate::config::ChainedRule>,
 ) {
     type Key = (
+        Option<String>,
         String,
         String,
         String,
@@ -730,10 +731,9 @@ pub fn fold_chained(
         let Some((account, path, name)) = same_account_role(role) else {
             continue;
         };
-        if account != role.via_account_id {
-            continue;
-        }
+        let via_account_id = (account != role.via_account_id).then(|| role.via_account_id.clone());
         let key = (
+            via_account_id,
             role.via_role.clone(),
             path,
             name,
@@ -753,6 +753,7 @@ pub fn fold_chained(
             continue;
         }
         let (
+            via_account_id,
             via_role,
             path,
             role_name,
@@ -766,7 +767,7 @@ pub fn fold_chained(
         let mut accounts: Vec<String> = labels
             .iter()
             .filter_map(|l| chained.remove(l))
-            .map(|r| r.via_account_id)
+            .map(|r| r.account_id().to_string())
             .collect();
         accounts.sort();
         accounts.dedup();
@@ -780,6 +781,7 @@ pub fn fold_chained(
         rules.insert(
             label,
             crate::config::ChainedRule {
+                via_account_id,
                 via_role,
                 role_name,
                 path: (path != "/").then_some(path),
@@ -1842,6 +1844,21 @@ credential_process = /usr/bin/creds
         )]));
         assert!(rules.is_empty());
         assert_eq!(chained.len(), 1);
+
+        // Two cross-account roles from one hub account fold into a hub-and-spoke rule.
+        let hub_import = aws_import(
+            "[profile mgmt]\nsso_start_url = https://acme.awsapps.com/start\nsso_region = us-east-1\n\
+             sso_account_id = 111111111111\nsso_role_name = Admin\n\
+             [profile spoke-a]\nsource_profile = mgmt\nrole_arn = arn:aws:iam::222222222222:role/OrgAdmin\n\
+             [profile spoke-b]\nsource_profile = mgmt\nrole_arn = arn:aws:iam::333333333333:role/OrgAdmin\n",
+        );
+        let hub_portal = &hub_import.portals[0];
+        assert!(hub_portal.chained.is_empty());
+        let hub_rule = &hub_portal.chained_rules["orgadmin"];
+        assert_eq!(hub_rule.via_account_id.as_deref(), Some("111111111111"));
+        assert_eq!(hub_rule.via_role, "Admin");
+        assert_eq!(hub_rule.role_name, "OrgAdmin");
+        assert_eq!(hub_rule.accounts, ["222222222222", "333333333333"]);
     }
 
     #[test]
@@ -1849,8 +1866,8 @@ credential_process = /usr/bin/creds
         let import = aws_import(
             "[profile p]\nsso_start_url = https://acme.awsapps.com/start\nsso_region = us-east-1\n\
              sso_account_id = 111111111111\nsso_role_name = Admin\n\
-             [profile Prod]\nrole_arn = arn:aws:iam::222222222222:role/Deploy\nsource_profile = p\n\
-             [profile prod]\nrole_arn = arn:aws:iam::333333333333:role/Deploy\nsource_profile = p\n\
+             [profile Prod]\nrole_arn = arn:aws:iam::222222222222:role/DeployA\nsource_profile = p\n\
+             [profile prod]\nrole_arn = arn:aws:iam::333333333333:role/DeployB\nsource_profile = p\n\
              [profile keys]\nregion = eu-west-1\n\
              [profile Ops]\nrole_arn = arn:aws:iam::444444444444:role/Ops\nsource_profile = keys\n\
              [profile ops]\nrole_arn = arn:aws:iam::555555555555:role/Ops\nsource_profile = keys\n",
@@ -1859,11 +1876,11 @@ credential_process = /usr/bin/creds
         assert_eq!(chained.keys().collect::<Vec<_>>(), ["prod", "prod-2"]);
         assert_eq!(
             chained["prod"].role_arn,
-            "arn:aws:iam::222222222222:role/Deploy"
+            "arn:aws:iam::222222222222:role/DeployA"
         );
         assert_eq!(
             chained["prod-2"].role_arn,
-            "arn:aws:iam::333333333333:role/Deploy"
+            "arn:aws:iam::333333333333:role/DeployB"
         );
         let roles = &import.iam_users[0].roles;
         assert_eq!(roles.keys().collect::<Vec<_>>(), ["ops", "ops-2"]);
