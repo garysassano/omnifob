@@ -1,7 +1,7 @@
 //! `fob sync` and `fob list`, and picking a profile for the commands that use
 //! one (`fob exec`, `fob use` and the rest).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal;
 
 use anyhow::{Context, bail};
@@ -14,7 +14,15 @@ use omnifob_core::{Code, Coded, Error, Integration, Profile, Target, labels, pat
 use crate::{App, agent, interactive, profiles_file};
 
 impl App {
-    pub(crate) async fn sync(&mut self, names: &[String], json: bool) -> anyhow::Result<()> {
+    pub(crate) async fn sync(
+        &mut self,
+        names: &[String],
+        dry_run: bool,
+        json: bool,
+    ) -> anyhow::Result<()> {
+        if dry_run {
+            return self.sync_dry_run(names, json);
+        }
         let names: Vec<String> = if names.is_empty() {
             self.config.integrations.keys().cloned().collect()
         } else {
@@ -120,6 +128,139 @@ impl App {
                 )
             }
         }
+    }
+
+    /// Evaluates the configured rules offline against cached discovery results
+    /// and prints the resulting profiles and diff against the current cache.
+    fn sync_dry_run(&self, names: &[String], json: bool) -> anyhow::Result<()> {
+        let all = names.is_empty();
+        let target_names: Vec<String> = if all {
+            self.config.integrations.keys().cloned().collect()
+        } else {
+            names.to_vec()
+        };
+        if target_names.is_empty() && (!all || self.cache.integrations.is_empty()) {
+            bail!(
+                "no integrations configured in {}",
+                paths::config_file()?.display()
+            );
+        }
+        let integrations = target_names
+            .iter()
+            .map(|name| Ok((name.clone(), self.config.integration(name)?.clone())))
+            .collect::<anyhow::Result<Vec<(String, Integration)>>>()?;
+
+        let mut before_map: BTreeMap<String, Profile> = BTreeMap::new();
+        let mut after_map: BTreeMap<String, Profile> = BTreeMap::new();
+        let mut unsynced: Vec<String> = Vec::new();
+
+        for (name, integration) in &integrations {
+            let cached = self
+                .cache
+                .integrations
+                .get(name)
+                .map(|s| s.profiles.as_slice())
+                .unwrap_or(&[]);
+            for profile in cached {
+                before_map.insert(profile.id.clone(), profile.clone());
+            }
+            let offline = providers::discover_offline(name, integration, cached)
+                .with_context(|| format!("evaluating '{name}'"))?;
+            if offline.needs_sync {
+                unsynced.push(name.clone());
+            }
+            for profile in offline.profiles {
+                after_map.insert(profile.id.clone(), profile);
+            }
+        }
+        // When syncing everything, integrations removed from the config drop
+        // their cached profiles, so mark them as removed too.
+        if all {
+            for (name, synced) in &self.cache.integrations {
+                if !self.config.integrations.contains_key(name) {
+                    for profile in &synced.profiles {
+                        before_map.insert(profile.id.clone(), profile.clone());
+                    }
+                }
+            }
+        }
+
+        let mut ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        ids.extend(before_map.keys().map(String::as_str));
+        ids.extend(after_map.keys().map(String::as_str));
+
+        let mut added = 0usize;
+        let mut removed = 0usize;
+        let mut changed = 0usize;
+        let mut unchanged = 0usize;
+        let mut changes_json: Vec<serde_json::Value> = Vec::new();
+        let mut lines: Vec<(&'static str, &str)> = Vec::new();
+
+        for id in ids {
+            match (before_map.get(id), after_map.get(id)) {
+                (None, Some(after)) => {
+                    added += 1;
+                    lines.push(("+", id));
+                    changes_json.push(serde_json::json!({
+                        "status": "added",
+                        "id": id,
+                        "integration": after.integration,
+                        "after": after,
+                    }));
+                }
+                (Some(before), None) => {
+                    removed += 1;
+                    lines.push(("-", id));
+                    changes_json.push(serde_json::json!({
+                        "status": "removed",
+                        "id": id,
+                        "integration": before.integration,
+                        "before": before,
+                    }));
+                }
+                (Some(before), Some(after)) if before != after => {
+                    changed += 1;
+                    lines.push(("~", id));
+                    changes_json.push(serde_json::json!({
+                        "status": "changed",
+                        "id": id,
+                        "integration": after.integration,
+                        "before": before,
+                        "after": after,
+                    }));
+                }
+                (Some(_), Some(_)) => {
+                    unchanged += 1;
+                    lines.push((" ", id));
+                }
+                (None, None) => unreachable!(),
+            }
+        }
+
+        if json {
+            let profiles: Vec<&Profile> = after_map.values().collect();
+            let value = serde_json::json!({
+                "dry_run": true,
+                "profiles": profiles,
+                "changes": changes_json,
+                "unsynced": unsynced,
+                "warnings": crate::logging::warnings_json(),
+            });
+            println!("{}", serde_json::to_string_pretty(&value)?);
+            return Ok(());
+        }
+        for name in &unsynced {
+            eprintln!(
+                "fob: '{name}' has not been synced yet; run `fob sync {name}` first for cached discovery results"
+            );
+        }
+        for (marker, id) in lines {
+            println!("{marker} {id}");
+        }
+        eprintln!(
+            "fob: dry run: {unchanged} unchanged, {added} added, {removed} removed, {changed} changed (no changes written)"
+        );
+        Ok(())
     }
 
     /// Discovers the profiles of integrations never synced. One that cannot

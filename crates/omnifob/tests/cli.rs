@@ -1437,6 +1437,148 @@ async fn an_integration_not_signed_in_is_mentioned_only_when_it_matters() {
     assert!(stderr.contains(note), "{stderr}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn config_check_validates_offline_and_sync_dry_run_previews_changes() {
+    let server = MockServer::start().await;
+    let fob = Fob::new("dry-run").with_server(&server);
+    let initial = format!(
+        "{}\n\
+         [integrations.acme.chained_rules.dev_ro]\n\
+         via_role = \"Admin\"\n\
+         role_name = \"ReadOnly\"\n\
+         accounts = [\"111111111111\"]\n\
+         \n\
+         [integrations.acme.chained_rules.prod_ro]\n\
+         via_role = \"Admin\"\n\
+         role_name = \"ReadOnly\"\n\
+         accounts = [\"222222222222\"]\n\
+         \n\
+         [integrations.tok]\n\
+         type = \"token\"\n\
+         preset = \"hetzner\"\n",
+        portal_config("acme")
+    );
+    fob.write_config(&initial);
+    fob.sign_in("acme");
+    mount_portal(
+        &server,
+        &[("111111111111", "Dev"), ("222222222222", "Prod")],
+    )
+    .await;
+    fob.ok(&["sync"]);
+    // Drop the mock server: every command below must stay strictly offline.
+    drop(server);
+
+    // Valid config passes `fob config check` (text and `--json`).
+    let (stdout, _) = fob.ok(&["config", "check"]);
+    assert!(stdout.contains("ok   "), "{stdout}");
+    assert!(stdout.contains("2 integrations"), "{stdout}");
+    let (stdout, _) = fob.ok(&["config", "check", "--json"]);
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["integrations"], 2, "{body}");
+
+    // Fold the two `chained_rules` into one, add a new rule, and drop `tok`.
+    let rewritten = format!(
+        "{}\n\
+         [integrations.acme.chained_rules.ro]\n\
+         via_role = \"Admin\"\n\
+         role_name = \"ReadOnly\"\n\
+         \n\
+         [integrations.acme.chained_rules.deploy]\n\
+         via_role = \"Admin\"\n\
+         role_name = \"Deploy\"\n\
+         accounts = [\"222222222222\"]\n",
+        portal_config("acme")
+    );
+    fob.write_config(&rewritten);
+    let cache_path = fob.root.join("state").join("omnifob").join("profiles.json");
+    let cache_before = std::fs::read_to_string(&cache_path).unwrap();
+
+    // `fob sync --dry-run` evaluates offline and marks unchanged, changed,
+    // added and removed profiles without writing `profiles.json`.
+    let (stdout, stderr) = fob.ok(&["sync", "--dry-run"]);
+    assert!(stdout.contains("  acme/dev/Admin\n"), "{stdout}");
+    assert!(stdout.contains("  acme/prod/Admin\n"), "{stdout}");
+    assert!(stdout.contains("~ acme/dev/ReadOnly\n"), "{stdout}");
+    assert!(stdout.contains("~ acme/prod/ReadOnly\n"), "{stdout}");
+    assert!(stdout.contains("+ acme/prod/Deploy\n"), "{stdout}");
+    assert!(stdout.contains("- tok/default/hetzner\n"), "{stdout}");
+    assert!(
+        stderr.contains("2 unchanged, 1 added, 1 removed, 2 changed"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&cache_path).unwrap(), cache_before);
+
+    // `--json` reports the proposed profiles and structured change list.
+    let (stdout, _) = fob.ok(&["sync", "--dry-run", "--json"]);
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(body["dry_run"], true, "{body}");
+    let changes = body["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 4, "{body}");
+    assert!(
+        changes
+            .iter()
+            .any(|c| c["status"] == "added" && c["id"] == "acme/prod/Deploy"),
+        "{body}"
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|c| c["status"] == "removed" && c["id"] == "tok/default/hetzner"),
+        "{body}"
+    );
+    assert!(
+        changes.iter().any(|c| {
+            c["status"] == "changed"
+                && c["id"] == "acme/dev/ReadOnly"
+                && c["before"]["label"] == "dev_ro"
+                && c["after"]["label"] == "ro"
+        }),
+        "{body}"
+    );
+    assert!(body["warnings"].is_array(), "{body}");
+
+    // Invalid config fails `fob config check` with the standard error shape.
+    let mut bad_ref = rewritten.clone();
+    bad_ref.push_str("\n[directories]\n\"~/work\" = \"missing/prod/Admin\"\n");
+    fob.write_config(&bad_ref);
+    let output = fob.run_as_agent(&["config", "check"]);
+    assert!(!output.status.success());
+    let err = error_line(&output);
+    assert_eq!(err["code"], "config_invalid", "{err}");
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap()
+            .contains("names integration 'missing'"),
+        "{err}"
+    );
+    let output = fob.run(&["config", "check", "--json"]);
+    assert!(!output.status.success());
+    let body: Value = serde_json::from_str(&texts(&output).0).unwrap();
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["code"], "config_invalid", "{body}");
+    assert!(
+        body["path"].as_str().unwrap().ends_with("config.toml"),
+        "{body}"
+    );
+
+    // Missing `--config` file also fails `fob config check --json`.
+    let missing = fob.root.join("no-such-config.toml");
+    let output = fob.run(&[
+        "--config",
+        missing.to_str().unwrap(),
+        "config",
+        "check",
+        "--json",
+    ]);
+    assert!(!output.status.success());
+    let body: Value = serde_json::from_str(&texts(&output).0).unwrap();
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["code"], "config_invalid", "{body}");
+}
+
 /// `fob sync` keeps what synced when another integration fails, reports
 /// every failure at the end, and `fob check` reports in config order.
 #[tokio::test(flavor = "multi_thread")]

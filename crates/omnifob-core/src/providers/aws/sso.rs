@@ -1032,6 +1032,43 @@ pub async fn discover(integration: &str, config: &AwsSsoConfig) -> Result<Vec<Pr
     Ok(profiles)
 }
 
+/// Re-evaluates `chained`, `chained_rules`, and `cross_partition` offline
+/// against the Identity Center roles in `cached`, without calling AWS.
+pub(crate) fn discover_offline(
+    integration: &str,
+    config: &AwsSsoConfig,
+    cached: &[Profile],
+) -> anyhow::Result<(Vec<Profile>, bool)> {
+    let mut profiles: Vec<Profile> = cached
+        .iter()
+        .filter_map(|p| match &p.target {
+            Target::Aws {
+                account_id,
+                account_name,
+                role_name,
+            } => Some(Profile::new(
+                integration,
+                account_name,
+                role_name,
+                Target::Aws {
+                    account_id: account_id.clone(),
+                    account_name: account_name.clone(),
+                    role_name: role_name.clone(),
+                },
+            )),
+            _ => None,
+        })
+        .collect();
+    if profiles.is_empty() && cached.is_empty() {
+        return Ok((Vec::new(), true));
+    }
+    profiles.sort_by(|a, b| a.id.cmp(&b.id));
+    disambiguate(&mut profiles);
+    add_configured(integration, config, &mut profiles)?;
+    profiles.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok((profiles, false))
+}
+
 /// The largest page `ListAccounts` and `ListAccountRoles` return.
 const MAX_PAGE: i32 = 100;
 
