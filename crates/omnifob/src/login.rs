@@ -900,7 +900,7 @@ impl App {
 }
 
 /// Whether `fob login --start` and `--wait` apply to `integration`.
-fn is_two_step(integration: &Integration) -> bool {
+pub(crate) fn is_two_step(integration: &Integration) -> bool {
     match integration {
         Integration::AwsSso(_) | Integration::Azure(_) => true,
         Integration::GitHub(c) => c.sign_in == GitHubSignIn::Oauth,

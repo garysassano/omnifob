@@ -42,7 +42,7 @@ When a sign-in lapses, the agent can ask you to run `fob login <integration>`, o
 
 ## Shorter credentials
 
-`max_ttl` applies to Cloudflare tokens, chained, cross-partition, IAM users' and console sign-ins' roles, IAM user sessions and Google service accounts, except where each new session asks for an MFA code (IAM user sessions with `mfa_serial`, `no_session` roles of such a user, and chained and console sign-ins' roles with `mfa_serial`), whose cached credentials agents get as they are. It also caps what `fob exec`'s endpoints and `--token-file` serve.
+`max_ttl` applies to Cloudflare tokens, chained, cross-partition, IAM users' and console sign-ins' roles, IAM user sessions and Google service accounts, except where each new session asks for an MFA code (IAM user sessions with `mfa_serial`, `no_session` roles of such a user, and chained and console sign-ins' roles with `mfa_serial`), whose cached credentials agents get as they are. It also caps what `fob exec`'s endpoints and `--token-file` serve. A `command` integration's credentials are handed out as its program returns them, since fob cannot ask the program for a shorter lifetime; set the program's own lifetime instead.
 
 AWS sessions whose length the provider sets (Identity Center roles, console sign-ins) are shortened instead with STS `GetScopedCredentials`, a copy of the session that ends sooner and keeps its identity, logged in CloudTrail as `fob exec` (or `fob exec (agent)` with `mark = true`); the role needs `sts:GetScopedCredentials`, and fob fails rather than hand out the full session when it is refused. Google accounts' and Azure tokens keep the provider's lifetime.
 
@@ -52,21 +52,21 @@ When fob fails under an agent, the last line of stderr is `fob-error: ` and JSON
 
 ```text
 fob: getting credentials for acme/dev/ReadOnly: not signed in to 'acme'; run `fob login acme`
-fob-error: {"code":"login_required","integration":"acme","message":"getting credentials for acme/dev/ReadOnly: not signed in to 'acme'; run `fob login acme`","run":"fob login acme"}
+fob-error: {"code":"login_required","integration":"acme","message":"getting credentials for acme/dev/ReadOnly: not signed in to 'acme'; run `fob login acme`","run":"fob login acme","start":"fob login acme --start --json","two_step":true,"wait":"fob login acme --wait"}
 ```
 
-| Code                    | Values                           | Meaning                                                                                                                        |
-| ----------------------- | -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| `login_required`        | `integration`, `run`             | The integration needs `fob login`.                                                                                             |
-| `profile_ambiguous`     | `candidates`, `matches`, `query` | Several profiles match, or under an agent the words were not a full id.                                                        |
-| `profile_not_found`     | `query`                          | No profile matches.                                                                                                            |
-| `not_open_to_agents`    | `profile`, `integration`         | `[agent] profiles` keeps the profile (or every role `fob discover aws` would search) from agents.                              |
-| `mfa_required`          | `profile`, `run`                 | A code from the MFA device is needed; `run` in a terminal asks for it.                                                         |
-| `vault_locked`          | `vault`                          | The encrypted vault has not been unlocked since boot.                                                                          |
-| `use_exec`              | `run`, `profile`                 | The command would print credentials or change the shell; run what `run` says (`fob exec`, or `fob console` without `--print`). |
-| `config_invalid`        | `path`                           | The config file does not load, cannot be read, or the file `--config` names does not exist.                                    |
-| `integration_not_found` | `integration`, `configured`      | No integration of that name.                                                                                                   |
-| `other`                 |                                  | Anything else; the message says what.                                                                                          |
+| Code                    | Values                                            | Meaning                                                                                                                             |
+| ----------------------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
+| `login_required`        | `integration`, `run`, `two_step`, `start`, `wait` | The integration needs `fob login`; with `two_step` true, an agent can run `start` and then `wait` (`fob login --start` / `--wait`). |
+| `profile_ambiguous`     | `candidates`, `matches`, `query`                  | Several profiles match, or under an agent the words were not a full id.                                                             |
+| `profile_not_found`     | `query`                                           | No profile matches.                                                                                                                 |
+| `not_open_to_agents`    | `profile`, `integration`, `account`               | `[agent] profiles` keeps the profile (or every role `fob discover aws` would search, or a GitHub account outside fob) from agents.  |
+| `mfa_required`          | `profile`, `run`                                  | A code from the MFA device is needed; `run` in a terminal asks for it.                                                              |
+| `vault_locked`          | `vault`                                           | The encrypted vault has not been unlocked since boot.                                                                               |
+| `use_exec`              | `run`, `profile`                                  | The command would print credentials or change the shell; run what `run` says (`fob exec`, or `fob console` without `--print`).      |
+| `config_invalid`        | `path`                                            | The config file does not load, cannot be read, or the file `--config` names does not exist.                                         |
+| `integration_not_found` | `integration`, `configured`                       | No integration of that name.                                                                                                        |
+| `other`                 |                                                   | Anything else; the message says what.                                                                                               |
 
 `fob check --json` and `fob status --check --json` give a failed check's `code` too. Codes keep their meaning across releases; new ones may be added.
 
