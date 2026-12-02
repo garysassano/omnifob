@@ -626,6 +626,10 @@
           "description": "Exported as the project; defaults to the one in the email.",
           "type": "string"
         },
+        "quota_project": {
+          "description": "Quota and billing project for this service account; defaults to the\nintegration's `quota_project`.",
+          "type": "string"
+        },
         "scopes": {
           "description": "OAuth scopes for the token; defaults to cloud-platform and\nuserinfo.email, as gcloud asks.",
           "items": {
@@ -880,6 +884,10 @@
                 "type": "string"
               },
               "type": "array"
+            },
+            "quota_project": {
+              "description": "Quota and billing project (`GOOGLE_CLOUD_QUOTA_PROJECT`,\n`CLOUDSDK_BILLING_QUOTA_PROJECT`, `x-goog-user-project`, and\n`quota_project_id` in ADC files).",
+              "type": "string"
             },
             "service_accounts": {
               "additionalProperties": {

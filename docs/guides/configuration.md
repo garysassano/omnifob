@@ -175,6 +175,7 @@ A Google account, signed in like `gcloud auth login` (with gcloud's OAuth client
 [integrations.google]
 type = "gcp"
 projects = ["my-proj"]         # optional: skip listing every project
+quota_project = "billing-proj" # optional: GOOGLE_CLOUD_QUOTA_PROJECT / x-goog-user-project
 
 [integrations.google.service_accounts.deploy]   # profile id: google/deploy/deploy
 email = "deploy@my-proj.iam.gserviceaccount.com" # needs Service Account Token Creator for you
