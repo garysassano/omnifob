@@ -202,6 +202,9 @@ pub(crate) enum Command {
         /// The integrations to discover; without them, every one
         #[arg(add = ArgValueCandidates::new(integration_candidates))]
         integrations: Vec<String>,
+        /// Print the synced integrations and any warnings as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// List profiles, optionally filtered
     #[command(visible_alias = "ls")]

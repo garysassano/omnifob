@@ -14,7 +14,7 @@ use omnifob_core::{Code, Coded, Error, Integration, Profile, Target, labels, pat
 use crate::{App, agent, interactive, profiles_file};
 
 impl App {
-    pub(crate) async fn sync(&mut self, names: &[String]) -> anyhow::Result<()> {
+    pub(crate) async fn sync(&mut self, names: &[String], json: bool) -> anyhow::Result<()> {
         let names: Vec<String> = if names.is_empty() {
             self.config.integrations.keys().cloned().collect()
         } else {
@@ -45,6 +45,7 @@ impl App {
                 .map(|(name, integration)| providers::discover(name, integration)),
         )
         .await;
+        let mut synced_summary: Vec<serde_json::Value> = Vec::new();
         let mut failures: Vec<(String, anyhow::Error)> = Vec::new();
         for ((name, integration), result) in integrations.iter().zip(discovered) {
             let result = match result {
@@ -61,7 +62,14 @@ impl App {
             };
             match result {
                 Ok(profiles) => {
-                    eprintln!("fob: {name}: {}", crate::profiles_count(profiles.len()));
+                    let count = profiles.len();
+                    if !json {
+                        eprintln!("fob: {name}: {}", crate::profiles_count(count));
+                    }
+                    synced_summary.push(serde_json::json!({
+                        "name": name,
+                        "profiles": count,
+                    }));
                     self.cache.integrations.insert(
                         name.clone(),
                         SyncedProfiles {
@@ -91,7 +99,16 @@ impl App {
             return Err(e.context(format!("syncing '{name}'")));
         }
         match failures.as_slice() {
-            [] => Ok(()),
+            [] => {
+                if json {
+                    let value = serde_json::json!({
+                        "integrations": synced_summary,
+                        "warnings": crate::logging::warnings_json(),
+                    });
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                Ok(())
+            }
             _ => {
                 for (name, e) in &failures {
                     eprintln!("fob: syncing '{name}': {e:#}");
@@ -144,10 +161,16 @@ impl App {
                         },
                     );
                 }
-                Err(Error::NeedsLogin { .. }) => skipped.0.push(format!(
-                    "skipping '{name}': not signed in (`fob login {name}`)"
-                )),
-                Err(e) => skipped.0.push(format!("skipping '{name}': {e:#}")),
+                Err(Error::NeedsLogin { .. }) => skipped.0.push(SkippedEntry {
+                    integration: name.clone(),
+                    message: format!("skipping '{name}': not signed in (`fob login {name}`)"),
+                    run: Some(format!("fob login {name}")),
+                }),
+                Err(e) => skipped.0.push(SkippedEntry {
+                    integration: name.clone(),
+                    message: format!("skipping '{name}': {e:#}"),
+                    run: None,
+                }),
             }
         }
         self.cache.save(&profiles_file()?)?;
@@ -220,7 +243,11 @@ impl App {
                     Ok(row)
                 })
                 .collect::<anyhow::Result<Vec<_>>>()?;
-            println!("{}", serde_json::to_string_pretty(&rows)?);
+            let value = serde_json::json!({
+                "profiles": rows,
+                "warnings": crate::logging::warnings_json(),
+            });
+            println!("{}", serde_json::to_string_pretty(&value)?);
             return Ok(());
         }
         // Plain ids for scripts (`fob list | fzf`); labels and notes for
@@ -661,16 +688,35 @@ fn is_production(env: &str) -> bool {
     env.eq_ignore_ascii_case("prod") || env.eq_ignore_ascii_case("production")
 }
 
-/// Integrations [`App::ensure_synced`] could not sync, as notes for the user.
+struct SkippedEntry {
+    integration: String,
+    message: String,
+    run: Option<String>,
+}
+
+/// Integrations [`App::ensure_synced`] could not sync, ready to warn about.
 #[derive(Default)]
 #[must_use]
-pub(crate) struct Skipped(Vec<String>);
+pub(crate) struct Skipped(Vec<SkippedEntry>);
 
 impl Skipped {
-    /// Prints the notes.
+    /// Emits each skipped integration as a warning.
     pub(crate) fn report(self) {
-        for note in self.0 {
-            eprintln!("fob: {note}");
+        for entry in self.0 {
+            if let Some(run) = entry.run {
+                tracing::warn!(
+                    integration = entry.integration.as_str(),
+                    run = run.as_str(),
+                    "{}",
+                    entry.message
+                );
+            } else {
+                tracing::warn!(
+                    integration = entry.integration.as_str(),
+                    "{}",
+                    entry.message
+                );
+            }
         }
     }
 }
