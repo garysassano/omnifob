@@ -497,8 +497,17 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             } else {
                 status::Output::Text
             };
+            // Several words that are each a full profile id check each of
+            // those profiles; otherwise the words search for one profile.
+            let ids: Vec<String> = if profile.len() > 1
+                && profile.iter().all(|w| app.cache.all().any(|p| &p.id == w))
+            {
+                profile.clone()
+            } else {
+                Vec::new()
+            };
             let words = query(&profile);
-            return app.check(by.pick(&words), &integration, output).await;
+            return app.check(by.pick(&words), &ids, &integration, output).await;
         }
         Command::Add {
             kind,

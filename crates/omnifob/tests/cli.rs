@@ -2448,6 +2448,23 @@ async fn status_and_check_print_json() {
     let checked: Value = serde_json::from_str(&texts(&output).0).unwrap();
     assert_eq!(checked[0]["profile"], "acme/prod/Admin");
     assert_eq!(checked[0]["ok"], false);
+
+    // Several full ids check each profile, in the order given, for an
+    // agent too; words that are not all full ids still search for one.
+    for run in [Fob::run, Fob::run_as_agent] {
+        let output = run(
+            &fob,
+            &["check", "acme/prod/Admin", "acme/dev/Admin", "--json"],
+        );
+        let checked: Value = serde_json::from_str(&texts(&output).0).unwrap();
+        assert_eq!(checked.as_array().unwrap().len(), 2, "{checked}");
+        assert_eq!(checked[0]["profile"], "acme/prod/Admin");
+        assert_eq!(checked[1]["profile"], "acme/dev/Admin");
+    }
+    let output = fob.run(&["check", "prod", "Admin", "--json"]);
+    let checked: Value = serde_json::from_str(&texts(&output).0).unwrap();
+    assert_eq!(checked.as_array().unwrap().len(), 1, "{checked}");
+    assert_eq!(checked[0]["profile"], "acme/prod/Admin");
 }
 
 /// `fob list` labels each profile's environment and access level, from
