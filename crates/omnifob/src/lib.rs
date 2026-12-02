@@ -509,15 +509,21 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             server,
             no_server,
             token_file,
+            scope_policy,
             command,
         } => {
-            let options = exec::ExecOptions {
-                server,
-                no_server,
-                token_file,
-            };
             let words = query(&profile);
             let result = async {
+                let scope_policy = scope_policy
+                    .as_deref()
+                    .map(|p| omnifob_core::config::load_aws_policy_file(p, "--scope-policy"))
+                    .transpose()?;
+                let options = exec::ExecOptions {
+                    server,
+                    no_server,
+                    token_file,
+                    scope_policy,
+                };
                 let pick = sync::Pick {
                     directory_default: true,
                     ..by.pick(&words)
@@ -536,7 +542,14 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 }
                 // With `--server` too, so a sign-in it needs happens now and
                 // the endpoint starts from cached credentials.
-                let creds = app.unaudited_credentials(&profile, !no_cache, ttl).await?;
+                let creds = app
+                    .unaudited_credentials(
+                        &profile,
+                        !no_cache,
+                        ttl,
+                        options.scope_policy.as_deref(),
+                    )
+                    .await?;
                 let (provision, via) = app.provision(&profile, &creds, ttl, options).await?;
                 // One audit entry, naming every way the command gets them;
                 // `--server` hands AWS credentials over by the endpoint alone.

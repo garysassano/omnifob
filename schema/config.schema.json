@@ -12,6 +12,31 @@
       ],
       "type": "string"
     },
+    "AgentAwsPolicy": {
+      "additionalProperties": false,
+      "description": "A per-profile AWS scope-down policy rule under `[[agent.aws_policies]]`.\nThe first matching entry wins.",
+      "properties": {
+        "policy": {
+          "description": "Inline IAM scope-down policy JSON passed to STS `GetScopedCredentials`\n(at most 2,048 characters compacted).",
+          "type": "string"
+        },
+        "policy_file": {
+          "description": "Path to an IAM scope-down policy JSON file (`~/` expanded).",
+          "type": "string"
+        },
+        "profiles": {
+          "description": "Profile id patterns this policy applies to (same syntax as\n`[agent] profiles`, e.g. `\"acme/prod/*\"`).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "profiles"
+      ],
+      "type": "object"
+    },
     "AgentConfig": {
       "additionalProperties": false,
       "description": "Limits on what a coding agent can get, under `[agent]`.",
@@ -20,6 +45,21 @@
           "default": false,
           "description": "Whether `fob exec` mints a Cloudflare token for each command an\nagent runs and deletes it when the command ends, as `--revoke` does.",
           "type": "boolean"
+        },
+        "aws_policies": {
+          "description": "Per-profile AWS scope-down policies; the first matching entry wins,\nfalling back to `aws_policy` / `aws_policy_file`.",
+          "items": {
+            "$ref": "#/definitions/AgentAwsPolicy"
+          },
+          "type": "array"
+        },
+        "aws_policy": {
+          "description": "Inline IAM scope-down policy JSON passed to STS `GetScopedCredentials`\nfor AWS profiles used by an agent (at most 2,048 characters compacted).\nMutually exclusive with `aws_policy_file`.",
+          "type": "string"
+        },
+        "aws_policy_file": {
+          "description": "Path to an IAM scope-down policy JSON file (`~/` expanded) passed to\nSTS `GetScopedCredentials` for AWS profiles used by an agent. Mutually\nexclusive with `aws_policy`.",
+          "type": "string"
         },
         "mark": {
           "default": false,

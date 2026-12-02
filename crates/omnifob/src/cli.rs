@@ -274,6 +274,10 @@ pub(crate) enum Command {
         /// (Google Cloud)
         #[arg(long)]
         token_file: bool,
+        /// Path to an IAM scope-down policy JSON file applied via STS
+        /// GetScopedCredentials (AWS; layered after any `[agent]` policy)
+        #[arg(long, value_name = "PATH")]
+        scope_policy: Option<String>,
         /// The command and its arguments, after `--`
         #[arg(last = true, required = true)]
         command: Vec<String>,

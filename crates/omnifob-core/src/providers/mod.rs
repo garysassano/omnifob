@@ -465,34 +465,80 @@ pub fn via_role(config: &Config, profile: &Profile) -> Option<(String, String)> 
     }
 }
 
-/// `creds` of an AWS profile shortened to end within `max`, for an agent
-/// under `[agent] max_ttl`: STS `GetScopedCredentials` makes a copy of the
-/// session that ends sooner. Credentials that end within `max` anyway, and
-/// those of profiles that are not AWS sessions (a program's, which may be
-/// an access key), are returned as they are. The copy is not cached.
-pub async fn scoped_for_agent(
+/// Scopes temporary AWS credentials with STS `GetScopedCredentials` —
+/// shortening them to end within `max_ttl` and/or intersecting them with one
+/// or more IAM scope-down `policies`. Multiple policies are applied in order
+/// (each call adds a narrowing layer and never removes an earlier one). The
+/// scoped copy is never cached.
+///
+/// When `policies` is empty, credentials that already end within `max_ttl`
+/// (and non-AWS or `command` profiles) are returned unchanged. When a policy
+/// is requested, non-AWS profiles and long-lived credentials without a session
+/// token fail rather than silently returning unscoped credentials.
+pub async fn scope_aws_credentials(
     config: &Config,
     profile: &Profile,
-    creds: Credentials,
-    max: jiff::SignedDuration,
+    mut creds: Credentials,
+    max_ttl: Option<jiff::SignedDuration>,
+    policies: &[&str],
     description: &str,
 ) -> Result<Credentials> {
-    let outlives = creds.expires_at.is_some_and(|at| {
-        Timestamp::now()
-            .saturating_add(max)
-            .is_ok_and(|limit| at > limit)
+    if !profile.target.is_aws() {
+        if policies.is_empty() {
+            return Ok(creds);
+        }
+        return Err(anyhow::anyhow!(
+            "scope-down policies apply only to AWS profiles; {} is not one",
+            profile.id
+        )
+        .into());
+    }
+    let shorten = max_ttl.filter(|max| {
+        creds.expires_at.is_some_and(|at| {
+            Timestamp::now()
+                .saturating_add(*max)
+                .is_ok_and(|limit| at > limit)
+        })
     });
-    if !outlives || !profile.target.is_aws() || matches!(profile.target, Target::Command { .. }) {
-        return Ok(creds);
+    if policies.is_empty() {
+        let Some(max) = shorten else {
+            return Ok(creds);
+        };
+        if matches!(profile.target, Target::Command { .. }) {
+            return Ok(creds);
+        }
+        let region = aws_sts_region(config, profile, &creds)?;
+        return Ok(
+            aws::sts::scoped_credentials(&creds, &region, Some(max), None, description).await?,
+        );
+    }
+    if !creds.env.contains_key("AWS_SESSION_TOKEN") {
+        return Err(anyhow::anyhow!(
+            "STS GetScopedCredentials requires temporary credentials (a session token); refusing \
+             to hand out unscoped credentials for {}",
+            profile.id
+        )
+        .into());
+    }
+    let region = aws_sts_region(config, profile, &creds)?;
+    for (i, policy) in policies.iter().enumerate() {
+        let duration = if i == 0 { shorten } else { None };
+        creds = aws::sts::scoped_credentials(&creds, &region, duration, Some(policy), description)
+            .await?;
+    }
+    Ok(creds)
+}
+
+fn aws_sts_region(config: &Config, profile: &Profile, creds: &Credentials) -> Result<String> {
+    if let Some(region) = crate::provision::aws_region(creds) {
+        return Ok(region.to_string());
     }
     let integration = config.integration(&profile.integration)?;
-    let region = match crate::provision::aws_region(&creds) {
-        Some(region) => region.to_string(),
-        None => aws_console_partition(&profile.integration, integration, &profile.target)?
+    Ok(
+        aws_console_partition(&profile.integration, integration, &profile.target)?
             .default_region()
             .to_string(),
-    };
-    Ok(aws::sts::scoped_credentials(&creds, &region, max, description).await?)
+    )
 }
 
 /// The `ttl` to ask for so credentials last at most `max`: `max` when the

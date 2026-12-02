@@ -5,6 +5,69 @@ use serde::Deserialize;
 
 use super::opt_duration;
 
+/// AWS STS `GetScopedCredentials` accepts a `Policy` of at most 2,048
+/// characters.
+pub const MAX_AWS_SCOPE_POLICY_BYTES: usize = 2_048;
+
+/// Parses and compacts an IAM scope-down policy JSON document, checking that
+/// it is a JSON object and fits within AWS's 2,048-character `Policy` limit.
+pub fn compact_aws_policy(raw: &str, label: &str) -> Result<String, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("{label}: not valid JSON: {e}"))?;
+    if !value.is_object() {
+        return Err(format!("{label}: IAM policy must be a JSON object"));
+    }
+    let compact =
+        serde_json::to_string(&value).map_err(|e| format!("{label}: serialising policy: {e}"))?;
+    if compact.len() > MAX_AWS_SCOPE_POLICY_BYTES {
+        return Err(format!(
+            "{label}: compacted policy is {} bytes, over STS GetScopedCredentials' {MAX_AWS_SCOPE_POLICY_BYTES}-byte limit",
+            compact.len()
+        ));
+    }
+    Ok(compact)
+}
+
+/// Reads an IAM scope-down policy file (`~/` expanded) and compacts it.
+pub fn load_aws_policy_file(path: &str, label: &str) -> anyhow::Result<String> {
+    let expanded = expand_tilde(path)?;
+    let raw = std::fs::read_to_string(&expanded)
+        .map_err(|e| anyhow::anyhow!("{label}: reading {}: {e}", expanded.display()))?;
+    compact_aws_policy(&raw, label).map_err(|e| anyhow::anyhow!("{e}"))
+}
+
+fn expand_tilde(path: &str) -> anyhow::Result<std::path::PathBuf> {
+    let rest = path
+        .strip_prefix("~/")
+        .or_else(|| cfg!(windows).then(|| path.strip_prefix("~\\")).flatten());
+    match rest {
+        Some(rest) => {
+            let home = std::env::home_dir()
+                .ok_or_else(|| anyhow::anyhow!("cannot expand '{path}': home directory unknown"))?;
+            Ok(home.join(rest))
+        }
+        None => Ok(std::path::PathBuf::from(path)),
+    }
+}
+
+/// A per-profile AWS scope-down policy rule under `[[agent.aws_policies]]`.
+/// The first matching entry wins.
+#[derive(Debug, Clone, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AgentAwsPolicy {
+    /// Profile id patterns this policy applies to (same syntax as
+    /// `[agent] profiles`, e.g. `"acme/prod/*"`).
+    pub profiles: Vec<String>,
+    /// Inline IAM scope-down policy JSON passed to STS `GetScopedCredentials`
+    /// (at most 2,048 characters compacted).
+    #[serde(default)]
+    pub policy: Option<String>,
+    /// Path to an IAM scope-down policy JSON file (`~/` expanded).
+    #[serde(default)]
+    pub policy_file: Option<String>,
+}
+
 /// Limits on what a coding agent can get, under `[agent]`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -36,6 +99,20 @@ pub struct AgentConfig {
     /// agent looks like the user in cloud audit trails unless opted in.
     #[serde(default)]
     pub mark: bool,
+    /// Inline IAM scope-down policy JSON passed to STS `GetScopedCredentials`
+    /// for AWS profiles used by an agent (at most 2,048 characters compacted).
+    /// Mutually exclusive with `aws_policy_file`.
+    #[serde(default)]
+    pub aws_policy: Option<String>,
+    /// Path to an IAM scope-down policy JSON file (`~/` expanded) passed to
+    /// STS `GetScopedCredentials` for AWS profiles used by an agent. Mutually
+    /// exclusive with `aws_policy`.
+    #[serde(default)]
+    pub aws_policy_file: Option<String>,
+    /// Per-profile AWS scope-down policies; the first matching entry wins,
+    /// falling back to `aws_policy` / `aws_policy_file`.
+    #[serde(default)]
+    pub aws_policies: Vec<AgentAwsPolicy>,
 }
 
 impl AgentConfig {
@@ -44,6 +121,38 @@ impl AgentConfig {
         self.profiles
             .as_ref()
             .is_none_or(|patterns| patterns.iter().any(|p| matches_pattern(p, profile_id)))
+    }
+
+    /// The compacted IAM scope-down policy JSON that applies to `profile_id`
+    /// under `[agent]`, if any: the first matching `[[agent.aws_policies]]`
+    /// rule, else `[agent] aws_policy` / `aws_policy_file`.
+    pub fn aws_policy_for(&self, profile_id: &str) -> anyhow::Result<Option<String>> {
+        for (i, rule) in self.aws_policies.iter().enumerate() {
+            if rule.profiles.iter().any(|p| matches_pattern(p, profile_id)) {
+                let label = format!("agent.aws_policies[{i}]");
+                if let Some(raw) = &rule.policy {
+                    return Ok(Some(
+                        compact_aws_policy(raw, &format!("{label}.policy"))
+                            .map_err(|e| anyhow::anyhow!("{e}"))?,
+                    ));
+                }
+                if let Some(path) = &rule.policy_file {
+                    return Ok(Some(load_aws_policy_file(
+                        path,
+                        &format!("{label}.policy_file"),
+                    )?));
+                }
+            }
+        }
+        if let Some(raw) = &self.aws_policy {
+            return Ok(Some(
+                compact_aws_policy(raw, "agent.aws_policy").map_err(|e| anyhow::anyhow!("{e}"))?,
+            ));
+        }
+        if let Some(path) = &self.aws_policy_file {
+            return Ok(Some(load_aws_policy_file(path, "agent.aws_policy_file")?));
+        }
+        Ok(None)
     }
 
     pub(super) fn validate(&self) -> Result<(), String> {
@@ -59,6 +168,48 @@ impl AgentConfig {
                 return Err(format!(
                     "profiles: '{pattern}' has an empty segment; write a profile id such as \"acme/dev/*\""
                 ));
+            }
+        }
+        if self.aws_policy.is_some() && self.aws_policy_file.is_some() {
+            return Err("set either aws_policy or aws_policy_file, not both".to_string());
+        }
+        if let Some(raw) = &self.aws_policy {
+            compact_aws_policy(raw, "aws_policy")?;
+        }
+        if let Some(path) = &self.aws_policy_file
+            && path.trim().is_empty()
+        {
+            return Err("aws_policy_file must not be empty".to_string());
+        }
+        for (i, rule) in self.aws_policies.iter().enumerate() {
+            let label = format!("aws_policies[{i}]");
+            if rule.profiles.is_empty() {
+                return Err(format!("{label}.profiles must list at least one pattern"));
+            }
+            for pattern in &rule.profiles {
+                if pattern.is_empty() || pattern.split('/').any(str::is_empty) {
+                    return Err(format!(
+                        "{label}.profiles: '{pattern}' has an empty segment; write a profile id such as \"acme/prod/*\""
+                    ));
+                }
+            }
+            match (&rule.policy, &rule.policy_file) {
+                (Some(_), Some(_)) => {
+                    return Err(format!(
+                        "{label}: set either policy or policy_file, not both"
+                    ));
+                }
+                (None, None) => {
+                    return Err(format!("{label}: set either policy or policy_file"));
+                }
+                (Some(raw), None) => {
+                    compact_aws_policy(raw, &format!("{label}.policy"))?;
+                }
+                (None, Some(path)) => {
+                    if path.trim().is_empty() {
+                        return Err(format!("{label}.policy_file must not be empty"));
+                    }
+                }
             }
         }
         Ok(())
@@ -199,5 +350,35 @@ mod tests {
             .to_string();
         assert!(error.contains("empty segment"), "{error}");
         assert!(Config::parse("[agent]\nother = 1\n").is_err());
+    }
+
+    #[test]
+    fn agent_aws_policies_are_validated_and_matched_in_order() {
+        let p_prod = r#"{ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": "s3:Get*", "Resource": "*" }] }"#;
+        let p_default = r#"{ "Version": "2012-10-17", "Statement": [{ "Effect": "Allow", "Action": "*", "Resource": "*" }] }"#;
+        let config = Config::parse(&format!(
+            r#"
+            [agent]
+            aws_policy = '''{p_default}'''
+
+            [[agent.aws_policies]]
+            profiles = ["acme/prod/*"]
+            policy = '''{p_prod}'''
+            "#
+        ))
+        .unwrap();
+        assert_eq!(
+            config.agent.aws_policy_for("acme/prod/Admin").unwrap(),
+            Some(compact_aws_policy(p_prod, "test").unwrap())
+        );
+        assert_eq!(
+            config.agent.aws_policy_for("acme/dev/Admin").unwrap(),
+            Some(compact_aws_policy(p_default, "test").unwrap())
+        );
+        assert!(Config::parse("[agent]\naws_policy = '{}'\naws_policy_file = 'p.json'\n").is_err());
+        assert!(Config::parse("[agent]\naws_policy = 'not-json'\n").is_err());
+        assert!(Config::parse("[agent]\naws_policy = '[]'\n").is_err());
+        let huge = format!(r#"{{"Statement":"{}"}}"#, "x".repeat(2050));
+        assert!(compact_aws_policy(&huge, "aws_policy").is_err());
     }
 }

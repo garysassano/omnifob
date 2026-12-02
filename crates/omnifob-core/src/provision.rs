@@ -162,24 +162,33 @@ impl Served {
         profile: &Profile,
         ttl: Option<SignedDuration>,
         agent_max: Option<SignedDuration>,
+        scope_policies: &[String],
     ) -> crate::Result<Credentials> {
         let mut held = self.0.lock().await;
         if let Some(creds) = held.as_ref().filter(|c| still_served(c, Timestamp::now())) {
             return Ok(creds.clone());
         }
         let creds = served_credentials(config, profile, ttl).await?;
-        // Under `[agent] max_ttl`, the SDKs' refreshes stay as short as the
-        // variables' credentials.
-        let creds = match agent_max {
-            Some(max) => {
-                let description = if crate::Context::current().mark_agent() {
-                    "fob exec endpoint (agent)"
-                } else {
-                    "fob exec endpoint"
-                };
-                providers::scoped_for_agent(config, profile, creds, max, description).await?
-            }
-            None => creds,
+        // Under `[agent] max_ttl` or scope-down policies, the SDKs' refreshes
+        // stay as short and restricted as the initial credentials.
+        let creds = if agent_max.is_some() || !scope_policies.is_empty() {
+            let description = if crate::Context::current().mark_agent() {
+                "fob exec endpoint (agent)"
+            } else {
+                "fob exec endpoint"
+            };
+            let policy_refs: Vec<&str> = scope_policies.iter().map(String::as_str).collect();
+            providers::scope_aws_credentials(
+                config,
+                profile,
+                creds,
+                agent_max,
+                &policy_refs,
+                description,
+            )
+            .await?
+        } else {
+            creds
         };
         *held = Some(creds.clone());
         Ok(creds)
@@ -253,22 +262,32 @@ pub async fn aws_container_endpoint(
     profile: Profile,
     ttl: Option<SignedDuration>,
     agent_max: Option<SignedDuration>,
+    scope_policies: Vec<String>,
 ) -> anyhow::Result<Provision> {
     let listener = serve::bind().await?;
     let port = listener.local_addr()?.port();
     let secret = serve::secret()?;
-    let state = Arc::new((config, profile, secret.clone(), Served::default()));
+    let state = Arc::new((
+        config,
+        profile,
+        secret.clone(),
+        scope_policies,
+        Served::default(),
+    ));
     let handler = move |request: Request| {
         let state = state.clone();
         async move {
-            let (config, profile, secret, served) = &*state;
+            let (config, profile, secret, scope_policies, served) = &*state;
             if !serve::secret_matches(request.header("authorization"), secret) {
                 return Response::error(401, "message", "wrong or missing authorization token");
             }
             if request.method != "GET" || request.path != "/" {
                 return Response::error(404, "message", "GET / only");
             }
-            let creds = match served.get(config, profile, ttl, agent_max).await {
+            let creds = match served
+                .get(config, profile, ttl, agent_max, scope_policies)
+                .await
+            {
                 Ok(creds) => creds,
                 Err(e) => return Response::error(500, "message", failure(&e)),
             };
@@ -507,7 +526,7 @@ pub async fn gcp_adc_endpoint(
             {
                 return error(400, "invalid_grant", "wrong grant or refresh token".into());
             }
-            let creds = match served.get(config, profile, ttl, None).await {
+            let creds = match served.get(config, profile, ttl, None, &[]).await {
                 Ok(creds) => creds,
                 Err(e) => return error(400, "invalid_grant", failure(&e)),
             };
