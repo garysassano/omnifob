@@ -109,6 +109,9 @@ fn rename_references(doc: &mut toml_edit::DocumentMut, old: &str, new: &str) -> 
     ) {
         references.push("[agent] profiles".to_string());
     }
+    for i in rewrite_table_array(doc.get_mut("agent").and_then(|a| a.get_mut("aws_policies"))) {
+        references.push(format!("agent.aws_policies[{i}].profiles"));
+    }
     if let Some(dirs) = doc
         .get_mut("directories")
         .and_then(|d| d.as_table_like_mut())

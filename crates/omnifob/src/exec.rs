@@ -41,7 +41,7 @@ pub(crate) fn expiry_note(creds: &Credentials) -> String {
 }
 
 /// What `fob exec` hands the command besides variables.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct ExecOptions {
     /// An AWS container credentials endpoint (`--server`).
     pub(crate) server: bool,
@@ -49,6 +49,8 @@ pub(crate) struct ExecOptions {
     pub(crate) no_server: bool,
     /// gcloud's token in a file (`--token-file`).
     pub(crate) token_file: bool,
+    /// Compacted IAM scope-down policy JSON from `--scope-policy` (AWS).
+    pub(crate) scope_policy: Option<String>,
 }
 
 impl ExecOptions {
@@ -58,6 +60,12 @@ impl ExecOptions {
         if self.server && !profile.target.is_aws() {
             bail!(
                 "--server serves AWS credentials; {} is not an AWS profile",
+                profile.id
+            );
+        }
+        if self.scope_policy.is_some() && !profile.target.is_aws() {
+            bail!(
+                "--scope-policy applies to AWS credentials; {} is not an AWS profile",
                 profile.id
             );
         }
@@ -96,6 +104,27 @@ impl App {
         }
     }
 
+    /// The compacted IAM scope-down policies to apply to an AWS profile: the
+    /// `[agent]` policy (when running under an agent) followed by any explicit
+    /// `--scope-policy`, so an agent can only narrow its policy further.
+    pub(crate) fn aws_scope_policies(
+        &self,
+        profile: &Profile,
+        extra: Option<&str>,
+    ) -> anyhow::Result<Vec<String>> {
+        let mut policies = Vec::new();
+        if crate::agent::active()
+            && profile.target.is_aws()
+            && let Some(policy) = self.config.agent.aws_policy_for(&profile.id)?
+        {
+            policies.push(policy);
+        }
+        if let Some(policy) = extra {
+            policies.push(policy.to_string());
+        }
+        Ok(policies)
+    }
+
     /// Gets a profile's credentials for a command, which hands them over
     /// `via` (for the audit log).
     pub(crate) async fn credentials(
@@ -105,7 +134,9 @@ impl App {
         ttl: Option<jiff::SignedDuration>,
         via: &str,
     ) -> anyhow::Result<Credentials> {
-        let creds = self.unaudited_credentials(profile, use_cache, ttl).await?;
+        let creds = self
+            .unaudited_credentials(profile, use_cache, ttl, None)
+            .await?;
         self.audit(profile, via, creds.expires_at, creds.token_id.as_deref());
         Ok(creds)
     }
@@ -117,27 +148,38 @@ impl App {
         profile: &Profile,
         use_cache: bool,
         ttl: Option<jiff::SignedDuration>,
+        extra_scope_policy: Option<&str>,
     ) -> anyhow::Result<Credentials> {
         let ttl = self.agent_ttl(profile, ttl);
+        let policies = self.aws_scope_policies(profile, extra_scope_policy)?;
         let creds = self
             .with_login(|| providers::credentials(&self.config, profile, use_cache, ttl))
             .await
             .with_context(|| format!("getting credentials for {}", profile.id))?;
         // An AWS session the provider sets the length of (an Identity Center
-        // role's, a console sign-in's) is shortened for an agent instead.
+        // role's, a console sign-in's) is shortened for an agent, and any
+        // configured or CLI scope-down policy is applied via GetScopedCredentials.
         // `fob console` signs in with them, which needs the session itself.
-        let creds = match self.agent_max_ttl() {
-            Some(max) if self.command != "console" => {
-                let description = if self.config.agent.mark {
-                    format!("fob {} (agent)", self.command)
-                } else {
-                    format!("fob {}", self.command)
-                };
-                providers::scoped_for_agent(&self.config, profile, creds, max, &description)
-                    .await
-                    .with_context(|| format!("getting credentials for {}", profile.id))?
-            }
-            _ => creds,
+        let max_ttl = self.agent_max_ttl();
+        let creds = if self.command != "console" && (max_ttl.is_some() || !policies.is_empty()) {
+            let description = if crate::agent::active() && self.config.agent.mark {
+                format!("fob {} (agent)", self.command)
+            } else {
+                format!("fob {}", self.command)
+            };
+            let policy_refs: Vec<&str> = policies.iter().map(String::as_str).collect();
+            providers::scope_aws_credentials(
+                &self.config,
+                profile,
+                creds,
+                max_ttl,
+                &policy_refs,
+                &description,
+            )
+            .await
+            .with_context(|| format!("getting credentials for {}", profile.id))?
+        } else {
+            creds
         };
         if use_cache && ttl.is_none() && creds.wants_renewal(Timestamp::now()) {
             spawn_renewal(&self.config, profile);
@@ -191,12 +233,15 @@ impl App {
         // The agent's cap, as for the variables.
         let ttl = self.agent_ttl(profile, ttl);
         if options.server {
+            let scope_policies =
+                self.aws_scope_policies(profile, options.scope_policy.as_deref())?;
             provision.merge(
                 provision::aws_container_endpoint(
                     self.config.clone(),
                     profile.clone(),
                     ttl,
                     self.agent_max_ttl(),
+                    scope_policies,
                 )
                 .await?,
             );

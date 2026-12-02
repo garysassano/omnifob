@@ -2712,10 +2712,17 @@ async fn agents_get_a_shorter_copy_of_a_long_session() {
         .await;
     use omnifob_core::{Credentials, Profile, Target, providers};
     use wiremock::matchers::header_regex;
-    let err = providers::scoped_for_agent(&config, &profile, long.clone(), max, "fob exec (agent)")
-        .await
-        .unwrap_err()
-        .to_string();
+    let err = providers::scope_aws_credentials(
+        &config,
+        &profile,
+        long.clone(),
+        Some(max),
+        &[],
+        "fob exec (agent)",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
     assert!(err.contains("sts:GetScopedCredentials"), "{err}");
     drop(refused);
     Mock::given(method("POST"))
@@ -2728,21 +2735,98 @@ async fn agents_get_a_shorter_copy_of_a_long_session() {
         .expect(1)
         .mount(&server)
         .await;
-    let scoped =
-        providers::scoped_for_agent(&config, &profile, long.clone(), max, "fob exec (agent)")
-            .await
-            .unwrap();
+    let scoped = providers::scope_aws_credentials(
+        &config,
+        &profile,
+        long.clone(),
+        Some(max),
+        &[],
+        "fob exec (agent)",
+    )
+    .await
+    .unwrap();
     assert_eq!(scoped.env["AWS_ACCESS_KEY_ID"], "ASIASCOPED");
     assert_eq!(scoped.env["AWS_REGION"], "eu-west-1");
-    // Credentials that end within the cap are left alone.
+    // Credentials that end within the cap are left alone when no policy is requested.
     let short = Credentials {
         expires_at: Some(jiff::Timestamp::now() + jiff::SignedDuration::from_mins(10)),
-        ..long
+        ..long.clone()
     };
-    let same = providers::scoped_for_agent(&config, &profile, short.clone(), max, "x")
-        .await
-        .unwrap();
+    let same =
+        providers::scope_aws_credentials(&config, &profile, short.clone(), Some(max), &[], "x")
+            .await
+            .unwrap();
     assert_eq!(same.env["AWS_ACCESS_KEY_ID"], "ASIALONG");
+
+    // Scope-down policy applies even when credentials already fit within max_ttl,
+    // and multiple policies layer sequentially.
+    let policy_a =
+        r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#;
+    let policy_b = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:Get*","Resource":"*"}]}"#;
+    let _m1 = Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetScopedCredentials"))
+        .and(body_string_contains("Policy="))
+        .and(header_regex("authorization", "Credential=ASIALONG/"))
+        .respond_with(sts_credentials("GetScopedCredentials", "ASIAPOLICY1"))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let _m2 = Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetScopedCredentials"))
+        .and(body_string_contains("Policy="))
+        .and(header_regex("authorization", "Credential=ASIAPOLICY1/"))
+        .respond_with(sts_credentials("GetScopedCredentials", "ASIAPOLICY2"))
+        .expect(1)
+        .mount_as_scoped(&server)
+        .await;
+    let layered = providers::scope_aws_credentials(
+        &config,
+        &profile,
+        short.clone(),
+        Some(max),
+        &[policy_a, policy_b],
+        "fob exec",
+    )
+    .await
+    .unwrap();
+    assert_eq!(layered.env["AWS_ACCESS_KEY_ID"], "ASIAPOLICY2");
+
+    // PackedPolicyTooLarge and MalformedPolicyDocument get clear messages.
+    drop(_m1);
+    drop(_m2);
+    let _packed = Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetScopedCredentials"))
+        .respond_with(sts_error(400, "PackedPolicyTooLarge"))
+        .mount_as_scoped(&server)
+        .await;
+    let err = providers::scope_aws_credentials(
+        &config,
+        &profile,
+        long.clone(),
+        None,
+        &[policy_a],
+        "fob exec",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("packed policy is too large"), "{err}");
+    drop(_packed);
+    let _malformed = Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetScopedCredentials"))
+        .respond_with(sts_error(400, "MalformedPolicyDocument"))
+        .mount_as_scoped(&server)
+        .await;
+    let err =
+        providers::scope_aws_credentials(&config, &profile, long, None, &[policy_a], "fob exec")
+            .await
+            .unwrap_err()
+            .to_string();
+    assert!(err.contains("malformed"), "{err}");
 }
 
 /// The portal's account and role lists are followed through `nextToken`.

@@ -169,20 +169,23 @@ pub(crate) async fn assume_role(
     )
 }
 
-/// A copy of temporary credentials that ends after `duration` (STS
-/// `GetScopedCredentials`): the same principal and session, so CloudTrail
-/// and policies see the caller they always did, with `description` logged.
-/// Fails rather than handing out the unscoped credentials, naming the
-/// permission the call needs when STS refuses it.
+/// A scoped-down copy of temporary credentials (STS `GetScopedCredentials`):
+/// the same principal and session, so CloudTrail and policies see the caller
+/// they always did, with optional `duration` and/or IAM scope-down `policy`
+/// and `description` logged. Fails rather than handing out unscoped
+/// credentials, naming `sts:GetScopedCredentials` when STS refuses it.
 pub(crate) async fn scoped_credentials(
     creds: &Credentials,
     sts_region: &str,
-    duration: SignedDuration,
+    duration: Option<SignedDuration>,
+    policy: Option<&str>,
     description: &str,
 ) -> anyhow::Result<Credentials> {
+    let duration_seconds = duration.map(whole_seconds).transpose()?;
     let scoped = sts_client(creds, sts_region)?
         .get_scoped_credentials()
-        .duration_seconds(whole_seconds(duration)?)
+        .set_duration_seconds(duration_seconds)
+        .set_policy(policy.map(str::to_string))
         .scoped_session_description(description)
         .send()
         .await
@@ -190,11 +193,18 @@ pub(crate) async fn scoped_credentials(
             let detail = aws_sdk_sts::error::DisplayErrorContext(&e).to_string();
             match sts_code(e.code()) {
                 Some("AccessDenied") => anyhow!(
-                    "shortening the credentials to `[agent] max_ttl` needs \
-                     sts:GetScopedCredentials, which the role may not call; allow it, or unset \
-                     max_ttl ({detail})"
+                    "scoping the credentials needs sts:GetScopedCredentials, which the role may \
+                     not call; allow it, or remove the scope policy / `[agent] max_ttl` ({detail})"
                 ),
-                _ => anyhow!("shortening the credentials with GetScopedCredentials: {detail}"),
+                Some("PackedPolicyTooLarge") => anyhow!(
+                    "STS refused the scope-down policy because the packed policy is too large \
+                     (shortening statement names or splitting fewer actions may fit) ({detail})"
+                ),
+                Some("MalformedPolicyDocument") => anyhow!(
+                    "STS rejected the scope-down policy as malformed: check the IAM policy JSON \
+                     ({detail})"
+                ),
+                _ => anyhow!("scoping the credentials with GetScopedCredentials: {detail}"),
             }
         })?;
     let region = creds.env.get("AWS_REGION").map(String::as_str);

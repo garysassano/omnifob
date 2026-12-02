@@ -657,3 +657,7 @@ Since August 2026 an OAuth app can give eight-hour user tokens with rotating six
 ## 2026-12-02: Dependabot alerts without automated PRs
 
 Weekly Dependabot version-update PRs for Cargo and GitHub Actions ran the full Linux, macOS and Windows CI matrix and piled up rebases for little gain. `.github/dependabot.yml` is removed and Dependabot security updates stay off, while Dependabot vulnerability alerts stay on alongside `cargo deny --locked check`. Dependencies and Actions are updated deliberately before releases or when an alert fires.
+
+## 2026-12-02: AWS scope-down policies through STS `GetScopedCredentials`
+
+`[agent] max_ttl` already used STS `GetScopedCredentials` to shorten provider-set AWS sessions. Scope-down policies use the same call: `[agent] aws_policy` (inline JSON) or `aws_policy_file` (path, `~/` expanded) sets a default for agents, and `[[agent.aws_policies]]` sets per-profile overrides matched in order like `[[labels]]`. Policies are compacted to JSON before sending so readable files stay within AWS's 2,048-character limit, and apply to both environment variables and the `fob exec --server` loopback endpoint. `fob exec --scope-policy <path>` lets humans narrow any single command and, under an agent, stacks as a second `GetScopedCredentials` layer after the configured `[agent]` policy so an agent can only narrow permissions further, never widen them. Missing `sts:GetScopedCredentials` permissions or non-temporary credentials fail loudly rather than falling back to unscoped credentials.

@@ -12,6 +12,12 @@ fob is built to be used by coding agents as much as by people. Agents run each c
    profiles = ["acme/dev/*", "*/*/ReadOnly"]   # only these; `*` matches within one segment
    max_ttl = "15m"                             # at most this long (not cached)
    auto_revoke = true                          # `fob exec` on a Cloudflare profile acts as `--revoke`
+   aws_policy_file = "~/.config/omnifob/agent-readonly.json"  # optional STS GetScopedCredentials policy
+
+   # Optional per-profile AWS scope-down policies (first match wins, falling back to aws_policy / aws_policy_file):
+   # [[agent.aws_policies]]
+   # profiles = ["acme/prod/*"]
+   # policy = '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"},{"Effect":"Deny","Action":["iam:*","organizations:*"],"Resource":"*"}]}'
 
    [audit]
    enabled = true                              # one JSON line per credential handed out
@@ -44,7 +50,7 @@ When a sign-in lapses, the agent can ask you to run `fob login <integration>`, o
 
 `max_ttl` applies to Cloudflare tokens, chained, cross-partition, IAM users' and console sign-ins' roles, IAM user sessions and Google service accounts, except where each new session asks for an MFA code (IAM user sessions with `mfa_serial`, `no_session` roles of such a user, and chained and console sign-ins' roles with `mfa_serial`), whose cached credentials agents get as they are. It also caps what `fob exec`'s endpoints and `--token-file` serve. A `command` integration's credentials are handed out as its program returns them, since fob cannot ask the program for a shorter lifetime; set the program's own lifetime instead.
 
-AWS sessions whose length the provider sets (Identity Center roles, console sign-ins) are shortened instead with STS `GetScopedCredentials`, a copy of the session that ends sooner and keeps its identity, logged in CloudTrail as `fob exec` (or `fob exec (agent)` with `mark = true`); the role needs `sts:GetScopedCredentials`, and fob fails rather than hand out the full session when it is refused. Google accounts' and Azure tokens keep the provider's lifetime.
+AWS sessions whose length the provider sets (Identity Center roles, console sign-ins) are shortened instead with STS `GetScopedCredentials`, a copy of the session that ends sooner and keeps its identity, logged in CloudTrail as `fob exec` (or `fob exec (agent)` with `mark = true`); the role needs `sts:GetScopedCredentials`, and fob fails rather than hand out the full session when it is refused. `[agent] aws_policy`, `[agent] aws_policy_file`, and per-profile `[[agent.aws_policies]]` (first match wins) attach an IAM scope-down policy (up to 2,048 bytes compacted) to the same `GetScopedCredentials` call, covering both environment variables and `fob exec --server`. People (and agents wanting an extra narrowing layer) can also pass `fob exec --scope-policy <path>`, which layers on top of any `[agent]` policy. Google accounts' and Azure tokens keep the provider's lifetime.
 
 ## Error codes
 
