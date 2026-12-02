@@ -598,3 +598,258 @@ async fn an_agent_session_reaches_entra_id_only_when_opted_in() {
     assert_eq!(token, "aks-1");
     assert!(azure::resource_token("work", HOME, "a b").await.is_err());
 }
+
+/// A device code whose polls are answered with `answers`, in turn.
+async fn device_code_answered(
+    server: &MockServer,
+    expires_in: u64,
+    answers: Vec<ResponseTemplate>,
+) {
+    Mock::given(method("POST"))
+        .and(path("/organizations/oauth2/v2.0/devicecode"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "dev-1",
+            "user_code": "ABCD-EFGH",
+            "verification_uri": "https://microsoft.com/devicelogin",
+            "expires_in": expires_in,
+            "interval": 0,
+        })))
+        .mount(server)
+        .await;
+    let answers = std::sync::Mutex::new(answers.into_iter());
+    Mock::given(method("POST"))
+        .and(path("/organizations/oauth2/v2.0/token"))
+        .and(body_string_contains("device_code=dev-1"))
+        .respond_with(move |_: &wiremock::Request| {
+            answers
+                .lock()
+                .unwrap()
+                .next()
+                .unwrap_or_else(|| ResponseTemplate::new(500))
+        })
+        .mount(server)
+        .await;
+}
+
+fn refused(error: &str) -> ResponseTemplate {
+    ResponseTemplate::new(400).set_body_json(json!({
+        "error": error,
+        "error_description": format!("AADSTS: {error}"),
+    }))
+}
+
+/// Polling waits through `authorization_pending`, stops
+/// at any other refusal with Entra ID's reason, and gives up once the code
+/// has expired.
+#[tokio::test]
+async fn device_code_polling_follows_entra_id() {
+    let (_guard, server) = setup().await;
+    device_code_answered(
+        &server,
+        600,
+        vec![
+            refused("authorization_pending"),
+            tokens("home-1", "refresh-1"),
+        ],
+    )
+    .await;
+    let user = azure::login("work", &azure_config(""), false, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(user, "me@contoso.com");
+
+    let (_guard, server) = setup().await;
+    device_code_answered(&server, 600, vec![refused("authorization_declined")]).await;
+    let err = azure::login("work", &azure_config(""), false, |_| {})
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("Entra ID refused the sign-in") && err.contains("authorization_declined"),
+        "{err}"
+    );
+    assert!(!azure::is_signed_in("work").unwrap());
+
+    let (_guard, server) = setup().await;
+    device_code_answered(&server, 0, vec![refused("authorization_pending")]).await;
+    let err = azure::login("work", &azure_config(""), false, |_| {})
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not approved in time"), "{err}");
+}
+
+/// `/tenants` is followed through its `nextLink` pages, as subscriptions
+/// are.
+#[tokio::test]
+async fn discovery_follows_the_tenant_list_across_pages() {
+    let (_guard, server) = setup().await;
+    device_login(&server).await;
+    Mock::given(method("POST"))
+        .and(path(format!("/{HOME}/oauth2/v2.0/token")))
+        .respond_with(tokens("home-2", "refresh-2"))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/{GUEST}/oauth2/v2.0/token")))
+        .respond_with(tokens("guest-1", "refresh-3"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tenants"))
+        .and(query_param("$skiptoken", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [{ "tenantId": GUEST }],
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tenants"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [{ "tenantId": HOME }],
+            "nextLink": format!("{}/tenants?api-version=2022-12-01&$skiptoken=2", server.uri()),
+        })))
+        .mount(&server)
+        .await;
+    for (token, id, name) in [("home-2", "sub-a", "Prod"), ("guest-1", "sub-c", "Partner")] {
+        Mock::given(method("GET"))
+            .and(path("/subscriptions"))
+            .and(header("authorization", format!("Bearer {token}").as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "value": [{ "subscriptionId": id, "displayName": name }],
+            })))
+            .mount(&server)
+            .await;
+    }
+    let profiles = azure::discover("work", &azure_config("")).await.unwrap();
+    let ids: Vec<_> = profiles.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(ids, ["work/prod/user", "work/partner/user"]);
+}
+
+/// A profile's check reads its subscription with its token, and reports
+/// a refusal.
+#[tokio::test]
+async fn a_profile_check_reads_its_subscription() {
+    let (_guard, server) = setup().await;
+    Mock::given(method("GET"))
+        .and(path("/subscriptions/sub-a"))
+        .and(header("authorization", "Bearer arm-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "subscriptionId": "sub-a", "displayName": "Prod", "state": "Enabled",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/subscriptions/sub-b"))
+        .respond_with(ResponseTemplate::new(403))
+        .mount(&server)
+        .await;
+    let creds = |sub: &str| omnifob_core::Credentials {
+        env: [
+            ("AZURE_ACCESS_TOKEN", "arm-1"),
+            ("AZURE_SUBSCRIPTION_ID", sub),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect(),
+        ..Default::default()
+    };
+    let said = azure::check_subscription(&creds("sub-a")).await.unwrap();
+    assert_eq!(said, "reads subscription Prod");
+    let err = azure::check_subscription(&creds("sub-b"))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("403"), "{err}");
+    let err = azure::check_subscription(&omnifob_core::Credentials::default())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("no token"), "{err}");
+}
+
+/// The managed identity endpoint turns each form of `resource` into the
+/// scope the Azure CLI would ask for, and refuses every way of naming a
+/// user-assigned identity.
+#[tokio::test]
+async fn the_managed_identity_endpoint_takes_every_resource_form() {
+    let (_guard, server) = setup().await;
+    device_login(&server).await;
+    for (scope, token) in [
+        // A URI, with and without the trailing slash (kept, as az keeps it).
+        ("scope=https%3A%2F%2Fvault.azure.net%2F.default", "vault"),
+        (
+            "scope=https%3A%2F%2Fmanagement.azure.com%2F%2F.default",
+            "arm",
+        ),
+        // An app ID, as AKS's server app is named.
+        (
+            "scope=6dae42f8-4368-4678-94ff-3960e28e3630%2F.default",
+            "aks",
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(format!("/{HOME}/oauth2/v2.0/token")))
+            .and(body_string_contains(scope))
+            .respond_with(tokens(token, "refresh-2"))
+            .mount(&server)
+            .await;
+    }
+    let mut provision =
+        omnifob_core::provision::azure_identity_endpoint("work".to_string(), HOME.to_string())
+            .await
+            .unwrap();
+    let vars: HashMap<_, _> = provision.set.iter().cloned().collect();
+    let (endpoint, secret) = (
+        vars["IDENTITY_ENDPOINT"].clone(),
+        vars["IDENTITY_HEADER"].clone(),
+    );
+    let task = provision.tasks.remove(0);
+    let http = reqwest::Client::new();
+    let get = |query: Vec<(&'static str, &'static str)>| {
+        http.get(&endpoint)
+            .query(&query)
+            .header("X-IDENTITY-HEADER", &secret)
+            .send()
+    };
+    let (tokens_got, refused) = while_serving(task, async {
+        let mut got = Vec::new();
+        for resource in [
+            "https://vault.azure.net",
+            "https://management.azure.com/",
+            "6dae42f8-4368-4678-94ff-3960e28e3630",
+        ] {
+            let body: serde_json::Value = get(vec![("resource", resource)])
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            got.push(
+                body["access_token"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+        let mut refused = Vec::new();
+        for id in [
+            "client_id",
+            "principal_id",
+            "object_id",
+            "mi_res_id",
+            "msi_res_id",
+        ] {
+            let status = get(vec![("resource", "https://vault.azure.net"), (id, "x")])
+                .await
+                .unwrap()
+                .status()
+                .as_u16();
+            refused.push(status);
+        }
+        (got, refused)
+    })
+    .await;
+    assert_eq!(tokens_got, ["vault", "arm", "aks"]);
+    assert_eq!(refused, [400; 5]);
+}

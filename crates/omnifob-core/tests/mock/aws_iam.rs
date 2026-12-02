@@ -621,3 +621,68 @@ async fn discovery_searches_the_users_own_account() {
         )]
     );
 }
+
+/// `check` asks STS whom the stored key belongs to, and needs a key.
+#[tokio::test]
+async fn check_names_the_user_the_key_belongs_to() {
+    let (_guard, server) = setup().await;
+    let config = config("");
+    let err = aws::iam::check("missing", &config).await.unwrap_err();
+    assert!(
+        matches!(err, omnifob_core::Error::NeedsLogin { .. }),
+        "{err}"
+    );
+    login(&server, "checked", &config).await;
+    assert_eq!(
+        aws::iam::check("checked", &config).await.unwrap(),
+        "access key valid for arn:aws:iam::123456789012:user/me"
+    );
+}
+
+/// The user's own console sign-in: a `GetFederationToken` session named
+/// after the user, with the default eight hours, exchanged at the
+/// federation endpoint for a URL that opens the service and Region asked
+/// for.
+#[tokio::test]
+async fn the_users_console_comes_from_a_federated_session() {
+    let (_guard, server) = setup().await;
+    let config = config("");
+    login(&server, "console", &config).await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetFederationToken"))
+        .and(body_string_contains("Name=me"))
+        .and(body_string_contains("DurationSeconds=28800"))
+        .and(header_regex("authorization", "Credential=AKIAEXAMPLE/"))
+        .respond_with(sts("GetFederationToken", &temporary("ASIAFEDERATED")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/federation"))
+        .and(body_string_contains("ASIAFEDERATED"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "SigninToken": "signin-1" })),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let url = aws::iam::console_url(
+        "console",
+        &config,
+        aws::partition::Partition::Aws,
+        Some("eu-west-1"),
+        Some("s3"),
+    )
+    .await
+    .unwrap();
+    let parsed = reqwest::Url::parse(&url).unwrap();
+    let query: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(query["Action"], "login", "{url}");
+    assert_eq!(query["SigninToken"], "signin-1", "{url}");
+    assert!(
+        query["Destination"].ends_with("/s3/home?region=eu-west-1"),
+        "{url}"
+    );
+}

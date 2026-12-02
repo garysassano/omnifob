@@ -657,3 +657,145 @@ async fn the_adc_endpoint_caps_service_accounts_and_reuses_their_tokens() {
     assert_eq!(first["access_token"], "sa-capped");
     assert_eq!(second["access_token"], "sa-capped");
 }
+
+/// `check` renews the sign-in to prove it and names the account; a refused
+/// refresh token ends the sign-in.
+#[tokio::test]
+async fn check_renews_the_sign_in_and_names_the_account() {
+    let (_guard, server) = setup().await;
+    let config = gcp_config("");
+    browser_login(&server, "g", &config).await;
+    let renewed = Mock::given(method("POST"))
+        .and(path("/token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "user-access-2",
+            "expires_in": 3599,
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    assert_eq!(
+        gcp::check("g", &config).await.unwrap(),
+        "signed in as me@example.com"
+    );
+    drop(renewed);
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "Token has been expired or revoked.",
+        })))
+        .mount(&server)
+        .await;
+    let err = gcp::check("g", &config).await.unwrap_err();
+    assert!(matches!(err, Error::NeedsLogin { .. }), "{err}");
+}
+
+/// An access token IAM Credentials refuses with 401 before its time is
+/// renewed, and impersonation tried once more with the new one.
+#[tokio::test]
+async fn impersonation_renews_a_refused_access_token_once() {
+    let (_guard, server) = setup().await;
+    let config = gcp_config("");
+    browser_login(&server, "g", &config).await;
+    let generate =
+        "/v1/projects/-/serviceAccounts/deploy@proj-b.iam.gserviceaccount.com:generateAccessToken";
+    Mock::given(method("POST"))
+        .and(path(generate))
+        .respond_with(ResponseTemplate::new(401))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(generate))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "accessToken": "sa-token",
+            "expireTime": "2100-01-01T00:00:00Z",
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "user-access-3",
+            "expires_in": 3599,
+        })))
+        .mount(&server)
+        .await;
+    let sa = gcp::service_account_credentials("g", &config, "deploy", None)
+        .await
+        .unwrap();
+    assert_eq!(sa.env["CLOUDSDK_AUTH_ACCESS_TOKEN"], "sa-token");
+    let requests = server.received_requests().await.unwrap();
+    let bearers: Vec<String> = requests
+        .iter()
+        .filter(|r| r.url.path() == generate)
+        .map(|r| r.headers["authorization"].to_str().unwrap().to_string())
+        .collect();
+    assert_eq!(bearers.len(), 2, "{bearers:?}");
+    assert_eq!(bearers[1], "Bearer user-access-3", "{bearers:?}");
+    assert_ne!(bearers[0], bearers[1]);
+}
+
+/// gcloud's token file holds the profile's token, privately, in place of
+/// the variable gcloud would read first, and goes when the command ends.
+#[tokio::test]
+async fn the_token_file_holds_the_token_for_gcloud() {
+    let (_guard, _server) = setup().await;
+    let config = Config::parse("[integrations.g]\ntype = \"gcp\"\n").unwrap();
+    let profile = omnifob_core::Profile::new(
+        "g",
+        "proj-a",
+        "user",
+        Target::Gcp {
+            project_id: "proj-a".into(),
+            project_name: "proj-a".into(),
+        },
+    );
+    let creds = omnifob_core::Credentials {
+        env: [("CLOUDSDK_AUTH_ACCESS_TOKEN".into(), "user-access-1".into())].into(),
+        expires_at: Some("2100-01-01T00:00:00Z".parse().unwrap()),
+        ..Default::default()
+    };
+    let provision = omnifob_core::provision::gcp_token_file(config, profile, &creds, None).unwrap();
+    let file = provision
+        .set
+        .iter()
+        .find(|(k, _)| k == "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE")
+        .map(|(_, v)| std::path::PathBuf::from(v))
+        .unwrap();
+    assert_eq!(provision.remove, ["CLOUDSDK_AUTH_ACCESS_TOKEN"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "user-access-1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    drop(provision);
+    assert!(!file.exists());
+    // Only a Google profile's credentials have a token to write.
+    let config = Config::parse("[integrations.g]\ntype = \"gcp\"\n").unwrap();
+    let profile = omnifob_core::Profile::new(
+        "g",
+        "proj-a",
+        "user",
+        Target::Gcp {
+            project_id: "proj-a".into(),
+            project_name: "proj-a".into(),
+        },
+    );
+    let err = omnifob_core::provision::gcp_token_file(
+        config,
+        profile,
+        &omnifob_core::Credentials::default(),
+        None,
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(err.contains("not a Google Cloud profile"), "{err}");
+}

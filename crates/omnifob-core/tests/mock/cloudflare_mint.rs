@@ -1440,3 +1440,239 @@ async fn a_new_sign_in_keeps_the_users_own_token() {
         Some("second")
     );
 }
+
+/// `login` verifies the bootstrap token before storing it, records its
+/// ID, and keeps nothing for a token Cloudflare refuses or calls inactive.
+#[tokio::test]
+async fn login_verifies_the_bootstrap_token_before_storing_it() {
+    let server = MockServer::start().await;
+    let _scratch = Scratch::new(
+        "omnifob-cf-login",
+        Endpoints {
+            cloudflare_api: Some(server.uri()),
+            ..Default::default()
+        },
+    );
+    let verify = format!("/accounts/{ACCOUNT}/tokens/verify");
+    Mock::given(method("GET"))
+        .and(path(verify.clone()))
+        .and(header("authorization", "Bearer good"))
+        .respond_with(ok(json!({ "id": "boot-1", "status": "active" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(verify.clone()))
+        .and(header("authorization", "Bearer paused"))
+        .respond_with(ok(json!({ "id": "boot-2", "status": "disabled" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(verify))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "success": false,
+            "errors": [{ "code": 1000, "message": "Invalid API Token" }],
+        })))
+        .mount(&server)
+        .await;
+    let config = config("account", r#""Workers Scripts Write""#);
+    for refused in ["bad", "paused"] {
+        let err = cloudflare::login("cf", &config, refused).await.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("the token was rejected"),
+            "{err:#}"
+        );
+        assert!(!cloudflare::has_bootstrap_token("cf").unwrap());
+    }
+    // Pasted with a newline, stored without it.
+    let expires = cloudflare::login("cf", &config, "good\n").await.unwrap();
+    assert_eq!(expires, None, "no session configured");
+    assert!(cloudflare::has_bootstrap_token("cf").unwrap());
+    assert_eq!(
+        store::get::<String>("cloudflare/cf/bootstrap")
+            .unwrap()
+            .as_deref(),
+        Some("good")
+    );
+}
+
+/// `revoke_token` deletes the one token with the stored bootstrap token
+/// and stops tracking it, leaving the profile's other tokens tracked.
+#[tokio::test]
+async fn revoke_token_deletes_one_token_and_untracks_it() {
+    let server = MockServer::start().await;
+    let _scratch = Scratch::new(
+        "omnifob-cf-revoke-token",
+        Endpoints {
+            cloudflare_api: Some(server.uri()),
+            ..Default::default()
+        },
+    );
+    let tokens = format!("/accounts/{ACCOUNT}/tokens");
+    Mock::given(method("GET"))
+        .and(path(format!("{tokens}/verify")))
+        .respond_with(ok(json!({ "id": "boot-1", "status": "active" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("{tokens}/tok-1")))
+        .and(header("authorization", "Bearer boot"))
+        .respond_with(ok(json!({ "id": "tok-1" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let config = config("account", r#""Workers Scripts Write""#);
+    cloudflare::login("cf", &config, "boot").await.unwrap();
+    cloudflare::update_catalog("cf", |c| {
+        c.minted = tracked(&[("cf/a/t", "tok-1"), ("cf/a/t", "tok-2")]).minted;
+    })
+    .unwrap();
+    cloudflare::revoke_token("cf", &config, ACCOUNT, "tok-1")
+        .await
+        .unwrap();
+    // Revoking the profile now deletes only the token still tracked;
+    // `tok-1` is expected to be deleted once in all.
+    Mock::given(method("GET"))
+        .and(path(tokens.clone()))
+        .respond_with(ok(
+            json!([{ "id": "tok-2", "name": "omnifob cf/a/t", "status": "active" }]),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("DELETE"))
+        .and(path(format!("{tokens}/tok-2")))
+        .respond_with(ok(json!({ "id": "tok-2" })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let deleted = cloudflare::revoke("cf", &config, Some("cf/a/t"), ACCOUNT)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
+}
+
+/// Pruning reads every page of `/tokens` and deletes the expired tokens
+/// it tracks on each, never one it did not mint.
+#[tokio::test]
+async fn pruning_reads_every_page_of_tokens() {
+    let server = MockServer::start().await;
+    let tokens = "/user/tokens";
+    let page = |n: u32, list: Value| {
+        ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "errors": [],
+            "messages": [],
+            "result": list,
+            "result_info": { "page": n, "total_pages": 2 }
+        }))
+    };
+    Mock::given(method("GET"))
+        .and(path(tokens))
+        .and(query_param("page", "1"))
+        .respond_with(page(
+            1,
+            json!([
+                { "id": "old-1", "name": "omnifob cf/a/t", "status": "expired" },
+                { "id": "live", "name": "omnifob cf/a/t", "status": "active" },
+            ]),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(tokens))
+        .and(query_param("page", "2"))
+        .respond_with(page(
+            2,
+            json!([
+                { "id": "old-2", "name": "omnifob cf/a/t", "status": "expired" },
+                { "id": "theirs", "name": "deploy", "status": "expired" },
+            ]),
+        ))
+        .mount(&server)
+        .await;
+    for id in ["old-1", "old-2"] {
+        Mock::given(method("DELETE"))
+            .and(path(format!("{tokens}/{id}")))
+            .respond_with(ok(json!({ "id": id })))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let client = Client::new(server.uri(), "bootstrap");
+    let mut catalog = tracked(&[("cf/a/t", "old-1"), ("cf/a/t", "live"), ("cf/a/t", "old-2")]);
+    let (deleted, listed) = cloudflare::prune_expired(&client, tokens, now(), &mut catalog)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 2);
+    assert_eq!(listed, ["old-1", "live", "old-2", "theirs"]);
+    assert_eq!(catalog.minted["cf/a/t"], ["live"]);
+}
+
+/// A bucket in a jurisdiction is named with it in the policy, and its S3
+/// credentials point at that jurisdiction's endpoint.
+#[tokio::test]
+async fn r2_buckets_in_a_jurisdiction_get_its_endpoint() {
+    let server = MockServer::start().await;
+    let base = format!("/accounts/{ACCOUNT}/tokens");
+    Mock::given(method("GET"))
+        .and(path(format!("{base}/permission_groups")))
+        .respond_with(ok(json!([
+            { "id": "g-item", "name": "Workers R2 Storage Bucket Item Write", "scopes": ["com.cloudflare.edge.r2.bucket"] }
+        ])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(base.clone()))
+        .respond_with(ok(json!({ "id": "tok-id", "value": "abc" })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(base.clone()))
+        .respond_with(ok(json!([])))
+        .mount(&server)
+        .await;
+    let text = format!(
+        r#"
+        [integrations.cf]
+        type = "cloudflare-token"
+        account_id = "{ACCOUNT}"
+        token_type = "account"
+
+        [integrations.cf.templates.backup]
+        permissions = ["Workers R2 Storage Bucket Item Write"]
+        r2_buckets = ["eu/backups", "eu/logs"]
+        s3 = true
+        "#
+    );
+    let Integration::Cloudflare(config) = Config::parse(&text)
+        .unwrap()
+        .integrations
+        .remove("cf")
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    let client = Client::new(server.uri(), "bootstrap");
+    let creds = mint(
+        &client,
+        &config,
+        "cf/a/backup",
+        ACCOUNT,
+        "backup",
+        now(),
+        &mut Catalog::default(),
+    )
+    .await
+    .unwrap();
+    let body = posted_body(&server.received_requests().await.unwrap(), &base);
+    assert_eq!(
+        body["policies"][0]["resources"],
+        json!({
+            format!("com.cloudflare.edge.r2.bucket.{ACCOUNT}_eu_backups"): "*",
+            format!("com.cloudflare.edge.r2.bucket.{ACCOUNT}_eu_logs"): "*",
+        })
+    );
+    assert_eq!(
+        creds.env["AWS_ENDPOINT_URL_S3"],
+        format!("https://{ACCOUNT}.eu.r2.cloudflarestorage.com")
+    );
+}
