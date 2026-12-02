@@ -760,3 +760,28 @@ async fn assume_role_sends_configured_source_identity() {
         .unwrap();
     assert_eq!(creds.env["AWS_ACCESS_KEY_ID"], "ASIAROLE");
 }
+
+#[tokio::test]
+async fn integration_session_name_is_used_when_role_sets_none() {
+    let (_guard, server) = setup().await;
+    let config = config("session_name = \"alice\"");
+    login(&server, "sn", &config).await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetSessionToken"))
+        .respond_with(sts("GetSessionToken", &temporary("ASIASESSION")))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=AssumeRole"))
+        .and(body_string_contains("RoleSessionName=alice"))
+        .respond_with(sts("AssumeRole", &temporary("ASIAROLE")))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let creds = aws::iam::role_credentials("sn", &config, "prod", "sn/prod/Deploy", None)
+        .await
+        .unwrap();
+    assert_eq!(creds.env["AWS_ACCESS_KEY_ID"], "ASIAROLE");
+}

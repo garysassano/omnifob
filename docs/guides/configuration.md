@@ -48,6 +48,7 @@ type = "aws-sso"
 start_url = "https://acme.awsapps.com/start"
 sso_region = "eu-central-1"      # where IAM Identity Center runs
 region = "eu-central-1"          # optional: exported as AWS_REGION
+session_name = "alice"           # optional: default RoleSessionName for assumed roles
 console_duration = "4h"          # optional: `fob console` session length, 15m to 12h; must fit the
                                  # permission set's session duration, 1h unless an administrator raised it
 ```

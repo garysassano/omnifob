@@ -1353,7 +1353,10 @@ pub async fn chained_credentials(
     let region = role.region.as_deref().or(config.region.as_deref());
     let request = RoleRequest {
         role_arn: &role.role_arn,
-        session_name: role.session_name.as_deref(),
+        session_name: role
+            .session_name
+            .as_deref()
+            .or(config.session_name.as_deref()),
         source_identity: role.source_identity.as_deref(),
         external_id: role.external_id.as_deref(),
         mfa_serial: role.mfa_serial.as_deref(),

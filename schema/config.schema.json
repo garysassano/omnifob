@@ -682,6 +682,10 @@
               },
               "type": "array"
             },
+            "session_name": {
+              "description": "Default `RoleSessionName` for chained and cross-partition roles of this\nintegration that do not set their own. Unset, defaults to \"omnifob\", or\n\"omnifob-agent\" when `[agent] mark = true`.",
+              "type": "string"
+            },
             "sso_region": {
               "description": "The Region IAM Identity Center runs in.",
               "type": "string"
@@ -734,6 +738,10 @@
               "description": "Length of the user's session, 15 minutes to 36 hours; defaults to\neight hours, a working day.",
               "type": "string"
             },
+            "session_name": {
+              "description": "Default `RoleSessionName` for roles of this integration that do not set\ntheir own. Unset, defaults to \"omnifob\", or \"omnifob-agent\" when\n`[agent] mark = true`.",
+              "type": "string"
+            },
             "type": {
               "const": "aws-iam",
               "type": "string"
@@ -771,6 +779,10 @@
               "default": {},
               "description": "Roles assumed with the console sign-in's credentials, keyed by a\nlabel that becomes the middle of the profile id. STS counts these as\nrole chaining, so they last at most an hour.",
               "type": "object"
+            },
+            "session_name": {
+              "description": "Default `RoleSessionName` for roles of this integration that do not set\ntheir own. Unset, defaults to \"omnifob\", or \"omnifob-agent\" when\n`[agent] mark = true`.",
+              "type": "string"
             },
             "type": {
               "const": "aws-login",

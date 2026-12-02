@@ -148,7 +148,7 @@ pub async fn cross_partition_credentials(
         let exchanged = destination
             .assume_role_with_web_identity()
             .role_arn(&role.role_arn)
-            .role_session_name(role.session_name())
+            .role_session_name(role.session_name(config))
             .web_identity_token(&token.0)
             .duration_seconds(duration_seconds)
             .send()
