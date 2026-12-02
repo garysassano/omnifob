@@ -577,19 +577,16 @@ impl App {
         let short = url.split('?').next().unwrap_or(url);
         let short = short.trim_start_matches("https://");
         let link = dialoguer::console::style(url).cyan();
-        let mut on_clipboard = false;
+        let mut opened = false;
         match mode {
             LinkMode::Open => match crate::browser::open(&self.config, name, url) {
                 Ok(()) => {
+                    opened = true;
                     eprintln!("     {}", hint(&format!("opened {short}")));
                     // Agents and scripts read the URL from the output.
                     if !interactive() {
                         eprintln!("     {url}");
                     }
-                    // The code goes on the clipboard, so the opened page
-                    // only needs a paste.
-                    on_clipboard =
-                        code.is_some_and(|code| interactive() && clipboard::write(code).is_ok());
                 }
                 Err(e) => {
                     eprintln!("     {}", hint(&format!("could not open a browser ({e})")));
@@ -598,6 +595,14 @@ impl App {
             },
             LinkMode::Show => eprintln!("     {link}"),
         }
+        // The code goes on the clipboard wherever a person pastes it into
+        // the page: one opened on their screen, also when an agent started
+        // the sign-in, or a link they open themselves from this terminal
+        // (over SSH, the terminal's clipboard). Scripts, and agents that
+        // only relay a link, leave the clipboard alone.
+        let on_clipboard = code.is_some_and(|code| {
+            (interactive() || (opened && agent::active())) && clipboard::write(code).is_ok()
+        });
         if let Some(code) = code {
             let note = if on_clipboard {
                 format!("  {}", hint("on the clipboard: paste it there"))
