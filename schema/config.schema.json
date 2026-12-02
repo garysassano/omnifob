@@ -911,12 +911,19 @@
           "additionalProperties": false,
           "properties": {
             "account_id": {
-              "description": "Account to mint tokens for. When omitted, every account the bootstrap\ntoken can list is discovered.",
+              "description": "Account to mint tokens for. When omitted, every account the bootstrap\ntoken can list is discovered. Mutually exclusive with `accounts`.",
               "type": "string"
             },
             "account_name": {
               "description": "Display name for `account_id`; defaults to the ID.",
               "type": "string"
+            },
+            "accounts": {
+              "description": "Restrict discovered accounts to these Cloudflare account IDs. Mutually\nexclusive with `account_id`.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "browser": {
               "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
@@ -968,12 +975,19 @@
           "additionalProperties": false,
           "properties": {
             "account_id": {
-              "description": "Account to mint tokens for. When omitted, every account the bootstrap\ntoken can list is discovered.",
+              "description": "Account to mint tokens for. When omitted, every account the bootstrap\ntoken can list is discovered. Mutually exclusive with `accounts`.",
               "type": "string"
             },
             "account_name": {
               "description": "Display name for `account_id`; defaults to the ID.",
               "type": "string"
+            },
+            "accounts": {
+              "description": "Restrict discovered accounts to these Cloudflare account IDs. Mutually\nexclusive with `account_id`.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "browser": {
               "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",

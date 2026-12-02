@@ -412,7 +412,19 @@ pub async fn discover(integration: &str, config: &CloudflareConfig) -> Result<Ve
             id: id.clone(),
             name: config.account_name.clone().unwrap_or_else(|| id.clone()),
         }],
-        None => accounts(&bootstrap_client(integration, config).await?).await?,
+        None => {
+            let mut list = accounts(&bootstrap_client(integration, config).await?).await?;
+            if let Some(allowed) = &config.accounts {
+                list.retain(|a| allowed.iter().any(|id| id == &a.id));
+                if list.is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "none of the configured Cloudflare accounts matched the token's accessible accounts"
+                    )
+                    .into());
+                }
+            }
+            list
+        }
     };
 
     let mut profiles = Vec::new();
