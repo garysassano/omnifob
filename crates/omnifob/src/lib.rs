@@ -342,16 +342,35 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     if !interactive() {
                         bail!("changing the encrypted vault's passphrase needs a terminal");
                     }
-                    let new_passphrase = dialoguer::Password::new()
-                        .with_prompt("New vault passphrase")
-                        .with_confirmation("Repeat it", "the passphrases differ")
-                        .interact_on(&Term::stderr())?;
-                    let (count, iterations) =
-                        omnifob_core::store::vault::rekey(&dir, &new_passphrase).await?;
+                    use omnifob_core::store::vault::{Recovered, rekey};
+                    // The current passphrase is asked (unless the key is
+                    // cached) before the new one.
+                    let rekeyed = rekey(&dir, || {
+                        Ok(dialoguer::Password::new()
+                            .with_prompt("New vault passphrase")
+                            .with_confirmation("Repeat it", "the passphrases differ")
+                            .interact_on(&Term::stderr())?)
+                    })?;
+                    match rekeyed.recovered {
+                        Some(Recovered::RolledBack) => eprintln!(
+                            "fob: an earlier `fob vault passwd` had stopped before it took effect, and was undone"
+                        ),
+                        Some(Recovered::RolledForward) => eprintln!(
+                            "fob: an earlier `fob vault passwd` had stopped part-way, and was finished first"
+                        ),
+                        None => {}
+                    }
                     eprintln!(
-                        "fob: re-keyed {count} secret(s) in {} ({iterations} iterations)",
-                        dir.display()
+                        "fob: re-keyed {} secret(s) in {} ({} iterations)",
+                        rekeyed.secrets,
+                        dir.display(),
+                        rekeyed.iterations
                     );
+                    if std::env::var_os("OMNIFOB_VAULT_PASSPHRASE").is_some() {
+                        eprintln!(
+                            "fob: OMNIFOB_VAULT_PASSPHRASE still holds the old passphrase; update it"
+                        );
+                    }
                 }
             }
             return Ok(ExitCode::SUCCESS);
