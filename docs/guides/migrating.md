@@ -146,7 +146,7 @@ fob login hetzner                 # paste the token (or --from-clipboard); check
 fob exec hetzner -- hcloud server list
 ```
 
-Then remove the token from the CLI's own file (`hcloud context delete`, `doctl auth remove`, `vercel logout`, `fly auth logout`, ...). Presets exist for Hetzner, DigitalOcean, Vultr, Akamai, Upstash, Scaleway, Modal, Unikraft, Vercel, Netlify, Fly.io, Neon and Supabase; [providers](../providers/README.md) lists the variables each sets, and [`token`](configuration.md#token-only-providers-token) covers any other provider.
+Then remove the token from the CLI's own file (`hcloud context delete`, `doctl auth remove`, `vercel logout`, `fly auth logout`, ...). Presets exist for Hetzner, DigitalOcean, Vultr, Akamai, Upstash, Scaleway, Modal, Unikraft, Vercel, Netlify, Fly.io, Neon, Supabase, GitLab, HCP Terraform, Vault, Pulumi, Datadog, Sentry, Tailscale, Render, Railway, Fastly, Turso and Doppler; [providers](../providers/README.md) lists the variables each sets, and [`token`](configuration.md#token-only-providers-token) covers any other provider.
 
 ## gh and Git Credential Manager
 

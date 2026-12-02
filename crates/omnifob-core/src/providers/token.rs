@@ -54,6 +54,9 @@ pub enum AuthScheme {
     Bearer,
     /// `<header>: <secret>`, as Scaleway's `X-Auth-Token`.
     Header(&'static str),
+    /// `Authorization: <scheme> <secret>` for a scheme other than `Bearer`,
+    /// as Pulumi's `token`.
+    Authorization(&'static str),
     /// HTTP Basic with the value of the variable `user_var` from the
     /// integration's `vars` as the user and the secret as the password, as
     /// Upstash's API takes the account email and API key.
@@ -237,6 +240,148 @@ pub const PRESETS: &[Preset] = &[
         verify: bearer("https://api.supabase.com/v1/projects", "token"),
         console: Some("https://supabase.com/dashboard"),
     },
+    Preset {
+        name: "gitlab",
+        title: "GitLab",
+        // glab and Terraform's provider read GITLAB_TOKEN. A token without
+        // `read_user`, `read_api` or `api` gets 403 from `/user`. A
+        // self-managed instance takes GITLAB_HOST under `vars` and its own
+        // `verify_url`.
+        secrets: &[("token", &["GITLAB_TOKEN"])],
+        vars: &[],
+        verify: bearer_scoped("https://gitlab.com/api/v4/user", "token"),
+        console: Some("https://gitlab.com"),
+    },
+    Preset {
+        name: "hcp-terraform",
+        title: "HCP Terraform",
+        // Terraform reads TF_TOKEN_<host> for `terraform login` hosts, the
+        // tfe provider and go-tfe TFE_TOKEN. Team and organization tokens
+        // answer `/account/details` as their service user.
+        secrets: &[("token", &["TF_TOKEN_app_terraform_io", "TFE_TOKEN"])],
+        vars: &[],
+        verify: bearer_scoped("https://app.terraform.io/api/v2/account/details", "token"),
+        console: Some("https://app.terraform.io"),
+    },
+    Preset {
+        name: "vault",
+        title: "HashiCorp Vault",
+        // Set VAULT_ADDR (and VAULT_NAMESPACE) under `vars`. Every server has
+        // its own address, so there is no fixed URL to check the token at.
+        secrets: &[("token", &["VAULT_TOKEN"])],
+        vars: &[],
+        verify: None,
+        console: None,
+    },
+    Preset {
+        name: "pulumi",
+        title: "Pulumi Cloud",
+        // Pulumi's API takes `Authorization: token <token>`, not a bearer
+        // token. Organization and team tokens answer `/api/user` as their
+        // own machine user.
+        secrets: &[("token", &["PULUMI_ACCESS_TOKEN"])],
+        vars: &[],
+        verify: Some(Verify {
+            url: "https://api.pulumi.com/api/user",
+            secret: "token",
+            scheme: AuthScheme::Authorization("token"),
+            forbidden_is_valid: false,
+        }),
+        console: Some("https://app.pulumi.com"),
+    },
+    Preset {
+        name: "datadog",
+        title: "Datadog",
+        // Terraform's provider and datadog-ci read either name. Set DD_SITE
+        // under `vars` outside US1; the API host follows the site, so there
+        // is no one URL to check the keys at.
+        secrets: &[
+            ("api_key", &["DD_API_KEY", "DATADOG_API_KEY"]),
+            ("app_key", &["DD_APP_KEY", "DATADOG_APP_KEY"]),
+        ],
+        vars: &[],
+        verify: None,
+        console: Some("https://app.datadoghq.com"),
+    },
+    Preset {
+        name: "sentry",
+        title: "Sentry",
+        // The call `sentry-cli info` makes: it answers any valid token,
+        // organization tokens included, and 401 to one that is not. A
+        // self-hosted server takes SENTRY_URL under `vars` and its own
+        // `verify_url`.
+        secrets: &[("token", &["SENTRY_AUTH_TOKEN"])],
+        vars: &[],
+        verify: bearer("https://sentry.io/api/0/", "token"),
+        console: Some("https://sentry.io"),
+    },
+    Preset {
+        name: "tailscale",
+        title: "Tailscale",
+        // An API access token, as Terraform's provider reads it; `-` is the
+        // tailnet that owns it.
+        secrets: &[("api_key", &["TAILSCALE_API_KEY"])],
+        vars: &[],
+        verify: bearer(
+            "https://api.tailscale.com/api/v2/tailnet/-/devices",
+            "api_key",
+        ),
+        console: Some("https://login.tailscale.com/admin"),
+    },
+    Preset {
+        name: "render",
+        title: "Render",
+        secrets: &[("api_key", &["RENDER_API_KEY"])],
+        vars: &[],
+        verify: bearer("https://api.render.com/v1/owners", "api_key"),
+        console: Some("https://dashboard.render.com"),
+    },
+    Preset {
+        name: "railway",
+        title: "Railway",
+        // An account or workspace token, which the CLI reads from
+        // RAILWAY_API_TOKEN; a project token goes in RAILWAY_TOKEN through a
+        // `secrets` table. Railway's API is GraphQL over POST only, so there
+        // is no URL to check the token with a `GET`.
+        secrets: &[("token", &["RAILWAY_API_TOKEN"])],
+        vars: &[],
+        verify: None,
+        console: Some("https://railway.com/dashboard"),
+    },
+    Preset {
+        name: "fastly",
+        title: "Fastly",
+        // The CLI and Terraform's provider read FASTLY_API_TOKEN. Fastly
+        // answers 403 to an invalid token and 401 to an expired one.
+        secrets: &[("token", &["FASTLY_API_TOKEN"])],
+        vars: &[],
+        verify: Some(Verify {
+            url: "https://api.fastly.com/tokens/self",
+            secret: "token",
+            scheme: AuthScheme::Header("Fastly-Key"),
+            forbidden_is_valid: false,
+        }),
+        console: Some("https://manage.fastly.com"),
+    },
+    Preset {
+        name: "turso",
+        title: "Turso",
+        // A Platform API token, not a database's TURSO_AUTH_TOKEN.
+        secrets: &[("token", &["TURSO_API_TOKEN"])],
+        vars: &[],
+        verify: bearer("https://api.turso.tech/v1/auth/validate", "token"),
+        console: Some("https://app.turso.tech"),
+    },
+    Preset {
+        name: "doppler",
+        title: "Doppler",
+        // `/me` describes whichever token calls it: personal, service or
+        // service account.
+        secrets: &[("token", &["DOPPLER_TOKEN"])],
+        vars: &[],
+        verify: bearer("https://api.doppler.com/v3/me", "token"),
+        console: Some("https://dashboard.doppler.com"),
+    },
 ];
 
 pub fn preset(name: &str) -> anyhow::Result<&'static Preset> {
@@ -325,6 +470,7 @@ pub(crate) struct Check {
 pub(crate) enum Auth {
     Bearer,
     Header(String),
+    Authorization(&'static str),
     Basic { user_var: &'static str },
 }
 
@@ -333,6 +479,7 @@ impl From<AuthScheme> for Auth {
         match scheme {
             AuthScheme::Bearer => Auth::Bearer,
             AuthScheme::Header(header) => Auth::Header(header.to_string()),
+            AuthScheme::Authorization(scheme) => Auth::Authorization(scheme),
             AuthScheme::Basic { user_var } => Auth::Basic { user_var },
         }
     }
@@ -422,6 +569,9 @@ pub(crate) async fn verify(
     let request = match &check.auth {
         Auth::Bearer => request.bearer_auth(secret),
         Auth::Header(header) => request.header(header, secret),
+        Auth::Authorization(scheme) => {
+            request.header(reqwest::header::AUTHORIZATION, format!("{scheme} {secret}"))
+        }
         Auth::Basic { user_var } => match vars.get(*user_var) {
             Some(user) => request.basic_auth(user, Some(secret)),
             None => {
@@ -645,6 +795,20 @@ mod tests {
         assert!(PRESETS.iter().all(|p| !p.secrets.is_empty()));
     }
 
+    #[test]
+    fn every_preset_loads_and_checks_over_tls_with_its_own_secrets() {
+        for p in PRESETS {
+            // The config's own checks: variable names, no variable twice.
+            let c = config(&format!("preset = \"{}\"", p.name));
+            let Some(v) = p.verify else { continue };
+            assert!(v.url.starts_with("https://"), "{}: {}", p.name, v.url);
+            let has = |name: &str| p.secrets.iter().any(|(s, _)| *s == name);
+            assert!(has(v.secret), "{}", p.name);
+            assert!(placeholders(v.url).all(has), "{}", p.name);
+            assert!(verification(&c).unwrap().is_some(), "{}", p.name);
+        }
+    }
+
     fn values(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
         pairs
             .iter()
@@ -670,7 +834,7 @@ mod tests {
         assert_eq!(scaleway.secret, "secret_key");
         assert!(scaleway.forbidden_is_valid);
         // Narrowly scoped tokens get 403 there; invalid ones get 401.
-        for scoped in ["neon", "digitalocean"] {
+        for scoped in ["neon", "digitalocean", "gitlab", "hcp-terraform"] {
             let check = verification(&config(&format!("preset = \"{scoped}\"")))
                 .unwrap()
                 .unwrap();
@@ -779,6 +943,22 @@ mod tests {
         let check = check_at(&server, "/me", hetzner);
         assert!(matches!(
             verify(&check, &values(&[("token", "tok")]), &BTreeMap::new())
+                .await
+                .unwrap(),
+            Verified::Accepted(_)
+        ));
+
+        Mock::given(method("GET"))
+            .and(path("/api/user"))
+            .and(header("Authorization", "token pul-x"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let pulumi = preset("pulumi").unwrap().verify.unwrap();
+        let check = check_at(&server, "/api/user", pulumi);
+        assert!(matches!(
+            verify(&check, &values(&[("token", "pul-x")]), &BTreeMap::new())
                 .await
                 .unwrap(),
             Verified::Accepted(_)
