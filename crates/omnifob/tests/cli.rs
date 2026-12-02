@@ -4898,7 +4898,7 @@ async fn github_signs_in_with_the_device_flow_in_two_steps() {
 }
 
 #[test]
-fn a_github_account_signs_in_through_an_oauth_app_by_default() {
+fn a_github_account_signs_in_through_github_clis_oauth_app_by_default() {
     let fob = Fob::new("github-oauth-default");
     let print = |extra: &[&str]| {
         let mut args = vec!["add", "github", "--username", "octocat", "--print"];
@@ -4910,6 +4910,18 @@ fn a_github_account_signs_in_through_an_oauth_app_by_default() {
         "[integrations.github]\ntype = \"github\"\nusername = \"octocat\"\n"
     );
     assert!(print(&["--client-id", "Ov23li"]).ends_with("client_id = \"Ov23li\"\n"));
+    assert!(
+        print(&["--oauth-app", "git-credential-manager"])
+            .ends_with("oauth_app = \"git-credential-manager\"\n")
+    );
+    assert!(print(&["--oauth-app", "own"]).ends_with("oauth_app = \"own\"\n"));
+    // GitHub CLI's app is the default, and a client ID alone is the own app.
+    assert!(!print(&["--oauth-app", "github-cli"]).contains("oauth_app"));
+    let own = print(&["--oauth-app", "own", "--client-id", "Ov23li"]);
+    assert!(
+        !own.contains("oauth_app") && own.ends_with("client_id = \"Ov23li\"\n"),
+        "{own}"
+    );
     assert!(print(&["--sign-in", "token"]).ends_with("sign_in = \"token\"\n"));
     let stderr = fob.fails(&[
         "add",
@@ -4922,13 +4934,29 @@ fn a_github_account_signs_in_through_an_oauth_app_by_default() {
         "Ov23li",
     ]);
     assert!(
-        stderr.contains("--client-id applies to --sign-in oauth"),
+        stderr.contains("--client-id and --oauth-app apply to --sign-in oauth"),
+        "{stderr}"
+    );
+    let stderr = fob.fails(&[
+        "add",
+        "github",
+        "--username",
+        "octocat",
+        "--oauth-app",
+        "github-cli",
+        "--client-id",
+        "Ov23li",
+    ]);
+    assert!(
+        stderr.contains("--client-id applies to --oauth-app own"),
         "{stderr}"
     );
 
-    // Without a client ID, a sign-in that no one can answer says how to
-    // register the app.
-    fob.write_config("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n");
+    // An own app without a client ID, a sign-in that no one can answer,
+    // says how to register the app.
+    fob.write_config(
+        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\noauth_app = \"own\"\n",
+    );
     for args in [&["login", "gh"][..], &["login", "gh", "--start"]] {
         let stderr = texts(&fob.run_as_agent(args)).1;
         assert!(

@@ -564,7 +564,7 @@ Tried live from WSL with Windows Firefox as the default and the add-on active: t
 
 ## 2026-12-01: GitHub sign-ins move into omnifob
 
-> Partly superseded the same day: omnifob ships no OAuth app of its own ([GitHub tokens: fine-grained by default, no shared app](#2026-12-01-github-tokens-fine-grained-by-default-no-shared-app)), and each account signs in through an OAuth app of its own by default ([An OAuth app per account by default, a classic token as the fallback](#2026-12-01-an-oauth-app-per-account-by-default-a-classic-token-as-the-fallback)).
+> Partly superseded the same day: omnifob ships no OAuth app of its own ([GitHub tokens: fine-grained by default, no shared app](#2026-12-01-github-tokens-fine-grained-by-default-no-shared-app)), and each account signs in through an OAuth app of its own by default ([An OAuth app per account by default, a classic token as the fallback](#2026-12-01-an-oauth-app-per-account-by-default-a-classic-token-as-the-fallback)). GitHub CLI's OAuth app became the default on 2026-12-02 ([GitHub CLI's OAuth app by default](#2026-12-02-github-clis-oauth-app-by-default)), reversing "No borrowed OAuth app" below.
 
 omnifob is meant to hold every credential a developer needs, the way mise holds every tool, and GitHub was the one left with Git Credential Manager and a hand-written gh wrapper. This reverses the 2026-10-09 decision, whose objections are answered by a different design rather than dismissed:
 
@@ -624,6 +624,8 @@ An account can stay with Git Credential Manager while the others move to fob: gi
 
 ## 2026-12-01: An OAuth app per account by default, a classic token as the fallback
 
+> Superseded on 2026-12-02: GitHub CLI's OAuth app is the default, and an app per account is `oauth_app = "own"` ([GitHub CLI's OAuth app by default](#2026-12-02-github-clis-oauth-app-by-default)).
+
 `sign_in = "oauth"` is the default: GitHub's device flow through an OAuth app registered on the account itself, which is what `gh auth login` does through GitHub CLI's app, with the app owned by the account instead. Its tokens carry gh's scopes and `workflow`, reach every repository the account can, other people's included, and need no callback, so a sign-in can be approved from any browser. Nobody else's app stands between the account and GitHub, which was the objection to a shared omnifob app.
 
 Each account gets its own app, as `sign_in = "app"` creates a GitHub App per account, although any account could authorize any OAuth app. GitHub shows an app's name and owner whenever someone approves it, and organisations list the OAuth apps their members use, so one app shared between accounts would tie them together, and so would an app whose name or homepage points elsewhere. fob suggests a name and homepage that name only the account (`<username> CLI`, `https://github.com/<username>`), and the GitHub App's manifest now uses the account's profile as its homepage too. A client ID another integration already uses is taken only when the person confirms.
@@ -679,3 +681,19 @@ The first `fob vault passwd` re-sealed the files one at a time and wrote the hea
 ## 2026-12-02: Actions by major version, pinned by the actions lockfile
 
 Workflows pinned each action to a commit SHA by hand, with the version in a comment. With Dependabot's version-update PRs gone, the pins drifted behind patch releases, and actions that call other actions (`attest-build-provenance` calls `actions/attest`) were not pinned at all. Workflows now name actions by major version, and `.github/workflows/actions.lock`, written by `gh actions-lock --no-narrow`, pins every direct and transitive action to a commit, so a moved tag changes nothing until someone relocks and the change shows in the diff. The `Actions lockfile` workflow verifies the lockfile on every pull request and push to `main`. `cargo deny` now runs from a prebuilt binary installed by `taiki-e/install-action` instead of `cargo-deny-action`, whose Docker image builds from a base image the lockfile cannot pin. `mlugg/setup-zig` still declares Node 20 in its latest release, so its deprecation warning stays until upstream moves.
+
+## 2026-12-02: GitHub CLI's OAuth app by default
+
+`sign_in = "oauth"` now signs in through GitHub CLI's OAuth app unless `oauth_app` names another: `git-credential-manager` for Git Credential Manager's, or `own` (or `client_id` alone, as configs had it) for an app registered on the account. This reverses two earlier choices, the refusal of a borrowed app when GitHub sign-ins moved into omnifob and the app per account of the same day.
+
+The own app did not survive its first client account. That account's organisations restrict OAuth apps: the approval page offered only Request for the account's own app, and the sign-in could not reach them until an owner approved an app nobody there had heard of. GitHub CLI's app, approved there already because the developers use gh, went through with a check mark next to each organisation. A setup step of registering an app per account, unticking two boxes and pasting a client ID was also the main friction of moving from gh or Git Credential Manager to fob.
+
+What fob does with the token is what gh does. gh still runs every command, git gets the token through the credential helper as `gh auth setup-git` would give it, and the token is kept in the OS keychain, as gh keeps it where a keyring is available (where none is, gh writes it in plaintext to `hosts.yml`). fob adds holding one token per account and choosing the one git names for each repository, also when an agent drives gh, as it holds AWS and Cloudflare sign-ins and runs their own CLIs. The scopes are the client's to ask for, not the app's, so the token through GitHub CLI's app carries `read:org`, which Git Credential Manager's own sign-in leaves out.
+
+The costs, written into the docs rather than hidden:
+
+- **The sign-in shows as GitHub CLI's.** The approval page, Settings > Applications and the organisation's list of authorized apps all name GitHub CLI, not fob. An organisation that approved GitHub CLI approved a program it reviewed; fob signing in through that approval gets past the restriction without the organisation deciding about fob.
+- **The app is not ours.** Its client ID is public by design, as every device-flow client's is, so no secret is borrowed, but GitHub could restrict which programs use its own apps' client IDs, for instance against device-code phishing, which uses such well-known first-party IDs to look trustworthy. Every default sign-in would then stop at once; `oauth_app = "own"` remains the way around it.
+- **Revoking is shared.** Revoking GitHub CLI on an account also ends that account's fob sign-ins, and GitHub keeps at most ten tokens per user, app and scope combination.
+
+Git Credential Manager's app is offered for an organisation that approved it and not GitHub CLI, and `own` for anyone who wants an app GitHub shows by their own name. A client ID with `oauth_app` naming GitHub CLI or Git Credential Manager is a config error, since fob knows theirs.

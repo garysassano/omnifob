@@ -182,12 +182,17 @@ pub(crate) fn classify(
 
 /// Whether `fob login <name> --start` and `--wait` can sign `name` in, so
 /// an agent knows whether it can start the sign-in itself; `None` when the
-/// config does not name it. A GitHub OAuth app not registered yet is not:
-/// that takes the user's terminal.
+/// config does not name it. A GitHub OAuth app of the account's own not
+/// registered yet is not: that takes the user's terminal.
 fn two_step_login(name: &str) -> Option<bool> {
     let config = Config::load(&paths::config_file().ok()?).ok()?;
     Some(match config.integration(name).ok()? {
-        omnifob_core::Integration::GitHub(c) if c.client_id.is_none() => false,
+        omnifob_core::Integration::GitHub(c)
+            if c.sign_in == omnifob_core::config::GitHubSignIn::Oauth
+                && omnifob_core::providers::github::client_id(c).is_none() =>
+        {
+            false
+        }
         integration => login::is_two_step(integration),
     })
 }
@@ -507,6 +512,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             username,
             projects,
             sign_in,
+            oauth_app,
             client_id,
             token_type,
             account_id,
@@ -526,6 +532,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 username,
                 projects,
                 sign_in,
+                oauth_app,
                 client_id,
                 token_type,
                 account_id,

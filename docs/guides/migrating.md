@@ -154,7 +154,7 @@ Each GitHub account becomes a `github` integration:
 
 ```sh
 fob add github me       # one per account, named by its GitHub username
-fob login me            # through your own OAuth app, as gh does through its own; the first sign-in registers it
+fob login me            # through GitHub CLI's OAuth app, as `gh auth login` does
 ```
 
 ### From Git Credential Manager
@@ -209,7 +209,7 @@ done
 
 - **Migrating gradually:** unlike Git Credential Manager, `gh auth git-credential` answers only for `gh`'s single active account (and must be referenced by the real `gh` binary's full path so it bypasses the shim), so moving all accounts from `gh` at once is simpler.
 
-Once every machine has moved, revoke **GitHub CLI** under `https://github.com/settings/applications` (Authorized OAuth Apps). `fob exec <profile> -- gh ...` always overrides the chosen account for one command.
+fob signs in through GitHub CLI's OAuth app too, so leave **GitHub CLI** authorized under `https://github.com/settings/applications` (Authorized OAuth Apps): revoking it there would also end fob's sign-ins of that account. To forget the old `gh auth login` sign-ins, run `gh auth logout` on each machine; it removes them locally and revokes nothing, and GitHub revokes a token left unused for a year. `fob exec <profile> -- gh ...` always overrides the chosen account for one command.
 
 ## direnv and per-project `AWS_PROFILE`
 

@@ -14,7 +14,9 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, GitHubConfig, GitHubSignIn, GitHubTokenKind, Integration};
+use crate::config::{
+    Config, GitHubConfig, GitHubOauthApp, GitHubSignIn, GitHubTokenKind, Integration,
+};
 use crate::{Credentials, Error, Profile, Result, Target, store};
 
 pub mod app;
@@ -139,12 +141,25 @@ pub fn keys(integration: &str) -> Vec<String> {
     ]
 }
 
-/// The OAuth app `fob login` signs in through: the integration's
-/// `client_id`, an app registered on the integration's own account.
-/// omnifob ships no app of its own, so that no one person's app is between
-/// every user and GitHub.
+/// GitHub CLI's OAuth app, as `oauthClientID` in gh's
+/// `internal/authflow/flow.go`; device flow enabled (checked 2026-12-02).
+pub const GITHUB_CLI_CLIENT_ID: &str = "178c6fc778ccc68e1d6a";
+
+/// Git Credential Manager's GitHub OAuth app, as `OAuthClientId` in its
+/// `src/GitHub/GitHubConstants.cs`; device flow enabled (checked
+/// 2026-12-02).
+pub const GIT_CREDENTIAL_MANAGER_CLIENT_ID: &str = "0120e057bd645470c1ed";
+
+/// The client ID of the OAuth app `fob login` signs in through: GitHub
+/// CLI's or Git Credential Manager's, or the integration's own `client_id`,
+/// which is `None` until it is registered. omnifob ships no app of its own,
+/// so that no one person's app is between every user and GitHub.
 pub fn client_id(config: &GitHubConfig) -> Option<&str> {
-    config.client_id.as_deref()
+    match config.oauth_app() {
+        GitHubOauthApp::GithubCli => Some(GITHUB_CLI_CLIENT_ID),
+        GitHubOauthApp::GitCredentialManager => Some(GIT_CREDENTIAL_MANAGER_CLIENT_ID),
+        GitHubOauthApp::Own => config.client_id.as_deref(),
+    }
 }
 
 /// GitHub's form for registering an OAuth app on the account the browser
@@ -200,7 +215,7 @@ fn require_client_id<'a>(integration: &str, config: &'a GitHubConfig) -> anyhow:
     }
     client_id(config).with_context(|| {
         format!(
-            "'{integration}' signs in through an OAuth app of its own, and has no client_id yet: run `fob login {integration}` in a terminal, which walks you through registering it, or register one at {NEW_OAUTH_APP_URL} while signed in to GitHub as {} (with Enable Device Flow ticked and Expire user access tokens unticked) and set its client_id in [integrations.{integration}]; or set sign_in = \"token\" to paste a classic token",
+            "'{integration}' signs in through an OAuth app of its own (oauth_app = \"own\"), and has no client_id yet: run `fob login {integration}` in a terminal, which walks you through registering it, or register one at {NEW_OAUTH_APP_URL} while signed in to GitHub as {} (with Enable Device Flow ticked and Expire user access tokens unticked) and set its client_id in [integrations.{integration}]; or remove oauth_app to sign in through GitHub CLI's app",
             config.username
         )
     })
@@ -806,7 +821,7 @@ pub(crate) async fn keep_token(
             refresh_expires_at,
             sign_in: config.sign_in,
             client_id: (config.sign_in == GitHubSignIn::Oauth)
-                .then(|| config.client_id.clone())
+                .then(|| client_id(config).map(str::to_string))
                 .flatten(),
         },
     )?;
@@ -844,7 +859,7 @@ pub fn session_matches(integration: &str, config: &GitHubConfig) -> anyhow::Resu
     {
         return Ok(false);
     }
-    if config.sign_in == GitHubSignIn::Oauth && stored.client_id != config.client_id {
+    if config.sign_in == GitHubSignIn::Oauth && stored.client_id.as_deref() != client_id(config) {
         return Ok(false);
     }
     Ok(true)

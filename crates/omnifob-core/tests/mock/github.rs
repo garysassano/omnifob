@@ -389,6 +389,40 @@ async fn the_device_flow_signs_in_through_the_oauth_app() {
 }
 
 #[tokio::test]
+async fn the_device_flow_goes_through_github_clis_app_by_default() {
+    use wiremock::matchers::body_string_contains;
+    let (_scratch, server) = setup_web().await;
+    for (extra, client_id) in [
+        ("", github::GITHUB_CLI_CLIENT_ID),
+        (
+            "oauth_app = \"git-credential-manager\"\n",
+            github::GIT_CREDENTIAL_MANAGER_CLIENT_ID,
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/login/device/code"))
+            .and(body_string_contains(format!("client_id={client_id}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "device_code": "dev-default",
+                "user_code": "WXYZ-0000",
+                "verification_uri": "https://github.com/login/device",
+                "expires_in": 900,
+                "interval": 5
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let config = config(&format!(
+            "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n{extra}"
+        ));
+        let gh = github(&config, "gh");
+        assert_eq!(github::client_id(&gh), Some(client_id));
+        let start = github::start_device_login("gh", &gh).await.unwrap();
+        assert_eq!(start.user_code, "WXYZ-0000", "{extra}");
+    }
+}
+
+#[tokio::test]
 async fn the_device_flow_runs_in_two_steps() {
     let (_scratch, server) = setup_web().await;
     device_flow(&server, "gho-2").await;
@@ -488,8 +522,10 @@ async fn a_device_flow_github_refuses_says_why() {
             .unwrap_err();
         assert!(format!("{error:#}").contains(expected), "{id}: {error:#}");
     }
-    let none = config("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n");
-    let error = github::start_device_login("gh", &github(&none, "gh"))
+    let unregistered = config(
+        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\noauth_app = \"own\"\n",
+    );
+    let error = github::start_device_login("gh", &github(&unregistered, "gh"))
         .await
         .unwrap_err();
     assert!(

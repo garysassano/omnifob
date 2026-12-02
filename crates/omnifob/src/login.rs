@@ -456,7 +456,7 @@ impl App {
                 }
                 let mut config = config.clone();
                 let new_client_id =
-                    if config.client_id.is_none() && interactive() && !agent::active() {
+                    if github::client_id(&config).is_none() && interactive() && !agent::active() {
                         let id = self.github_oauth_app(name, &config.username, no_browser)?;
                         config.client_id = Some(id.clone());
                         Some(id)
