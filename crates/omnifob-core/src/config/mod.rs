@@ -346,6 +346,39 @@ impl Config {
         Ok(config)
     }
 
+    /// Additional offline checks beyond parsing: cross-section references
+    /// (`[directories]` naming an unconfigured integration) and external files
+    /// referenced by `[agent]` (`aws_policy_file`, `aws_policies[*].policy_file`).
+    pub fn validate_offline(&self) -> anyhow::Result<()> {
+        for (dir, profile) in &self.directories {
+            if let Some((integration, _)) = profile.split_once('/')
+                && !self.integrations.contains_key(integration)
+            {
+                let known: Vec<&str> = self.integrations.keys().map(String::as_str).collect();
+                bail!(
+                    "[directories] '{dir}' names integration '{integration}', which [integrations] does not define (defined: {})",
+                    if known.is_empty() {
+                        "none".to_string()
+                    } else {
+                        known.join(", ")
+                    }
+                );
+            }
+        }
+        if let Some(path) = &self.agent.aws_policy_file {
+            agent::load_aws_policy_file(path, "[agent] aws_policy_file")?;
+        }
+        for (i, rule) in self.agent.aws_policies.iter().enumerate() {
+            if let Some(path) = &rule.policy_file {
+                agent::load_aws_policy_file(
+                    path,
+                    &format!("[agent] aws_policies[{i}].policy_file"),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// The browser that integration `name` opens in, or `None` for the
     /// system's default browser.
     pub fn browser_for(&self, name: &str) -> anyhow::Result<Option<&Browser>> {

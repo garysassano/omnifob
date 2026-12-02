@@ -566,7 +566,7 @@ impl App {
                     .interact_on(&Term::stderr())?);
         if sign_in {
             self.login(&name, false, false, false, false, false).await?;
-            self.sync(std::slice::from_ref(&name), false).await?;
+            self.sync(std::slice::from_ref(&name), false, false).await?;
         } else {
             eprintln!("fob: run `fob login {name}` to sign in");
         }

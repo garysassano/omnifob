@@ -202,7 +202,12 @@ pub(crate) enum Command {
         /// The integrations to discover; without them, every one
         #[arg(add = ArgValueCandidates::new(integration_candidates))]
         integrations: Vec<String>,
-        /// Print the synced integrations and any warnings as JSON
+        /// Evaluate rules offline against the cached discovery results without
+        /// calling providers or writing the profile cache, showing added,
+        /// removed and changed profiles
+        #[arg(long)]
+        dry_run: bool,
+        /// Print the dry-run diff or synced summary (and any warnings) as JSON
         #[arg(long)]
         json: bool,
     },
@@ -415,9 +420,22 @@ pub(crate) enum Command {
         /// What git asks: get, store or erase (store and erase do nothing)
         operation: String,
     },
+    /// Validate and inspect the configuration file offline
+    #[command(subcommand)]
+    Config(ConfigCommand),
     /// Get replacement credentials for a profile (started by fob in the background)
     #[command(hide = true)]
     Renew { profile: String },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum ConfigCommand {
+    /// Parse and validate the config file offline without calling any provider
+    Check {
+        /// Print the validation result (and any error) as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]

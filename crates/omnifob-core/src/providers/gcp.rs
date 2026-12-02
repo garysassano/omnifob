@@ -669,6 +669,74 @@ pub async fn discover(integration: &str, config: &GcpConfig) -> Result<Vec<Profi
     Ok(profiles)
 }
 
+/// Re-evaluates `projects` and `service_accounts` offline against cached projects.
+pub(crate) fn discover_offline(
+    integration: &str,
+    config: &GcpConfig,
+    cached: &[Profile],
+) -> anyhow::Result<(Vec<Profile>, bool)> {
+    let cached_projects: Vec<(String, String)> = cached
+        .iter()
+        .filter_map(|p| match &p.target {
+            Target::Gcp {
+                project_id,
+                project_name,
+            } => Some((project_id.clone(), project_name.clone())),
+            _ => None,
+        })
+        .collect();
+    let projects: Vec<(String, String)> = match &config.projects {
+        Some(ids) => ids
+            .iter()
+            .map(|id| {
+                let name = cached_projects
+                    .iter()
+                    .find(|(cid, _)| cid == id)
+                    .map(|(_, name)| name.clone())
+                    .unwrap_or_else(|| id.clone());
+                (id.clone(), name)
+            })
+            .collect(),
+        None => {
+            if cached_projects.is_empty() && cached.is_empty() {
+                return Ok((Vec::new(), true));
+            }
+            cached_projects
+        }
+    };
+    let mut profiles: Vec<Profile> = projects
+        .into_iter()
+        .map(|(project_id, project_name)| {
+            let target = Target::Gcp {
+                project_id: project_id.clone(),
+                project_name,
+            };
+            Profile::new(integration, &project_id, "user", target)
+        })
+        .collect();
+    for (label, sa) in &config.service_accounts {
+        let profile = Profile::new(
+            integration,
+            label,
+            sa.name(),
+            Target::GcpServiceAccount {
+                label: label.clone(),
+                project_id: sa.project().map(str::to_string),
+            },
+        );
+        if profiles.iter().any(|p| p.id == profile.id) {
+            anyhow::bail!(
+                "the service account '{label}' of '{integration}' would be {}, which the \
+                 account's own profile in a project already is; give it another label in \
+                 [integrations.{integration}.service_accounts]",
+                profile.id
+            );
+        }
+        profiles.push(profile);
+    }
+    Ok((profiles, false))
+}
+
 fn token_credentials(
     token: String,
     project: Option<&str>,

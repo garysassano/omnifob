@@ -454,6 +454,74 @@ pub async fn discover(integration: &str, config: &CloudflareConfig) -> Result<Ve
     Ok(profiles)
 }
 
+/// Re-evaluates templates and account filters offline against cached accounts.
+pub(crate) fn discover_offline(
+    integration: &str,
+    config: &CloudflareConfig,
+    cached: &[Profile],
+) -> anyhow::Result<(Vec<Profile>, bool)> {
+    let accounts: Vec<Account> = match &config.account_id {
+        Some(id) => vec![Account {
+            id: id.clone(),
+            name: config.account_name.clone().unwrap_or_else(|| id.clone()),
+        }],
+        None => {
+            let mut list: Vec<Account> = Vec::new();
+            for p in cached {
+                if let Target::Cloudflare {
+                    account_id,
+                    account_name,
+                    ..
+                } = &p.target
+                    && !list.iter().any(|a| a.id == *account_id)
+                {
+                    list.push(Account {
+                        id: account_id.clone(),
+                        name: account_name.clone(),
+                    });
+                }
+            }
+            if list.is_empty() {
+                return Ok((Vec::new(), true));
+            }
+            if let Some(allowed) = &config.accounts {
+                list.retain(|a| allowed.iter().any(|id| id == &a.id));
+                if list.is_empty() {
+                    anyhow::bail!(
+                        "none of the configured Cloudflare accounts matched the cached accounts"
+                    );
+                }
+            }
+            list
+        }
+    };
+
+    let mut profiles = Vec::new();
+    for account in &accounts {
+        for template in templates(config).keys() {
+            profiles.push(Profile::new(
+                integration,
+                &account.name,
+                template,
+                Target::Cloudflare {
+                    account_id: account.id.clone(),
+                    account_name: account.name.clone(),
+                    template: template.clone(),
+                },
+            ));
+        }
+    }
+    crate::profile::disambiguate_accounts(&mut profiles, |target| match target {
+        Target::Cloudflare {
+            account_id,
+            account_name,
+            ..
+        } => Some((account_name, account_id)),
+        _ => None,
+    });
+    Ok((profiles, false))
+}
+
 /// Mints a token for the template and cleans up expired omnifob tokens.
 pub async fn credentials(
     integration: &str,

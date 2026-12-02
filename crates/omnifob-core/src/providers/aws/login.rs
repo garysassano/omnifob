@@ -591,6 +591,49 @@ pub fn discover(integration: &str, config: &AwsLoginConfig) -> Result<Vec<Profil
     Ok(profiles)
 }
 
+/// Re-evaluates configured roles offline against the cached console identity.
+pub(crate) fn discover_offline(
+    integration: &str,
+    config: &AwsLoginConfig,
+    cached: &[Profile],
+) -> anyhow::Result<(Vec<Profile>, bool)> {
+    let Some((account_id, leaf)) = cached.iter().find_map(|p| match &p.target {
+        Target::AwsLogin { account_id } => {
+            let leaf = p.id.rsplit('/').next().unwrap_or("login").to_string();
+            Some((account_id.clone(), leaf))
+        }
+        _ => None,
+    }) else {
+        return Ok((Vec::new(), true));
+    };
+    let account = config.account.clone().unwrap_or_else(|| account_id.clone());
+    let mut profiles = vec![Profile::new(
+        integration,
+        &account,
+        &leaf,
+        Target::AwsLogin { account_id },
+    )];
+    for (label, role) in &config.roles {
+        let profile = Profile::new(
+            integration,
+            label,
+            role.role_name(),
+            Target::AwsLoginRole {
+                label: label.clone(),
+                account_id: role.account_id().to_string(),
+            },
+        );
+        if profile.id == profiles[0].id {
+            anyhow::bail!(
+                "the role '{label}' of '{integration}' would be {}, the signed-in identity's profile; give it another label in [integrations.{integration}.roles]",
+                profile.id
+            );
+        }
+        profiles.push(profile);
+    }
+    Ok((profiles, false))
+}
+
 /// A role assumed with the console sign-in's credentials, which STS counts
 /// as role chaining: 15 minutes to an hour. `ttl` overrides its `duration`.
 pub async fn role_credentials(

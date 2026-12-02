@@ -158,6 +158,47 @@ pub async fn discover(integration: &str, config: &AwsIamConfig) -> Result<Vec<Pr
     Ok(profiles)
 }
 
+/// Re-evaluates configured roles offline against the cached session profile.
+pub(crate) fn discover_offline(
+    integration: &str,
+    config: &AwsIamConfig,
+    cached: &[Profile],
+) -> anyhow::Result<(Vec<Profile>, bool)> {
+    let Some(account_id) = cached.iter().find_map(|p| match &p.target {
+        Target::AwsIamSession { account_id } => Some(account_id.clone()),
+        _ => None,
+    }) else {
+        return Ok((Vec::new(), true));
+    };
+    let account = config.account.clone().unwrap_or_else(|| account_id.clone());
+    let mut profiles = vec![Profile::new(
+        integration,
+        &account,
+        "session",
+        Target::AwsIamSession { account_id },
+    )];
+    for (label, role) in &config.roles {
+        let profile = Profile::new(
+            integration,
+            label,
+            role.role_name(),
+            Target::AwsIamRole {
+                label: label.clone(),
+                account_id: role.account_id().to_string(),
+            },
+        );
+        if profile.id == profiles[0].id {
+            anyhow::bail!(
+                "the role '{label}' of '{integration}' would be {}, the user's session profile; \
+                 give it another label in [integrations.{integration}.roles]",
+                profile.id
+            );
+        }
+        profiles.push(profile);
+    }
+    Ok((profiles, false))
+}
+
 /// The user's session: from the keychain while it lasts, else a new one from
 /// `GetSessionToken`, asking for an MFA code when `mfa_serial` is set. `ttl`
 /// asks for a new session of that length, which is not kept.

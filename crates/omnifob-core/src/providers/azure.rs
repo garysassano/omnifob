@@ -820,6 +820,66 @@ pub async fn discover(integration: &str, config: &AzureConfig) -> Result<Vec<Pro
     Ok(profiles)
 }
 
+/// Re-evaluates `exclude_tenants` and `subscriptions` filters offline against
+/// cached subscriptions.
+pub(crate) fn discover_offline(
+    integration: &str,
+    config: &AzureConfig,
+    cached: &[Profile],
+) -> anyhow::Result<(Vec<Profile>, bool)> {
+    let subs: Vec<(String, String, String)> = cached
+        .iter()
+        .filter_map(|p| match &p.target {
+            Target::Azure {
+                subscription_id,
+                subscription_name,
+                tenant_id,
+            } => Some((
+                subscription_id.clone(),
+                subscription_name.clone(),
+                tenant_id.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    if subs.is_empty() && cached.is_empty() {
+        return Ok((Vec::new(), true));
+    }
+    let mut profiles: Vec<Profile> = Vec::new();
+    for (subscription_id, subscription_name, tenant_id) in subs {
+        let excluded = config
+            .exclude_tenants
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(&tenant_id));
+        let wanted = config.subscriptions.as_ref().is_none_or(|ids| {
+            ids.iter()
+                .any(|id| id.eq_ignore_ascii_case(&subscription_id))
+        });
+        if !excluded && wanted {
+            let target = Target::Azure {
+                subscription_id,
+                subscription_name: subscription_name.clone(),
+                tenant_id,
+            };
+            profiles.push(Profile::new(
+                integration,
+                &subscription_name,
+                "user",
+                target,
+            ));
+        }
+    }
+    crate::profile::disambiguate_accounts(&mut profiles, |target| match target {
+        Target::Azure {
+            subscription_id,
+            subscription_name,
+            ..
+        } => Some((subscription_name, subscription_id)),
+        _ => None,
+    });
+    Ok((profiles, false))
+}
+
 /// A Resource Manager token for a subscription's tenant, with the IDs
 /// Azure's tools read.
 pub async fn credentials(

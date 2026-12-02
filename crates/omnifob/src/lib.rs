@@ -38,8 +38,8 @@ use omnifob_core::providers;
 use omnifob_core::{Config, Error, paths};
 
 use crate::cli::{
-    Cli, CloudflareCommand, Command, CredsFormat, DiscoverCommand, ExportCommand, ImportCommand,
-    VaultCommand,
+    Cli, CloudflareCommand, Command, ConfigCommand, CredsFormat, DiscoverCommand, ExportCommand,
+    ImportCommand, VaultCommand,
 };
 use crate::exec::{creds_output, exec, expiry_note};
 use crate::import_export::{
@@ -398,6 +398,62 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         _ => {}
     }
+    // `fob config check` validates offline and formats errors as JSON when asked.
+    if let Command::Config(ConfigCommand::Check { json }) = &cli.command {
+        let config_file = paths::config_file()?;
+        let result: anyhow::Result<Config> = (|| {
+            if cli.config.is_some()
+                && matches!(std::fs::metadata(&config_file), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Err(omnifob_core::Coded::new(
+                    omnifob_core::Code::ConfigInvalid,
+                    format!("the config file {} does not exist", config_file.display()),
+                )
+                .with("path", config_file.display().to_string())
+                .into());
+            }
+            let config = Config::load(&config_file)?;
+            config.validate_offline().map_err(|e| {
+                omnifob_core::Coded::wrap(
+                    omnifob_core::Code::ConfigInvalid,
+                    format!("validating {}", config_file.display()),
+                    e,
+                )
+                .with("path", config_file.display().to_string())
+            })?;
+            Ok(config)
+        })();
+        return match result {
+            Ok(config) => {
+                if *json {
+                    let value = serde_json::json!({
+                        "ok": true,
+                        "path": config_file,
+                        "integrations": config.integrations.len(),
+                    });
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                } else {
+                    let count = config.integrations.len();
+                    let noun = if count == 1 {
+                        "integration"
+                    } else {
+                        "integrations"
+                    };
+                    println!("ok   {} ({count} {noun})", config_file.display());
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(e) if *json => {
+                let mut value = error_json(&e);
+                if let Some(obj) = value.as_object_mut() {
+                    obj.insert("ok".into(), false.into());
+                }
+                println!("{}", serde_json::to_string_pretty(&value)?);
+                Ok(ExitCode::FAILURE)
+            }
+            Err(e) => Err(e),
+        };
+    }
     // A config named with `--config` has to exist, so a mistyped path is not
     // taken for an empty config. `fob import --write` and `fob add` may
     // create it.
@@ -453,7 +509,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             }
             if wait {
                 app.login_wait(&integration).await?;
-                app.sync(std::slice::from_ref(&integration), false).await?;
+                app.sync(std::slice::from_ref(&integration), false, false)
+                    .await?;
                 return Ok(ExitCode::SUCCESS);
             }
             app.login(
@@ -465,7 +522,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 force,
             )
             .await?;
-            app.sync(std::slice::from_ref(&integration), false).await?;
+            app.sync(std::slice::from_ref(&integration), false, false)
+                .await?;
         }
         Command::Logout { all: true, .. } => app.logout_all().await?,
         Command::Logout { integration, .. } => {
@@ -545,7 +603,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             .await?
         }
         Command::Rename { old, new } => app.rename(&old, &new)?,
-        Command::Sync { integrations, json } => app.sync(&integrations, json).await?,
+        Command::Sync {
+            integrations,
+            dry_run,
+            json,
+        } => app.sync(&integrations, dry_run, json).await?,
         Command::List {
             query: words,
             json,
@@ -744,7 +806,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let words = query(&profile);
             app.revoke(by.pick(&words)).await?
         }
-        Command::Use { .. } | Command::Unuse | Command::Activate { .. } | Command::Vault(_) => {
+        Command::Use { .. }
+        | Command::Unuse
+        | Command::Activate { .. }
+        | Command::Vault(_)
+        | Command::Config(_) => {
             unreachable!("handled before loading the config")
         }
         Command::Cloudflare(CloudflareCommand::AddTemplate {

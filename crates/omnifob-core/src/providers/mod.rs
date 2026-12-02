@@ -15,6 +15,59 @@ use jiff::Timestamp;
 use self::aws::partition::Partition;
 use crate::{Config, Credentials, Error, Integration, Profile, Result, Target, store};
 
+/// Result of evaluating an integration's rules offline against cached
+/// discovery results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineDiscovery {
+    pub profiles: Vec<Profile>,
+    /// True when the integration needs a live `fob sync` to discover its base
+    /// accounts, projects, or subscriptions and no cached entry exists yet.
+    pub needs_sync: bool,
+}
+
+/// Evaluates `integration`'s rules offline against `cached` profiles, without
+/// touching the network or keychain.
+pub fn discover_offline(
+    name: &str,
+    integration: &Integration,
+    cached: &[Profile],
+) -> anyhow::Result<OfflineDiscovery> {
+    let (profiles, needs_sync) = match integration {
+        Integration::AwsSso(config) => aws::sso::discover_offline(name, config, cached)?,
+        Integration::AwsIam(config) => aws::iam::discover_offline(name, config, cached)?,
+        Integration::AwsLogin(config) => aws::login::discover_offline(name, config, cached)?,
+        Integration::Cloudflare(config) => cloudflare::discover_offline(name, config, cached)?,
+        Integration::Gcp(config) => gcp::discover_offline(name, config, cached)?,
+        Integration::Azure(config) => azure::discover_offline(name, config, cached)?,
+        Integration::Token(config) => (token::discover(name, config), false),
+        Integration::Command(config) => (command::discover(name, config), false),
+        Integration::GitHub(config) => {
+            let orgs = cached
+                .iter()
+                .find_map(|p| match &p.target {
+                    Target::GitHub { orgs, .. } => Some(orgs.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            let profile = Profile::new(
+                name,
+                &config.username,
+                "github",
+                Target::GitHub {
+                    login: config.username.clone(),
+                    orgs,
+                },
+            );
+            (vec![profile], false)
+        }
+    };
+    crate::profile::check_unique_ids(name, &profiles)?;
+    Ok(OfflineDiscovery {
+        profiles,
+        needs_sync,
+    })
+}
+
 /// Discovers every profile an integration offers.
 pub async fn discover(name: &str, integration: &Integration) -> Result<Vec<Profile>> {
     let profiles = discover_unchecked(name, integration).await?;
