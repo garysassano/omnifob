@@ -135,7 +135,7 @@ Agents run each command in a fresh shell with no one at the terminal, and everyt
 
 - hands credentials to the command but never prints them: `fob exec acme/dev/ReadOnly -- aws s3 ls`;
 - never prompts and takes only full profile ids, so a command does exactly what it says and permission rules can match it;
-- gives agents only the profiles you allow, optionally with shorter lifetimes, AWS credentials narrowed by a scope-down policy (`aws_policy`), and Cloudflare tokens revoked when the command ends;
+- gives agents only the profiles you allow, optionally with shorter lifetimes, AWS credentials narrowed by a scope-down policy (`[[agent.aws_policies]]`), and Cloudflare tokens revoked when the command ends;
 - optionally marks their sessions at the provider (`[agent] mark = true` puts `omnifob-agent` in CloudTrail and Cloudflare token names; off by default);
 - ends every failure with a `fob-error:` JSON line carrying a stable code (`login_required`, `mfa_required`, ...) and the command to run, and exits with status 3 when you need to sign in again (`fob exec` keeps 125).
 
@@ -143,7 +143,10 @@ Agents run each command in a fresh shell with no one at the terminal, and everyt
 [agent]
 profiles = ["acme/dev/*", "*/*/ReadOnly"]   # what agents may use
 max_ttl = "15m"                             # and for how long
-aws_policy_file = "~/.config/omnifob/agent-readonly.json"  # optional: narrow AWS credentials further
+
+[[agent.aws_policies]]                      # optional: narrow AWS credentials further
+profiles = ["*/*/*"]
+policy_file = "~/.config/omnifob/agent-readonly.json"
 ```
 
 Install the skill that teaches agents all this with `npx skills add garysassano/omnifob`. [Coding agents](docs/guides/agents.md) has the details, the error codes and the audit log.

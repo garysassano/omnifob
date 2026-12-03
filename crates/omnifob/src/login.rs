@@ -571,12 +571,11 @@ impl App {
         eprintln!();
     }
 
-    /// Registers the OAuth app that `name`, a `sign_in = "oauth"` integration
+    /// Registers the OAuth app that `name`, an `oauth_app = "own"` integration
     /// without `client_id`, signs in through: one of its own, on account
-    /// `username`, as `sign_in = "app"` creates a GitHub App per account.
-    /// GitHub shows an app's owner when someone approves it, so an app shared
-    /// with another integration ties the two accounts together; one is used
-    /// only when the person confirms. Saves the client ID in the
+    /// `username`. GitHub shows an app's owner when someone approves it, so an
+    /// app shared with another integration ties the two accounts together; one
+    /// is used only when the person confirms. Saves the client ID in the
     /// integration's table of the config.
     fn github_oauth_app(
         &self,

@@ -208,9 +208,6 @@ pub async fn login(
     config: &CloudflareConfig,
     token: &str,
 ) -> anyhow::Result<Option<Timestamp>> {
-    if config.minting() == CloudflareTokenType::Account && config.account_id.is_none() {
-        bail!("token_type = \"account\" needs account_id in the integration config");
-    }
     let account_id = config.account_id.as_deref().unwrap_or_default();
     let client = Client::new(api_base(), token.trim());
     let id = client
