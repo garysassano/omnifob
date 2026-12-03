@@ -400,7 +400,9 @@ async fn keep_token(
             client_secret: registration.client_secret,
             client_expires_at: registration.expires_at,
         },
-    )
+    )?;
+    crate::providers::ended::clear(integration);
+    Ok(())
 }
 
 /// The stored registration for `flow` while it is valid and matches the
@@ -692,7 +694,7 @@ pub fn session_matches(integration: &str, config: &AwsSsoConfig) -> anyhow::Resu
 
 fn load(integration: &str, config: &AwsSsoConfig) -> Result<SsoToken> {
     let Some(token) = store::get::<SsoToken>(&token_key(integration))? else {
-        return Err(Error::not_signed_in(integration));
+        return Err(crate::providers::ended::not_signed_in(integration));
     };
     if token.start_url != config.start_url || token.region != config.sso_region {
         return Err(Error::needs_login(
@@ -815,10 +817,6 @@ async fn renewed_token(
         // Still valid for a while; renewal is tried again on the next use.
         return Ok(token);
     }
-    if rejected.is_some() || refused {
-        // Neither the token nor a refresh is accepted: the session is over.
-        drop_if_current(integration, &token.access_token);
-    }
     let reason = if rejected.is_some() {
         format!(
             "IAM Identity Center no longer accepts the sign-in for '{integration}' (revoked, or the session ended)"
@@ -830,6 +828,10 @@ async fn renewed_token(
     } else {
         format!("the sign-in for '{integration}' has expired")
     };
+    if rejected.is_some() || refused {
+        // Neither the token nor a refresh is accepted: the session is over.
+        drop_if_current(integration, &token.access_token, &reason);
+    }
     Err(Error::needs_login(integration, reason).into())
 }
 
@@ -965,22 +967,22 @@ where
         Ok(value) => Ok(value),
         Err(PortalError::Other(e)) => Err(e.into()),
         Err(PortalError::Unauthorized) => {
-            drop_if_current(integration, &renewed.access_token);
-            Err(Error::needs_login(
-                integration,
-                format!("IAM Identity Center refuses the sign-in for '{integration}'"),
-            ))
+            let reason = format!("IAM Identity Center refuses the sign-in for '{integration}'");
+            drop_if_current(integration, &renewed.access_token, &reason);
+            Err(Error::needs_login(integration, reason))
         }
     }
 }
 
 /// Deletes the stored session if it still holds `access_token`, so a session
-/// another process has just renewed is never thrown away.
-fn drop_if_current(integration: &str, access_token: &str) {
+/// another process has just renewed is never thrown away, and notes `reason`
+/// for the calls that come after.
+fn drop_if_current(integration: &str, access_token: &str, reason: &str) {
     if let Ok(Some(stored)) = store::get::<SsoToken>(&token_key(integration))
         && stored.access_token == access_token
+        && store::delete(&token_key(integration)).unwrap_or(false)
     {
-        let _ = store::delete(&token_key(integration));
+        crate::providers::ended::record(integration, reason);
     }
 }
 

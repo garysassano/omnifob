@@ -2722,6 +2722,37 @@ async fn status_says_why_an_integration_is_signed_out_and_how_to_fix_it() {
     assert_eq!(acme["signed_in"], false, "{acme}");
     assert_eq!(acme["reason"], "signed_out", "{acme}");
     assert_eq!(acme["run"], "fob login acme", "{acme}");
+
+    // A session fob dropped because the provider ended it says so, and
+    // every later command repeats why.
+    let ended = fob.root.join("state").join("omnifob").join("ended");
+    std::fs::create_dir_all(&ended).unwrap();
+    std::fs::write(
+        ended.join("acme.json"),
+        r#"{"detected_at":"2026-01-01T00:00:00Z","reason":"the IAM Identity Center session for 'acme' has ended"}"#,
+    )
+    .unwrap();
+    let (stdout, _) = fob.ok(&["status"]);
+    assert!(
+        stdout.contains("signed out (session ended, found "),
+        "{stdout}"
+    );
+    let (stdout, _) = fob.ok(&["status", "--json"]);
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    let acme = body["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "acme")
+        .unwrap();
+    assert_eq!(acme["reason"], "session_expired", "{acme}");
+    let error = error_line(&fob.run_as_agent(&["exec", "acme/prod/Admin", "--", "true"]));
+    assert_eq!(error["code"], "login_required", "{error}");
+    assert_eq!(
+        error["message"],
+        "getting credentials for acme/prod/Admin: the IAM Identity Center session for 'acme' has ended; run `fob login acme`",
+        "{error}"
+    );
 }
 
 /// `fob list` labels each profile's environment and access level, from

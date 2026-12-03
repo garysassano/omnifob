@@ -5,6 +5,7 @@ pub mod aws;
 pub mod azure;
 pub mod cloudflare;
 pub mod command;
+pub mod ended;
 pub mod gcp;
 pub mod github;
 pub mod token;
@@ -168,6 +169,8 @@ pub async fn revoke_all(
 
 /// Removes the stored sign-in of an integration; returns whether one existed.
 pub fn logout(name: &str, integration: &Integration) -> anyhow::Result<bool> {
+    // A sign-out the user asked for is just that: no ended session to tell of.
+    ended::clear(name);
     match integration {
         Integration::AwsSso(_) => aws::sso::logout(name),
         Integration::AwsIam(_) => aws::iam::logout(name),
@@ -185,9 +188,12 @@ pub fn logout(name: &str, integration: &Integration) -> anyhow::Result<bool> {
 /// Why an integration has no usable sign-in stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignedOutReason {
-    /// No sign-in is stored: never signed in, signed out with `fob logout`,
-    /// or a session that ended and was cleared. Which one is not recorded.
+    /// No sign-in is stored: never signed in, or signed out with `fob
+    /// logout`. Which one is not recorded.
     NotSignedIn,
+    /// fob dropped a session the provider would no longer renew;
+    /// [`ended::get`] says why and when.
+    Ended,
     /// A sign-in is stored in a shape this release cannot read.
     OlderRelease,
 }
@@ -206,6 +212,16 @@ pub enum SignIn {
 }
 
 pub fn sign_in(name: &str, integration: &Integration) -> anyhow::Result<SignIn> {
+    let state = stored_sign_in(name, integration)?;
+    Ok(match state {
+        SignIn::SignedOut(SignedOutReason::NotSignedIn) if ended::get(name).is_some() => {
+            SignIn::SignedOut(SignedOutReason::Ended)
+        }
+        state => state,
+    })
+}
+
+fn stored_sign_in(name: &str, integration: &Integration) -> anyhow::Result<SignIn> {
     match integration {
         Integration::AwsSso(_) => aws::sso::sign_in_state(name),
         Integration::AwsLogin(_) => aws::login::sign_in_state(name),
@@ -1200,6 +1216,12 @@ pub async fn revoke(config: &Config, profile: &Profile) -> Result<Revoked> {
 
 /// Moves an integration's stored sign-in to a new integration name.
 pub fn rename_sign_in(old: &str, new: &str, integration: &Integration) -> anyhow::Result<bool> {
+    let moved = rename_stored_sign_in(old, new, integration)?;
+    ended::rename(old, new);
+    Ok(moved)
+}
+
+fn rename_stored_sign_in(old: &str, new: &str, integration: &Integration) -> anyhow::Result<bool> {
     match integration {
         Integration::AwsSso(_)
         | Integration::AwsIam(_)

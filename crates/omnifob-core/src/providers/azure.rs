@@ -342,6 +342,7 @@ async fn keep_sign_in(
     // sign-in it read.
     let _lock = store::lock(&lock_name(integration), TOKEN_LOCK_TIMEOUT).await?;
     store::set(&token_key(integration), &stored)?;
+    crate::providers::ended::clear(integration);
     Ok(username)
 }
 
@@ -469,7 +470,8 @@ async fn poll_device(pending: &PendingDevice) -> anyhow::Result<TokenResponse> {
 }
 
 fn stored(integration: &str) -> Result<Stored> {
-    store::get::<Stored>(&token_key(integration))?.ok_or_else(|| Error::not_signed_in(integration))
+    store::get::<Stored>(&token_key(integration))?
+        .ok_or_else(|| crate::providers::ended::not_signed_in(integration))
 }
 
 fn lock_name(integration: &str) -> String {
@@ -481,12 +483,14 @@ fn lock_name(integration: &str) -> String {
 const TOKEN_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Deletes the stored sign-in if it still holds `refresh_token`, so one
-/// stored meanwhile is kept.
-fn drop_if_current(integration: &str, refresh_token: &str) {
+/// stored meanwhile is kept, and notes `reason` for the calls that come
+/// after.
+fn drop_if_current(integration: &str, refresh_token: &str, reason: &str) {
     if let Ok(Some(stored)) = store::get::<Stored>(&token_key(integration))
         && stored.refresh_token == refresh_token
+        && store::delete(&token_key(integration)).unwrap_or(false)
     {
-        let _ = store::delete(&token_key(integration));
+        crate::providers::ended::record(integration, reason);
     }
 }
 
@@ -557,14 +561,12 @@ async fn scope_token(integration: &str, tenant: &str, scope: &str) -> Result<(St
             if (e.error == "invalid_grant" && tenant == stored.tenant_id)
                 || e.ends_the_sign_in() =>
         {
-            drop_if_current(integration, &stored.refresh_token);
-            return Err(Error::needs_login(
-                integration,
-                format!(
-                    "Entra ID ended the sign-in of '{integration}': {}",
-                    e.detail()
-                ),
-            ));
+            let reason = format!(
+                "Entra ID ended the sign-in of '{integration}': {}",
+                e.detail()
+            );
+            drop_if_current(integration, &stored.refresh_token, &reason);
+            return Err(Error::needs_login(integration, reason));
         }
         Exchange::Refused(e) => {
             return Err(anyhow!(
