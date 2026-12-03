@@ -170,7 +170,7 @@ pub fn add_cloudflare_template(
     if table
         .get("type")
         .and_then(|t| t.as_str())
-        .is_none_or(|t| !t.starts_with("cloudflare-"))
+        .is_none_or(|t| t != "cloudflare")
     {
         bail!("'{integration}' is not a cloudflare integration");
     }
@@ -449,7 +449,7 @@ mod tests {
 
     #[test]
     fn renames_keep_comments_order_and_subtables() {
-        let text = "# mine\n[integrations.mine] # personal\ntype = \"aws-sso\"\nstart_url = \"https://a.awsapps.com/start\"\nsso_region = \"eu-west-1\"\n\n[integrations.mine.chained.lab]\nvia_account_id = \"111111111111\"\nvia_role = \"A\"\nrole_arn = \"arn:aws:iam::222222222222:role/R\"\n\n[integrations.cf]\ntype = \"cloudflare-token\"\n";
+        let text = "# mine\n[integrations.mine] # personal\ntype = \"aws-sso\"\nstart_url = \"https://a.awsapps.com/start\"\nsso_region = \"eu-west-1\"\n\n[integrations.mine.chained.lab]\nvia_account_id = \"111111111111\"\nvia_role = \"A\"\nrole_arn = \"arn:aws:iam::222222222222:role/R\"\n\n[integrations.cf]\ntype = \"cloudflare\"\nsign_in = \"token\"\n";
         let renamed = rename_integration(text, "mine", "aws").unwrap();
         assert_eq!(
             renamed.text,
@@ -527,7 +527,7 @@ color = "red"
 
     #[test]
     fn adds_cloudflare_templates() {
-        let text = "# mine\n[integrations.cf] # work\ntype = \"cloudflare-token\"\n\n[integrations.mine]\ntype = \"aws-sso\"\nstart_url = \"https://a.awsapps.com/start\"\nsso_region = \"eu-west-1\"\n";
+        let text = "# mine\n[integrations.cf] # work\ntype = \"cloudflare\"\nsign_in = \"token\"\n\n[integrations.mine]\ntype = \"aws-sso\"\nstart_url = \"https://a.awsapps.com/start\"\nsso_region = \"eu-west-1\"\n";
         let template = CloudflareTemplate {
             permissions: vec!["Pages Write".into(), "Zone Read".into()],
             optional: vec![],
@@ -570,7 +570,7 @@ color = "red"
 
     #[test]
     fn replaced_templates_keep_their_place_and_comments() {
-        let text = "[integrations.cf]\ntype = \"cloudflare-token\"\n\n# Pages deploys\n[integrations.cf.templates.pages] # CI\n# what CI needs\npermissions = [\"Pages Write\"] # deploy\nttl = \"1h\"\n\n[integrations.mine]\ntype = \"aws-sso\"\nstart_url = \"https://a.awsapps.com/start\"\nsso_region = \"eu-west-1\"\n";
+        let text = "[integrations.cf]\ntype = \"cloudflare\"\nsign_in = \"token\"\n\n# Pages deploys\n[integrations.cf.templates.pages] # CI\n# what CI needs\npermissions = [\"Pages Write\"] # deploy\nttl = \"1h\"\n\n[integrations.mine]\ntype = \"aws-sso\"\nstart_url = \"https://a.awsapps.com/start\"\nsso_region = \"eu-west-1\"\n";
         let template = CloudflareTemplate {
             permissions: vec!["Pages Write".into(), "Zone Read".into()],
             ..Default::default()
@@ -587,7 +587,7 @@ color = "red"
 
     #[test]
     fn inline_tables_are_edited_in_place() {
-        let text = "[integrations]\ncf = { type = \"cloudflare-token\", templates = { dns = { permissions = [\"DNS Write\"] } } }\nmine = { type = \"aws-sso\", start_url = \"https://a.awsapps.com/start\", sso_region = \"eu-west-1\" }\n";
+        let text = "[integrations]\ncf = { type = \"cloudflare\", sign_in = \"token\", templates = { dns = { permissions = [\"DNS Write\"] } } }\nmine = { type = \"aws-sso\", start_url = \"https://a.awsapps.com/start\", sso_region = \"eu-west-1\" }\n";
         let template = CloudflareTemplate {
             permissions: vec!["Pages Write".into()],
             ..Default::default()
@@ -603,7 +603,7 @@ color = "red"
         let renamed = rename_integration(text, "mine", "aws").unwrap();
         assert_eq!(renamed.text, text.replace("\nmine = ", "\naws = "));
 
-        let whole = "integrations = { cf = { type = \"cloudflare-token\" } }\n";
+        let whole = "integrations = { cf = { type = \"cloudflare\", sign_in = \"token\" } }\n";
         let added = add_cloudflare_template(whole, "cf", "pages", &template, false).unwrap();
         assert!(Config::parse(&added).is_ok(), "{added}");
         let renamed = rename_integration(whole, "cf", "c").unwrap();
@@ -614,7 +614,7 @@ color = "red"
 
         // An inline template inside a normal `[integrations.cf.templates]`
         // table stays inline and keeps its comment when replaced.
-        let mixed = "[integrations.cf]\ntype = \"cloudflare-token\"\n[integrations.cf.templates]\npages = { permissions = [\"Pages Write\"] } # deploy\n";
+        let mixed = "[integrations.cf]\ntype = \"cloudflare\"\nsign_in = \"token\"\n[integrations.cf.templates]\npages = { permissions = [\"Pages Write\"] } # deploy\n";
         let replaced = add_cloudflare_template(
             mixed,
             "cf",
@@ -660,7 +660,8 @@ color = "red"
             )
         );
         // An existing file keeps its text, comments included.
-        let existing = "# mine\n[integrations.cf] # work\ntype = \"cloudflare-token\"\n";
+        let existing =
+            "# mine\n[integrations.cf] # work\ntype = \"cloudflare\"\nsign_in = \"token\"\n";
         let text = add_integration(existing, "john.doe", "gcp", &[]).unwrap();
         assert_eq!(
             text,

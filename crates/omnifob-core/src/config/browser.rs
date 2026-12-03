@@ -1267,7 +1267,8 @@ mod tests {
     #[test]
     fn a_browser_must_exist_and_be_described_fully() {
         let error = |text: &str| Config::parse(text).unwrap_err().to_string();
-        let integration = "[integrations.c]\ntype = \"cloudflare-token\"\nbrowser = \"work\"\n";
+        let integration =
+            "[integrations.c]\ntype = \"cloudflare\"\nsign_in = \"token\"\nbrowser = \"work\"\n";
         assert_eq!(
             error(integration),
             "integration 'c' opens in browser 'work', which [browsers] does not define (defined: none) \
@@ -1275,7 +1276,8 @@ mod tests {
              thorium, opera, arc, firefox, zen, librewolf, waterfox, floorp, safari, orion)"
         );
         // `command` needs a table: it has no program of its own.
-        let command = "[integrations.c]\ntype = \"cloudflare-token\"\nbrowser = \"command\"\n";
+        let command =
+            "[integrations.c]\ntype = \"cloudflare\"\nsign_in = \"token\"\nbrowser = \"command\"\n";
         assert!(error(command).contains("is not a browser type fob knows"));
         for (body, message) in [
             (

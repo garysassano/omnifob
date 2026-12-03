@@ -1,15 +1,17 @@
 # Cloudflare
 
-omnifob mints short-lived Cloudflare API tokens, scoped by permission name, from one sign-in. There are two ways to sign in, each its own integration type; templates, profiles and minting are the same for both:
+omnifob mints short-lived Cloudflare API tokens, scoped by permission name, from one sign-in. An integration has `type = "cloudflare"` and signs in one of two ways, which `sign_in` picks; templates, profiles and minting are the same for both:
 
-- `cloudflare-oauth`: in the browser, like `wrangler login`. You pick the accounts on Cloudflare's consent page, and fob renews the sign-in by itself.
-- `cloudflare-token`: a bootstrap token you create once in the dashboard and paste. Works without a browser, and can be owned by an account rather than by you.
+- `sign_in = "oauth"` (the default): in the browser, like `wrangler login`. You pick the accounts on Cloudflare's consent page, and fob renews the sign-in by itself.
+- `sign_in = "token"`: a bootstrap token you create once in the dashboard and paste. Works without a browser, and can be owned by an account rather than by you.
+
+Before 0.20.0 these were the types `cloudflare-oauth` and `cloudflare-token`; a config that still names them fails to load and says what to write instead.
 
 ## Browser sign-in
 
 ```toml
 [integrations.cf]
-type = "cloudflare-oauth"
+type = "cloudflare"
 client_id = "..."
 session = "12h"   # optional: sign in again after this long
 ```
@@ -51,7 +53,8 @@ A bootstrap token without an expiry works forever and needs no second factor, so
 
 ```toml
 [integrations.cf]
-type = "cloudflare-token"
+type = "cloudflare"
+sign_in = "token"
 token_type = "account"
 account_id = "..."
 session = "12h"
@@ -95,7 +98,8 @@ Four template settings narrow what a minted token can do beyond its permissions:
 
 ```toml
 [integrations.cf]
-type = "cloudflare-token"
+type = "cloudflare"
+sign_in = "token"
 ips = ["current"]                  # every template: usable only from here
 
 [integrations.cf.templates.backups]

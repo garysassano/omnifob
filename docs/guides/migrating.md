@@ -125,14 +125,14 @@ This signs in as `az login` does, with az's own client, and finds every subscrip
 The quickest start is a bootstrap token, created once in the dashboard (`fob login` opens the page):
 
 ```sh
-fob add cloudflare-token cf
+fob add cloudflare cf --sign-in token
 fob login cf                              # opens the dashboard; paste the bootstrap token
 fob exec cf workers -- wrangler deploy    # CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID for this command
 fob exec cf workers --revoke -- wrangler deploy   # a token deleted as soon as the command ends
 wrangler logout                           # once fob works, drop wrangler's own long-lived sign-in
 ```
 
-A browser sign-in like `wrangler login` (`fob add cloudflare-oauth`) needs an OAuth client registered in your account once. The [Cloudflare guide](cloudflare.md) covers both, account-owned bootstrap tokens, sessions and your own templates (`fob cf add-template`).
+A browser sign-in like `wrangler login` (`fob add cloudflare`) needs an OAuth client registered in your account once. The [Cloudflare guide](cloudflare.md) covers both, account-owned bootstrap tokens, sessions and your own templates (`fob cf add-template`).
 
 Long-lived API tokens kept in `.env` files or CI-like shell profiles can go the same way: a template with the same permissions, and `fob exec` in front of the command.
 

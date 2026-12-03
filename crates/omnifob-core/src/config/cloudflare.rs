@@ -22,7 +22,7 @@ pub struct CloudflareConfig {
     /// exclusive with `account_id`.
     #[serde(default)]
     pub accounts: Option<Vec<String>>,
-    /// `cloudflare-token`: who owns minted tokens, the user or the account.
+    /// `sign_in = "token"`: who owns minted tokens, the user or the account.
     // OAuth leaves it at the default yet mints account-owned tokens, so code
     // that acts on the owner reads `CloudflareConfig::minting` instead.
     #[serde(default)]
@@ -45,15 +45,16 @@ pub struct CloudflareConfig {
     #[serde(default, with = "opt_duration")]
     #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub session: Option<SignedDuration>,
-    /// `cloudflare-oauth`: the OAuth client to sign in with.
+    /// `sign_in = "oauth"`: the OAuth client to sign in with.
     #[serde(default)]
     pub client_id: Option<String>,
-    /// `cloudflare-oauth`: scopes requested at sign-in; defaults to the ones
+    /// `sign_in = "oauth"`: scopes requested at sign-in; defaults to the ones
     /// minting needs.
     #[serde(default)]
     pub scopes: Option<Vec<String>>,
-    /// Set from the integration's `type`.
-    #[serde(skip)]
+    /// How omnifob signs in: `oauth` (the default), in the browser through
+    /// your OAuth client, or `token`, with a bootstrap API token you create.
+    #[serde(default)]
     pub sign_in: CloudflareSignIn,
     /// The browser in `[browsers]` that this integration's sign-ins and
     /// consoles open in; by default the system's.
@@ -62,15 +63,17 @@ pub struct CloudflareConfig {
 }
 
 /// How a Cloudflare integration signs in.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "lowercase")]
 pub enum CloudflareSignIn {
-    /// `cloudflare-token`: a bootstrap API token made in the dashboard.
+    /// The browser, through an OAuth client, as wrangler signs in. Tokens
+    /// are minted as account-owned tokens in each account approved on the
+    /// consent page.
     #[default]
-    Token,
-    /// `cloudflare-oauth`: the browser, through an OAuth client, as wrangler
-    /// signs in. Tokens are minted as account-owned tokens in each account
-    /// approved on the consent page.
     Oauth,
+    /// A bootstrap API token made in the dashboard.
+    Token,
 }
 
 impl CloudflareConfig {
@@ -305,31 +308,48 @@ mod tests {
     use crate::config::*;
 
     #[test]
-    fn cloudflare_types_pick_the_sign_in() {
+    fn sign_in_picks_how_cloudflare_signs_in() {
         let cf = |text: &str| match Config::parse(text)?.integrations.remove("c").unwrap() {
             Integration::Cloudflare(c) => Ok::<_, anyhow::Error>(c),
             _ => unreachable!(),
         };
-        let oauth =
-            cf("[integrations.c]\ntype = \"cloudflare-oauth\"\nclient_id = \"x\"\n").unwrap();
+        let error = |text: &str| format!("{:#}", Config::parse(text).unwrap_err());
+        // The browser by default, which needs the OAuth client.
+        let oauth = cf("[integrations.c]\ntype = \"cloudflare\"\nclient_id = \"x\"\n").unwrap();
         assert!(oauth.uses_oauth());
         assert_eq!(oauth.minting(), CloudflareTokenType::Account);
-        let token = cf("[integrations.c]\ntype = \"cloudflare-token\"\n").unwrap();
+        assert!(
+            error("[integrations.c]\ntype = \"cloudflare\"\n").contains("client_id is required")
+        );
+        let token = cf("[integrations.c]\ntype = \"cloudflare\"\nsign_in = \"token\"\n").unwrap();
         assert!(!token.uses_oauth());
         assert_eq!(token.minting(), CloudflareTokenType::User);
-        assert!(cf("[integrations.c]\ntype = \"cloudflare-token\"\nclient_id = \"x\"\n").is_err());
         assert!(
-            cf("[integrations.c]\ntype = \"cloudflare-oauth\"\ntoken_type = \"account\"\n")
-                .is_err()
+            error(
+                "[integrations.c]\ntype = \"cloudflare\"\nsign_in = \"token\"\nclient_id = \"x\"\n"
+            )
+            .contains("client_id and scopes belong to sign_in = \"oauth\"")
         );
-        assert!(Config::parse("[integrations.c]\ntype = \"cloudflare\"\n").is_err());
+        assert!(
+            error("[integrations.c]\ntype = \"cloudflare\"\nclient_id = \"x\"\ntoken_type = \"account\"\n")
+                .contains("token_type only applies to sign_in = \"token\"")
+        );
+        // The types before 0.20.0 say what they became.
+        assert!(
+            error("[integrations.c]\ntype = \"cloudflare-token\"\naccount_id = \"a\"\n")
+                .contains("is now type = \"cloudflare\" with sign_in = \"token\"")
+        );
+        assert!(
+            error("[integrations.c]\ntype = \"cloudflare-oauth\"\nclient_id = \"x\"\n")
+                .contains("is now type = \"cloudflare\" (sign_in = \"oauth\" is the default)")
+        );
     }
 
     #[test]
     fn account_ids_and_buckets_fit_their_urls() {
         let cf = |extra: &str| {
             Config::parse(&format!(
-                "[integrations.c]\ntype = \"cloudflare-token\"\n{extra}\n"
+                "[integrations.c]\ntype = \"cloudflare\"\nsign_in = \"token\"\n{extra}\n"
             ))
             .map_err(|e| format!("{e:#}"))
         };
@@ -349,9 +369,9 @@ mod tests {
 
     #[test]
     fn cloudflare_keys_are_checked() {
-        let cf = |kind: &str, extra: &str| {
+        let cf = |sign_in: &str, extra: &str| {
             Config::parse(&format!(
-                "[integrations.c]\ntype = \"cloudflare-{kind}\"\n{extra}\n"
+                "[integrations.c]\ntype = \"cloudflare\"\nsign_in = \"{sign_in}\"\n{extra}\n"
             ))
             .map_err(|e| format!("{e:#}"))
         };

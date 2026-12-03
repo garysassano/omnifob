@@ -1,4 +1,4 @@
-//! Browser sign-in for Cloudflare (`type = "cloudflare-oauth"`).
+//! Browser sign-in for Cloudflare (`type = "cloudflare"`, `sign_in = "oauth"`).
 //!
 //! The same flow as `wrangler login`: Authorization Code with PKCE and a
 //! localhost callback, then silent renewal with the refresh token. Cloudflare
@@ -666,10 +666,9 @@ mod tests {
 
     #[test]
     fn account_owned_oauth_skips_user_details_read() {
-        let cfg = crate::Config::parse(
-            "[integrations.cf]\ntype = \"cloudflare-oauth\"\nclient_id = \"cid\"\n",
-        )
-        .unwrap();
+        let cfg =
+            crate::Config::parse("[integrations.cf]\ntype = \"cloudflare\"\nclient_id = \"cid\"\n")
+                .unwrap();
         let crate::Integration::Cloudflare(cf) = &cfg.integrations["cf"] else {
             panic!()
         };

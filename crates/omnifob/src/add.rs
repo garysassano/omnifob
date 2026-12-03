@@ -19,8 +19,10 @@ pub(crate) const KINDS: &[(&str, &str)] = &[
     ("aws-iam", "AWS IAM user with an access key"),
     ("gcp", "Google Cloud"),
     ("azure", "Azure (Entra ID)"),
-    ("cloudflare-token", "Cloudflare, with a bootstrap token"),
-    ("cloudflare-oauth", "Cloudflare, with a browser sign-in"),
+    (
+        "cloudflare",
+        "Cloudflare, in the browser or with a bootstrap token",
+    ),
     ("github", "GitHub account, for gh, git and other tools"),
 ];
 
@@ -134,23 +136,19 @@ fn check_options(kind: Kind, args: &AddArgs) -> anyhow::Result<()> {
         ("--tenant", args.tenant.is_some(), &["azure"]),
         ("--username", args.username.is_some(), &["github"]),
         ("--project", !args.projects.is_empty(), &["gcp"]),
-        ("--sign-in", args.sign_in.is_some(), &["github"]),
+        (
+            "--sign-in",
+            args.sign_in.is_some(),
+            &["github", "cloudflare"],
+        ),
         ("--oauth-app", args.oauth_app.is_some(), &["github"]),
         (
             "--client-id",
             args.client_id.is_some(),
-            &["cloudflare-oauth", "github"],
+            &["cloudflare", "github"],
         ),
-        (
-            "--token-type",
-            args.token_type.is_some(),
-            &["cloudflare-token"],
-        ),
-        (
-            "--account-id",
-            args.account_id.is_some(),
-            &["cloudflare-token"],
-        ),
+        ("--token-type", args.token_type.is_some(), &["cloudflare"]),
+        ("--account-id", args.account_id.is_some(), &["cloudflare"]),
         ("--var", !args.vars.is_empty(), &["token"]),
     ];
     for (option, set, types) in given {
@@ -166,6 +164,24 @@ fn check_options(kind: Kind, args: &AddArgs) -> anyhow::Result<()> {
     }
     if args.account_id.is_some() && args.token_type != Some(AddTokenType::Account) {
         bail!("--account-id needs --token-type account");
+    }
+    if ty == "cloudflare" {
+        match args.sign_in {
+            Some(AddGitHubSignIn::App) => bail!("--sign-in app applies only to github"),
+            Some(AddGitHubSignIn::Token) if args.client_id.is_some() => {
+                bail!("--client-id applies to --sign-in oauth, the browser sign-in")
+            }
+            Some(AddGitHubSignIn::Oauth) if args.token_type.is_some() => {
+                bail!("--token-type and --account-id apply to --sign-in token, a bootstrap token")
+            }
+            _ => {}
+        }
+        if args.client_id.is_some() && args.token_type.is_some() {
+            bail!(
+                "--client-id is for the browser sign-in and --token-type for a bootstrap token; \
+                 give one"
+            );
+        }
     }
     if ty == "github"
         && (args.client_id.is_some() || args.oauth_app.is_some())
@@ -413,52 +429,75 @@ fn keys(
             push("oauth_app", oauth_app.map(|app| app.as_str().into()));
             push("client_id", args.client_id.take());
         }
-        Kind::Type("cloudflare-oauth") => {
-            if args.client_id.is_none() && ask.interactive {
-                eprintln!(
-                    "fob: a browser sign-in needs an OAuth client registered in your Cloudflare \
-                     account once; docs/guides/cloudflare.md#the-oauth-client shows how"
-                );
-            }
-            push(
-                "client_id",
-                Some(ask.required(
-                    args.client_id.take(),
-                    "--client-id",
-                    "OAuth client ID",
-                    None,
-                    not_blank,
-                )?),
-            );
-        }
-        Kind::Type("cloudflare-token") => {
-            let token_type = match args.token_type {
-                Some(t) => t,
-                None if ask.interactive => {
+        Kind::Type("cloudflare") => {
+            let sign_in = match args.sign_in {
+                Some(sign_in) => sign_in,
+                None if args.token_type.is_some() => AddGitHubSignIn::Token,
+                None if args.client_id.is_some() || !ask.interactive => AddGitHubSignIn::Oauth,
+                None => {
                     let picked = dialoguer::Select::new()
-                        .with_prompt("Who owns the bootstrap token?")
+                        .with_prompt("How does fob sign in to Cloudflare?")
                         .items([
-                            "You (user-owned): reaches every account you belong to",
-                            "One account (account-owned)",
+                            "In the browser, through an OAuth client you register once \
+                             (recommended: renews by itself)",
+                            "With a bootstrap API token you create in the dashboard",
                         ])
                         .default(0)
                         .interact_on(&Term::stderr())?;
                     if picked == 0 {
-                        AddTokenType::User
+                        AddGitHubSignIn::Oauth
                     } else {
-                        AddTokenType::Account
+                        AddGitHubSignIn::Token
                     }
                 }
-                None => AddTokenType::User,
             };
-            if token_type == AddTokenType::Account {
-                push("token_type", Some("account".into()));
+            if sign_in == AddGitHubSignIn::Token {
+                push("sign_in", Some("token".into()));
+                let token_type = match args.token_type {
+                    Some(t) => t,
+                    None if ask.interactive => {
+                        let picked = dialoguer::Select::new()
+                            .with_prompt("Who owns the bootstrap token?")
+                            .items([
+                                "You (user-owned): reaches every account you belong to",
+                                "One account (account-owned)",
+                            ])
+                            .default(0)
+                            .interact_on(&Term::stderr())?;
+                        if picked == 0 {
+                            AddTokenType::User
+                        } else {
+                            AddTokenType::Account
+                        }
+                    }
+                    None => AddTokenType::User,
+                };
+                if token_type == AddTokenType::Account {
+                    push("token_type", Some("account".into()));
+                    push(
+                        "account_id",
+                        Some(ask.required(
+                            args.account_id.take(),
+                            "--account-id",
+                            "Cloudflare account ID",
+                            None,
+                            not_blank,
+                        )?),
+                    );
+                }
+            } else {
+                if args.client_id.is_none() && ask.interactive {
+                    eprintln!(
+                        "fob: a browser sign-in needs an OAuth client registered in your Cloudflare \
+                         account once; docs/guides/cloudflare.md#the-oauth-client shows how"
+                    );
+                }
                 push(
-                    "account_id",
+                    "client_id",
                     Some(ask.required(
-                        args.account_id.take(),
-                        "--account-id",
-                        "Cloudflare account ID",
+                        args.client_id.take(),
+                        "--client-id",
+                        "OAuth client ID",
                         None,
                         not_blank,
                     )?),
@@ -673,8 +712,39 @@ mod tests {
         assert_eq!(err, "--tenant applies only to azure, not gcp");
         let mut a = args();
         a.account_id = Some("x".into());
-        let err = check_options(Kind::Type("cloudflare-token"), &a).unwrap_err();
+        let err = check_options(Kind::Type("cloudflare"), &a).unwrap_err();
         assert!(err.to_string().contains("--token-type account"), "{err}");
+        // Cloudflare's sign-in modes take their own options, and not `app`.
+        for (sign_in, client_id, token_type, message) in [
+            (
+                Some(AddGitHubSignIn::App),
+                None,
+                None,
+                "--sign-in app applies only to github",
+            ),
+            (
+                Some(AddGitHubSignIn::Token),
+                Some("x"),
+                None,
+                "--client-id applies to --sign-in oauth",
+            ),
+            (
+                Some(AddGitHubSignIn::Oauth),
+                None,
+                Some(AddTokenType::User),
+                "apply to --sign-in token",
+            ),
+            (None, Some("x"), Some(AddTokenType::User), "give one"),
+        ] {
+            let mut a = args();
+            a.sign_in = sign_in;
+            a.client_id = client_id.map(str::to_string);
+            a.token_type = token_type;
+            let err = check_options(Kind::Type("cloudflare"), &a)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(message), "{err}");
+        }
         let mut a = args();
         a.region = Some("eu-west-1".into());
         assert!(check_options(Kind::Type("aws-iam"), &a).is_ok());
@@ -701,14 +771,30 @@ mod tests {
         a.account_id = Some("0123456789abcdef0123456789abcdef".into());
         let ask = Asker {
             interactive: false,
-            kind: "cloudflare-token",
+            kind: "cloudflare",
         };
-        let written = keys(Kind::Type("cloudflare-token"), &mut a, &ask).unwrap();
-        let text = integration_toml("cf", "cloudflare-token", &written);
+        // `--token-type` alone means a bootstrap token.
+        let written = keys(Kind::Type("cloudflare"), &mut a, &ask).unwrap();
+        let text = integration_toml("cf", "cloudflare", &written);
         assert!(
-            text.contains("token_type = \"account\"\naccount_id = "),
+            text.contains(
+                "type = \"cloudflare\"\nsign_in = \"token\"\ntoken_type = \"account\"\naccount_id = "
+            ),
             "{text}"
         );
+        // A client ID means the browser sign-in, the default, so no sign_in.
+        let mut a = args();
+        a.client_id = Some("client-1".into());
+        let written = keys(Kind::Type("cloudflare"), &mut a, &ask).unwrap();
+        let text = integration_toml("cf", "cloudflare", &written);
+        assert!(
+            text.contains("type = \"cloudflare\"\nclient_id = \"client-1\""),
+            "{text}"
+        );
+        // Without a terminal and without a client ID, the browser sign-in
+        // cannot be set up.
+        let err = keys(Kind::Type("cloudflare"), &mut args(), &ask).unwrap_err();
+        assert!(err.to_string().contains("--client-id"), "{err}");
 
         // Upstash checks its key with the account email, so it is required.
         let upstash = Kind::parse("upstash").unwrap();

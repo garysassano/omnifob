@@ -72,7 +72,7 @@ pub enum Integration {
     AwsLogin(AwsLoginConfig),
     Gcp(GcpConfig),
     Azure(AzureConfig),
-    /// Either Cloudflare type; `CloudflareConfig::sign_in` says which.
+    /// Cloudflare; `CloudflareConfig::sign_in` says how it signs in.
     Cloudflare(CloudflareConfig),
     Token(TokenConfig),
     Command(CommandConfig),
@@ -87,10 +87,7 @@ impl Integration {
             Integration::AwsLogin(_) => "aws-login",
             Integration::Gcp(_) => "gcp",
             Integration::Azure(_) => "azure",
-            Integration::Cloudflare(c) => match c.sign_in {
-                CloudflareSignIn::Token => "cloudflare-token",
-                CloudflareSignIn::Oauth => "cloudflare-oauth",
-            },
+            Integration::Cloudflare(_) => "cloudflare",
             Integration::Token(_) => "token",
             Integration::Command(_) => "command",
             Integration::GitHub(_) => "github",
@@ -126,8 +123,7 @@ impl schemars::JsonSchema for Integration {
     }
 }
 
-/// The `type` values as written in the config file. Both Cloudflare types
-/// share one configuration and differ only in how omnifob signs in.
+/// The `type` values as written in the config file.
 #[derive(Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "kebab-case")]
@@ -137,8 +133,13 @@ enum RawIntegration {
     AwsLogin(AwsLoginConfig),
     Gcp(GcpConfig),
     Azure(AzureConfig),
-    CloudflareToken(CloudflareConfig),
-    CloudflareOauth(CloudflareConfig),
+    Cloudflare(CloudflareConfig),
+    /// The types before 0.20.0, refused with what they became; their keys
+    /// are not read.
+    #[cfg_attr(test, schemars(skip))]
+    CloudflareToken(#[allow(dead_code)] serde::de::IgnoredAny),
+    #[cfg_attr(test, schemars(skip))]
+    CloudflareOauth(#[allow(dead_code)] serde::de::IgnoredAny),
     Token(TokenConfig),
     Command(CommandConfig),
     #[serde(rename = "github")]
@@ -182,24 +183,34 @@ impl TryFrom<RawIntegration> for Integration {
                 c.validate()?;
                 Integration::GitHub(c)
             }
-            RawIntegration::CloudflareToken(c) => {
-                if c.client_id.is_some() || c.scopes.is_some() {
-                    return Err(
-                        "client_id and scopes belong to type = \"cloudflare-oauth\"".to_string()
-                    );
+            RawIntegration::Cloudflare(c) => {
+                match c.sign_in {
+                    CloudflareSignIn::Token if c.client_id.is_some() || c.scopes.is_some() => {
+                        return Err(
+                            "client_id and scopes belong to sign_in = \"oauth\"".to_string()
+                        );
+                    }
+                    CloudflareSignIn::Oauth if c.token_type != CloudflareTokenType::default() => {
+                        return Err("token_type only applies to sign_in = \"token\"; a browser \
+                             sign-in mints account-owned tokens"
+                            .to_string());
+                    }
+                    _ => {}
                 }
                 c.validate()?;
                 Integration::Cloudflare(c)
             }
-            RawIntegration::CloudflareOauth(mut c) => {
-                if c.token_type != CloudflareTokenType::default() {
-                    return Err("token_type only applies to type = \"cloudflare-token\"; \
-                         cloudflare-oauth mints account-owned tokens"
-                        .to_string());
-                }
-                c.sign_in = CloudflareSignIn::Oauth;
-                c.validate()?;
-                Integration::Cloudflare(c)
+            RawIntegration::CloudflareToken(_) => {
+                return Err(
+                    "type = \"cloudflare-token\" is now type = \"cloudflare\" with \
+                     sign_in = \"token\""
+                        .to_string(),
+                );
+            }
+            RawIntegration::CloudflareOauth(_) => {
+                return Err("type = \"cloudflare-oauth\" is now type = \"cloudflare\" \
+                     (sign_in = \"oauth\" is the default)"
+                    .to_string());
             }
         })
     }
@@ -567,7 +578,8 @@ mod tests {
             sso_region = "eu-central-1"
 
             [integrations.cf]
-            type = "cloudflare-token"
+            type = "cloudflare"
+            sign_in = "token"
             account_id = "abc"
             ttl = "8h"
 
@@ -587,6 +599,7 @@ mod tests {
             panic!()
         };
         assert_eq!(cf.ttl, SignedDuration::from_hours(8));
+        assert_eq!(cf.sign_in, CloudflareSignIn::Token);
         assert_eq!(cf.token_type, CloudflareTokenType::User);
         assert_eq!(
             cf.templates["pages"].ttl,
@@ -598,7 +611,7 @@ mod tests {
     fn integration_names_are_letters_digits_dots_underscores_and_hyphens() {
         let parse = |name: &str| {
             Config::parse(&format!(
-                "[integrations.\"{name}\"]\ntype = \"cloudflare-token\"\n"
+                "[integrations.\"{name}\"]\ntype = \"cloudflare\"\nsign_in = \"token\"\n"
             ))
         };
         assert!(parse("Acme_prod-2.eu").is_ok());
@@ -767,7 +780,7 @@ mod tests {
     }
 
     /// Narrows the parts of the schema that the config types share between
-    /// types the loader tells apart: the two Cloudflare integration types,
+    /// types the loader tells apart: the two Cloudflare sign-in modes,
     /// the three GitHub sign-in modes, `command` and the other browsers, and
     /// the token presets.
     fn exact_variants(schema: &mut serde_json::Value) {
@@ -785,6 +798,19 @@ mod tests {
                 ))
             })
             .collect();
+        let cloudflare_descriptions: std::collections::BTreeMap<String, Value> = definitions
+            .remove("CloudflareSignIn")
+            .and_then(|v| v["oneOf"].as_array().cloned())
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|v| {
+                Some((
+                    v["const"].as_str()?.to_string(),
+                    v.get("description").cloned().unwrap_or(Value::Null),
+                ))
+            })
+            .collect();
+        let mut cloudflare_variants: Option<(usize, Vec<Value>)> = None;
         let mut github_variants: Option<(usize, Vec<Value>)> = None;
         for (idx, variant) in definitions["Integration"]["oneOf"]
             .as_array_mut()
@@ -795,16 +821,38 @@ mod tests {
             let kind = variant["properties"]["type"]["const"].clone();
             let properties = variant["properties"].as_object_mut().unwrap();
             match kind.as_str() {
-                Some("cloudflare-token") => {
-                    properties.remove("client_id");
-                    properties.remove("scopes");
-                }
-                Some("cloudflare-oauth") => {
-                    properties.remove("token_type");
-                    variant["required"]
-                        .as_array_mut()
-                        .unwrap()
-                        .push("client_id".into());
+                Some("cloudflare") => {
+                    let sign_in_prop = |mode: &str| {
+                        let mut obj = serde_json::Map::new();
+                        obj.insert("const".into(), json!(mode));
+                        obj.insert("type".into(), json!("string"));
+                        if let Some(desc) = cloudflare_descriptions.get(mode)
+                            && !desc.is_null()
+                        {
+                            obj.insert("description".into(), desc.clone());
+                        }
+                        Value::Object(obj)
+                    };
+                    let mut oauth = variant.clone();
+                    {
+                        let props = oauth["properties"].as_object_mut().unwrap();
+                        props.remove("token_type");
+                        props["sign_in"] = sign_in_prop("oauth");
+                        let required = oauth["required"].as_array_mut().unwrap();
+                        required.push("client_id".into());
+                    }
+                    let mut token = variant.clone();
+                    {
+                        let props = token["properties"].as_object_mut().unwrap();
+                        props.remove("client_id");
+                        props.remove("scopes");
+                        props["sign_in"] = sign_in_prop("token");
+                        token["required"]
+                            .as_array_mut()
+                            .unwrap()
+                            .push("sign_in".into());
+                    }
+                    cloudflare_variants = Some((idx, vec![oauth, token]));
                 }
                 Some("token") => {
                     let names: Vec<&str> = crate::providers::token::PRESETS
@@ -864,7 +912,13 @@ mod tests {
                 _ => {}
             }
         }
-        if let Some((idx, variants)) = github_variants {
+        // The later variant first, so the earlier one's index still holds.
+        let mut splits: Vec<_> = [cloudflare_variants, github_variants]
+            .into_iter()
+            .flatten()
+            .collect();
+        splits.sort_by_key(|(idx, _)| std::cmp::Reverse(*idx));
+        for (idx, variants) in splits {
             let one_of = definitions["Integration"]["oneOf"].as_array_mut().unwrap();
             one_of.splice(idx..=idx, variants);
         }

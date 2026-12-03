@@ -726,7 +726,7 @@
       "type": "object"
     },
     "Integration": {
-      "description": "The `type` values as written in the config file. Both Cloudflare types\nshare one configuration and differ only in how omnifob signs in.",
+      "description": "The `type` values as written in the config file.",
       "oneOf": [
         {
           "additionalProperties": false,
@@ -1001,9 +1001,20 @@
               "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
               "type": "string"
             },
+            "client_id": {
+              "description": "`sign_in = \"oauth\"`: the OAuth client to sign in with.",
+              "type": "string"
+            },
             "ips": {
               "default": [],
               "description": "Addresses minted tokens may be used from, unless a template sets its\nown: IPs or CIDR ranges, or \"current\" for this machine's public\naddresses at minting time. Empty means anywhere.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "scopes": {
+              "description": "`sign_in = \"oauth\"`: scopes requested at sign-in; defaults to the ones\nminting needs.",
               "items": {
                 "type": "string"
               },
@@ -1013,6 +1024,11 @@
               "description": "Sign-in session length. When set, `fob login` makes the new bootstrap\ntoken expire after this long, so it works like an SSO session: a\nstolen copy stops working, and a new one needs the dashboard sign-in.",
               "type": "string"
             },
+            "sign_in": {
+              "const": "oauth",
+              "description": "The browser, through an OAuth client, as wrangler signs in. Tokens\nare minted as account-owned tokens in each account approved on the\nconsent page.",
+              "type": "string"
+            },
             "templates": {
               "additionalProperties": {
                 "$ref": "#/definitions/CloudflareTemplate"
@@ -1020,26 +1036,19 @@
               "description": "Extra templates, added to (or replacing) the built-in ones.",
               "type": "object"
             },
-            "token_type": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/CloudflareTokenType"
-                }
-              ],
-              "description": "`cloudflare-token`: who owns minted tokens, the user or the account."
-            },
             "ttl": {
               "default": "1h",
               "description": "Lifetime of minted tokens unless a template overrides it.",
               "type": "string"
             },
             "type": {
-              "const": "cloudflare-token",
+              "const": "cloudflare",
               "type": "string"
             }
           },
           "required": [
-            "type"
+            "type",
+            "client_id"
           ],
           "type": "object"
         },
@@ -1065,20 +1074,9 @@
               "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
               "type": "string"
             },
-            "client_id": {
-              "description": "`cloudflare-oauth`: the OAuth client to sign in with.",
-              "type": "string"
-            },
             "ips": {
               "default": [],
               "description": "Addresses minted tokens may be used from, unless a template sets its\nown: IPs or CIDR ranges, or \"current\" for this machine's public\naddresses at minting time. Empty means anywhere.",
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "scopes": {
-              "description": "`cloudflare-oauth`: scopes requested at sign-in; defaults to the ones\nminting needs.",
               "items": {
                 "type": "string"
               },
@@ -1088,6 +1086,11 @@
               "description": "Sign-in session length. When set, `fob login` makes the new bootstrap\ntoken expire after this long, so it works like an SSO session: a\nstolen copy stops working, and a new one needs the dashboard sign-in.",
               "type": "string"
             },
+            "sign_in": {
+              "const": "token",
+              "description": "A bootstrap API token made in the dashboard.",
+              "type": "string"
+            },
             "templates": {
               "additionalProperties": {
                 "$ref": "#/definitions/CloudflareTemplate"
@@ -1095,19 +1098,27 @@
               "description": "Extra templates, added to (or replacing) the built-in ones.",
               "type": "object"
             },
+            "token_type": {
+              "allOf": [
+                {
+                  "$ref": "#/definitions/CloudflareTokenType"
+                }
+              ],
+              "description": "`sign_in = \"token\"`: who owns minted tokens, the user or the account."
+            },
             "ttl": {
               "default": "1h",
               "description": "Lifetime of minted tokens unless a template overrides it.",
               "type": "string"
             },
             "type": {
-              "const": "cloudflare-oauth",
+              "const": "cloudflare",
               "type": "string"
             }
           },
           "required": [
             "type",
-            "client_id"
+            "sign_in"
           ],
           "type": "object"
         },

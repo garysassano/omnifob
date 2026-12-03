@@ -7,7 +7,7 @@ Report vulnerabilities privately through GitHub: open the repository's [Security
 Include what you can of:
 
 - the omnifob version (`fob --version`), operating system and credential store (`fob status` shows it);
-- the integration type involved (`aws-sso`, `cloudflare-oauth`, `token` and so on);
+- the integration type involved (`aws-sso`, `cloudflare`, `token` and so on);
 - what an attacker can do, and the steps or a proof of concept that shows it.
 
 Leave out real secrets: tokens, keys and credentials in logs or screenshots should be redacted or revoked first.

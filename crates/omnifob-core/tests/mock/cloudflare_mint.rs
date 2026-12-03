@@ -37,7 +37,8 @@ fn config_with_optional(token_type: &str, permissions: &str, optional: &str) -> 
     let text = format!(
         r#"
         [integrations.cf]
-        type = "cloudflare-token"
+        type = "cloudflare"
+        sign_in = "token"
         account_id = "{ACCOUNT}"
         token_type = "{token_type}"
         ttl = "1h"
@@ -739,7 +740,8 @@ async fn narrow_tokens_carry_ip_conditions_buckets_and_s3_credentials() {
     let text = format!(
         r#"
         [integrations.cf]
-        type = "cloudflare-token"
+        type = "cloudflare"
+        sign_in = "token"
         account_id = "{ACCOUNT}"
         token_type = "account"
         ips = ["198.51.100.0/24"]
@@ -830,7 +832,8 @@ async fn zone_permissions_are_limited_to_the_templates_zones() {
         let text = format!(
             r#"
             [integrations.cf]
-            type = "cloudflare-token"
+            type = "cloudflare"
+            sign_in = "token"
             account_id = "{ACCOUNT}"
             token_type = "account"
 
@@ -974,7 +977,7 @@ impl SignedIn {
         };
         let scratch = Scratch::new(&format!("omnifob-cf-{test}"), endpoints);
         let integration =
-            Config::parse("[integrations.cf]\ntype = \"cloudflare-oauth\"\nclient_id = \"x\"\n")
+            Config::parse("[integrations.cf]\ntype = \"cloudflare\"\nclient_id = \"x\"\n")
                 .unwrap()
                 .integrations
                 .remove("cf")
@@ -1420,13 +1423,13 @@ async fn a_new_sign_in_keeps_the_users_own_token() {
         .await;
     let config = config("user", r#""Workers Scripts Write""#);
     cloudflare::login("cf", &config, "first").await.unwrap();
-    let Integration::Cloudflare(with_session) =
-        Config::parse("[integrations.cf]\ntype = \"cloudflare-token\"\nsession = \"8h\"\n")
-            .unwrap()
-            .integrations
-            .remove("cf")
-            .unwrap()
-    else {
+    let Integration::Cloudflare(with_session) = Config::parse(
+        "[integrations.cf]\ntype = \"cloudflare\"\nsign_in = \"token\"\nsession = \"8h\"\n",
+    )
+    .unwrap()
+    .integrations
+    .remove("cf")
+    .unwrap() else {
         unreachable!()
     };
     let expires = cloudflare::login("cf", &with_session, "second")
@@ -1633,7 +1636,8 @@ async fn r2_buckets_in_a_jurisdiction_get_its_endpoint() {
     let text = format!(
         r#"
         [integrations.cf]
-        type = "cloudflare-token"
+        type = "cloudflare"
+        sign_in = "token"
         account_id = "{ACCOUNT}"
         token_type = "account"
 

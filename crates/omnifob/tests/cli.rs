@@ -3948,7 +3948,8 @@ fn cloudflare_fob(name: &str, server: &MockServer) -> Fob {
         .with_var("OMNIFOB_CLOUDFLARE_DASH", &server.uri());
     fob.write_config(
         r#"[integrations.cf]
-type = "cloudflare-token"
+type = "cloudflare"
+sign_in = "token"
 
 [integrations.cf.templates.dev]
 permissions = ["Workers Scripts Write"]
@@ -4243,7 +4244,7 @@ async fn a_cloudflare_browser_sign_in_mints_and_signs_out() {
         .with_var("OMNIFOB_CLOUDFLARE_DASH", &server.uri());
     fob.write_config(
         r#"[integrations.cf]
-type = "cloudflare-oauth"
+type = "cloudflare"
 client_id = "client-1"
 
 [integrations.cf.templates.dev]
