@@ -248,14 +248,13 @@ sign_in = "token"              # a pasted personal access token instead
 
 The ways to sign in:
 
-| Config                                        | Token                                                         | To set up                           | An organisation that restricts OAuth apps               | Reaches                                                   | Expires                |
-| --------------------------------------------- | ------------------------------------------------------------- | ----------------------------------- | ------------------------------------------------------- | --------------------------------------------------------- | ---------------------- |
-| nothing (`oauth_app = "github-cli"`)          | OAuth token through GitHub CLI's app, as `gh auth login` gets | nothing                             | lets it in where it approved GitHub CLI, which many do  | every repository the account can, other people's included | never                  |
-| `oauth_app = "own"`, or `client_id = "…"`     | OAuth token through an app registered on the account          | register the app once (walkthrough) | must approve your app first                             | the same                                                  | never                  |
-| `oauth_app = "git-credential-manager"`        | OAuth token through Git Credential Manager's app              | nothing                             | lets it in where it approved Git Credential Manager     | the same                                                  | never                  |
-| `sign_in = "token"`                           | classic personal access token you create and paste            | create it on GitHub                 | does not apply; its policy for classic tokens does      | the same                                                  | when you choose        |
-| `sign_in = "token"`, `token = "fine-grained"` | fine-grained token you create and paste                       | create it on GitHub                 | does not apply; its policy for fine-grained tokens does | one owner's chosen repositories                           | when you choose        |
-| `sign_in = "app"`                             | GitHub App user token, through a private app fob creates      | one click to create the app         | not reached: the app is private                         | your own account's repositories only                      | after 8 hours, renewed |
+| Config                                        | Token                                                         | To set up                           | An organisation that restricts OAuth apps               | Reaches                                                   | Expires         |
+| --------------------------------------------- | ------------------------------------------------------------- | ----------------------------------- | ------------------------------------------------------- | --------------------------------------------------------- | --------------- |
+| nothing (`oauth_app = "github-cli"`)          | OAuth token through GitHub CLI's app, as `gh auth login` gets | nothing                             | lets it in where it approved GitHub CLI, which many do  | every repository the account can, other people's included | never           |
+| `oauth_app = "own"` (with `client_id`)        | OAuth token through an app registered on the account          | register the app once (walkthrough) | must approve your app first                             | the same                                                  | never           |
+| `oauth_app = "git-credential-manager"`        | OAuth token through Git Credential Manager's app              | nothing                             | lets it in where it approved Git Credential Manager     | the same                                                  | never           |
+| `sign_in = "token"`                           | classic personal access token you create and paste            | create it on GitHub                 | does not apply; its policy for classic tokens does      | the same                                                  | when you choose |
+| `sign_in = "token"`, `token = "fine-grained"` | fine-grained token you create and paste                       | create it on GitHub                 | does not apply; its policy for fine-grained tokens does | one owner's chosen repositories                           | when you choose |
 
 Every OAuth app gets the same token: fob asks for the scopes gh asks for (`repo`, `read:org`, `gist`) and `workflow`, whichever app it signs in through. `read:org` is what Git Credential Manager's own sign-in leaves out, so gh commands that read organisation data (team reviewers, some `gh pr` fields, organisation projects) work with fob's token through any of them.
 
@@ -291,16 +290,6 @@ Click Register application, copy its Client ID with the button next to it, and p
 With `token = "fine-grained"`, the page is a fine-grained token's instead, filled in: named after the integration, for `owner` (your own account by default), expiring in 30 days, with the permissions gh and git need day to day (`contents`, `pull_requests` and `issues` to write; `metadata`, `actions`, `checks` and `statuses` to read). Choose its repositories there and change anything else you like (tick `workflows` to edit workflow files). A fine-grained token covers one owner and cannot contribute to other people's repositories ([#123](https://github.com/garysassano/omnifob/issues/123)), so it suits a client account that works in one organisation.
 
 [providers/github.md](../providers/github.md#default-scopes-and-permissions) sets fob's token next to gh's and Git Credential Manager's and says why each scope and permission is there.
-
-### A GitHub App of your own (`sign_in = "app"`)
-
-`fob login <name>` signs in through a private GitHub App of your own, whose tokens last eight hours and renew by themselves for six months. A private app reaches only its owner's repositories, so it cannot open pull requests or comment upstream; until GitHub closes that gap ([#123](https://github.com/garysassano/omnifob/issues/123)), it suits an account that works only in its own repositories.
-
-1. The first time, it creates the app on your account: a page fob serves on 127.0.0.1 sends GitHub the app's details (private, no webhook, the permissions listed above for fine-grained tokens), and you click Create GitHub App. GitHub hands fob the app's client ID and secret, which go to the keychain; fob keeps nothing else of it.
-2. You approve the sign-in through the app (GitHub's web flow with PKCE, back to a port on 127.0.0.1 fixed when the app was created). Both steps return to 127.0.0.1, so the browser must run on the machine fob runs on (Windows' browser counts for WSL); over SSH or from a phone, use another sign-in.
-3. Unless the app is installed already, fob opens its installation page and waits while you install it on your account and choose its repositories.
-
-The app is named `fob-<username>-<6 random characters>`, since app names are unique across GitHub. GitHub creates it on whichever account your browser is signed in as, so fob refuses it when that is not `username`. Later sign-ins reuse the app and need only the approval. It appears under Settings > Applications as an authorized and an installed GitHub App, where you can change its repositories, and under Developer settings > GitHub Apps, where deleting it ends the sign-in (fob then offers to create a new one).
 
 ### After signing in
 

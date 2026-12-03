@@ -763,7 +763,7 @@ mod tests {
 
     /// Narrows the parts of the schema that the config types share between
     /// types the loader tells apart: the two Cloudflare sign-in modes,
-    /// the three GitHub sign-in modes, `command` and the other browsers, and
+    /// the two GitHub sign-in modes, `command` and the other browsers, and
     /// the token presets.
     fn exact_variants(schema: &mut serde_json::Value) {
         use serde_json::{Value, json};
@@ -876,20 +876,7 @@ mod tests {
                             .unwrap()
                             .push("sign_in".into());
                     }
-                    let mut app = variant.clone();
-                    {
-                        let props = app["properties"].as_object_mut().unwrap();
-                        props.remove("client_id");
-                        props.remove("oauth_app");
-                        props.remove("token");
-                        props.remove("owner");
-                        props["sign_in"] = sign_in_prop("app");
-                        app["required"]
-                            .as_array_mut()
-                            .unwrap()
-                            .push("sign_in".into());
-                    }
-                    github_variants = Some((idx, vec![oauth, token, app]));
+                    github_variants = Some((idx, vec![oauth, token]));
                 }
                 _ => {}
             }

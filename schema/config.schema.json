@@ -1297,7 +1297,7 @@
               "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's."
             },
             "client_id": {
-              "description": "The client ID of the OAuth app registered on this account, for\n`oauth_app = \"own\"`; setting it alone means `own`.",
+              "description": "The client ID of the OAuth app registered on this account; requires\n`oauth_app = \"own\"`.",
               "type": "string"
             },
             "oauth_app": {
@@ -1356,39 +1356,6 @@
                 }
               ],
               "description": "With `sign_in = \"token\"`, the kind of token `fob login` asks you to\ncreate: classic (the default) or fine-grained."
-            },
-            "type": {
-              "const": "github",
-              "type": "string"
-            },
-            "username": {
-              "description": "The GitHub account this integration signs in as: its username, as\ngit's `credential.https://github.com.username` names it. A token for\nanother account is refused, and git and gh pick the integration by it.",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type",
-            "username",
-            "sign_in"
-          ],
-          "type": "object"
-        },
-        {
-          "additionalProperties": false,
-          "description": "One GitHub account, whose token gh, git and other tools get.",
-          "properties": {
-            "browser": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/BrowserName"
-                }
-              ],
-              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's."
-            },
-            "sign_in": {
-              "const": "app",
-              "description": "A private GitHub App created on your account, whose user tokens\nlast eight hours and renew; it reaches only your account's\nrepositories, so it cannot contribute to other people's.",
-              "type": "string"
             },
             "type": {
               "const": "github",

@@ -460,8 +460,7 @@ async fn a_device_sign_in_starts_and_finishes_in_two_steps() {
     fob.write_config(&format!(
         "{}\n\
          [integrations.tok]\ntype = \"token\"\npreset = \"hetzner\"\n\
-         [integrations.gh-pat]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"token\"\n\
-         [integrations.gh-app]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"app\"\n",
+         [integrations.gh-pat]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"token\"\n",
         portal_config("acme")
     ));
     mount_device_sign_in(&server).await;
@@ -551,8 +550,7 @@ async fn a_device_sign_in_starts_and_finishes_in_two_steps() {
             && stderr.contains("`fob login tok` asks for the token"),
         "{stderr}"
     );
-    // GitHub token and app sign-ins do not use the device flow, even if
-    // already signed in.
+    // GitHub token sign-ins do not use the device flow, even if already signed in.
     fob.put_secret(
         "github/gh-pat/token",
         &json!({ "token": "ghp_test", "login": "octocat", "sign_in": "token" }),
@@ -568,12 +566,6 @@ async fn a_device_sign_in_starts_and_finishes_in_two_steps() {
             "{args:?}: {stderr}"
         );
     }
-    let stderr = fob.fails(&["login", "gh-app", "--start"]);
-    assert!(
-        stderr.contains("--start and --wait apply to device sign-ins")
-            && stderr.contains("signs in to 'gh-app' through a browser"),
-        "{stderr}"
-    );
     let stderr = fob.fails(&["login", "acme", "--start", "--wait"]);
     assert!(stderr.contains("cannot be used with"), "{stderr}");
 }
@@ -5089,7 +5081,7 @@ async fn github_signs_in_with_the_device_flow_in_two_steps() {
         .with_var("OMNIFOB_GITHUB_API", &server.uri())
         .with_var("OMNIFOB_GITHUB_WEB", &server.uri());
     fob.write_config(
-        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\nclient_id = \"app-1\"\n",
+        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\noauth_app = \"own\"\nclient_id = \"app-1\"\n",
     );
 
     let output = fob.run_as_agent(&["login", "gh", "--start", "--no-browser"]);
@@ -5120,17 +5112,20 @@ fn a_github_account_signs_in_through_github_clis_oauth_app_by_default() {
         print(&[]),
         "[integrations.github]\ntype = \"github\"\nusername = \"octocat\"\n"
     );
-    assert!(print(&["--client-id", "Ov23li"]).ends_with("client_id = \"Ov23li\"\n"));
+    assert!(
+        print(&["--client-id", "Ov23li"])
+            .ends_with("oauth_app = \"own\"\nclient_id = \"Ov23li\"\n")
+    );
     assert!(
         print(&["--oauth-app", "git-credential-manager"])
             .ends_with("oauth_app = \"git-credential-manager\"\n")
     );
     assert!(print(&["--oauth-app", "own"]).ends_with("oauth_app = \"own\"\n"));
-    // GitHub CLI's app is the default, and a client ID alone is the own app.
+    // GitHub CLI's app is the default; `client_id` always writes `oauth_app = "own"`.
     assert!(!print(&["--oauth-app", "github-cli"]).contains("oauth_app"));
     let own = print(&["--oauth-app", "own", "--client-id", "Ov23li"]);
     assert!(
-        !own.contains("oauth_app") && own.ends_with("client_id = \"Ov23li\"\n"),
+        own.ends_with("oauth_app = \"own\"\nclient_id = \"Ov23li\"\n"),
         "{own}"
     );
     assert!(print(&["--sign-in", "token"]).ends_with("sign_in = \"token\"\n"));
@@ -5192,26 +5187,13 @@ fn a_github_account_signs_in_through_github_clis_oauth_app_by_default() {
 }
 
 #[test]
-fn shim_works_with_invalid_config_and_app_login_refuses_under_agent() {
-    let fob = Fob::new("gh-shim-and-app-agent");
+fn shim_works_with_invalid_config() {
+    let fob = Fob::new("gh-shim-invalid-config");
     fob.write_config("this is not valid toml = [");
     let shims = fob.root.join("shims");
     fob.ok(&["shim", "gh", "--dir", shims.to_str().unwrap()]);
     let expected = if cfg!(windows) { "gh.cmd" } else { "gh" };
     assert!(shims.join(expected).is_file());
-
-    // `sign_in = "app"` refuses cleanly under an agent instead of waiting on a
-    // local browser redirect.
-    fob.write_config(
-        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"app\"\n",
-    );
-    let output = fob.run_as_agent(&["login", "gh"]);
-    let (_, stderr) = texts(&output);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("local browser redirect") && stderr.contains("fob login gh"),
-        "{stderr}"
-    );
 }
 
 #[cfg(unix)]
