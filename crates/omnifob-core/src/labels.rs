@@ -90,7 +90,7 @@ fn leaf(id: &str) -> &str {
 /// the last capital of an acronym followed by lower case: `acme-media-ac-prd`
 /// gives `acme media ac prd`, `AdministratorAccess` gives `administrator
 /// access`, and `IAMReadOnlyAccess` gives `iam read only access`.
-fn words(text: &str) -> Vec<String> {
+pub(crate) fn words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut previous: Option<char> = None;
