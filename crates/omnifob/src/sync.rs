@@ -335,6 +335,7 @@ impl App {
                 eprintln!("fob: {problem}");
             }
         }
+        self.warn_of_reachable_exclusions();
         let mut profiles: Vec<&Profile> = match query {
             Some(q) => self.cache.find(q),
             None => self.cache.all().collect(),
@@ -355,7 +356,7 @@ impl App {
         // An agent sees every profile, so it can tell the user which one to
         // open to it, but the ones `[agent] profiles` keeps from it are
         // marked, so it does not try them.
-        let marks = agent::active() && self.config.agent.profiles.is_some();
+        let marks = agent::active() && self.config.agent.restricts();
         let closed = |p: &Profile| marks && !self.config.agent.allows(&p.id);
         // Each integration's sign-in, read once.
         let mut sign_ins: HashMap<&str, SignInState> = HashMap::new();
@@ -506,6 +507,41 @@ impl App {
 
     /// The id of the profile a chained or cross-partition profile is
     /// reached from, when that Identity Center role is a profile too.
+    /// Warns when `[agent]` keeps a chained role from agents but leaves them
+    /// the role it is assumed from, with no scope-down policy for it: an
+    /// agent holding that role's credentials can assume the kept one itself
+    /// (`aws sts assume-role`), and a scope-down does not follow into the
+    /// new session, so only a policy that denies `sts:AssumeRole*` closes it.
+    fn warn_of_reachable_exclusions(&self) {
+        if !self.config.agent.restricts() {
+            return;
+        }
+        let mut reachable: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for profile in self.cache.all() {
+            if self.config.agent.allows(&profile.id) {
+                continue;
+            }
+            let Some(via) = self.via_profile(profile) else {
+                continue;
+            };
+            if self.config.agent.allows(&via)
+                && matches!(self.config.agent.aws_policy_for(&via), Ok(None))
+            {
+                reachable.entry(via).or_default().push(profile.id.clone());
+            }
+        }
+        for (via, kept) in reachable {
+            tracing::warn!(
+                "{via} is open to agents and may assume {} that [agent] keeps from them; deny \
+                 sts:AssumeRole* for it in [[agent.aws_policies]], or keep it from agents too",
+                match kept.as_slice() {
+                    [one] => one.clone(),
+                    more => format!("{} profiles ({})", more.len(), more.join(", ")),
+                }
+            );
+        }
+    }
+
     fn via_profile(&self, profile: &Profile) -> Option<String> {
         let (via_account, via_role) = providers::via_role(&self.config, profile)?;
         self.cache

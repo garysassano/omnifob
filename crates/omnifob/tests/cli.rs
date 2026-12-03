@@ -774,6 +774,58 @@ async fn one_account_is_listed_by_access_with_the_role_each_chained_one_comes_fr
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn excluded_profiles_are_kept_from_agents_and_a_way_around_is_named() {
+    let server = MockServer::start().await;
+    let fob = Fob::new("exclude").with_server(&server);
+    let base = format!(
+        "{}[integrations.acme.chained_rules.root]\nvia_role = \"Admin\"\n\n[agent]\nexclude_profiles = [\"acme/*/root\"]\n",
+        portal_config("acme")
+    );
+    fob.write_config(&base);
+    fob.sign_in("acme");
+    mount_portal(&server, &[("111111111111", "Dev")]).await;
+    fob.ok(&["sync"]);
+
+    // Agents see the kept profile marked, and are refused it.
+    let output = fob.run_as_agent(&["list", "--json"]);
+    assert!(output.status.success());
+    let body: Value = serde_json::from_str(&texts(&output).0).unwrap();
+    let open = |id: &str| {
+        body["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == id)
+            .unwrap()["open_to_agents"]
+            .clone()
+    };
+    assert_eq!(open("acme/dev/root"), json!(false), "{body}");
+    assert_eq!(open("acme/dev/Admin"), json!(true), "{body}");
+    let error = error_line(&fob.run_as_agent(&["exec", "acme/dev/root", "--", "true"]));
+    assert_eq!(error["code"], "not_open_to_agents", "{error}");
+
+    // The role it is assumed from is open to agents without a scope-down
+    // policy, so the warning names the way around the exclusion.
+    let warnings = body["warnings"].to_string();
+    assert!(
+        warnings.contains("acme/dev/Admin is open to agents and may assume acme/dev/root"),
+        "{warnings}"
+    );
+
+    // A scope-down policy for the source answers it.
+    fob.write_config(&format!(
+        "{base}[[agent.aws_policies]]\nprofiles = [\"acme/*/Admin\"]\n\
+         policy = '{{\"Version\":\"2012-10-17\",\"Statement\":[{{\"Effect\":\"Allow\",\"NotAction\":\"sts:AssumeRole*\",\"Resource\":\"*\"}}]}}'\n"
+    ));
+    let (stdout, _) = fob.ok(&["list", "--json"]);
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(
+        !body["warnings"].to_string().contains("may assume"),
+        "{body}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn credential_process_output_names_the_account() {
     let (fob, _server) = synced_portal("creds").await;
     let (stdout, _) = fob.ok(&["creds", "acme/prod/Admin", "--format", "credential-process"]);

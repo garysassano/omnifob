@@ -496,7 +496,7 @@ async fn discover_sso(
 ) -> anyhow::Result<()> {
     use omnifob_core::import::{chained_rules_toml, chained_toml, fold_chained};
     use omnifob_core::providers::aws::discover::{Origin, Source, discover_from};
-    let agent_limits = crate::agent::active() && app.config.agent.profiles.is_some();
+    let agent_limits = crate::agent::active() && app.config.agent.restricts();
     let all_sources = app
         .cache
         .all()
@@ -641,7 +641,7 @@ async fn discover_identity(
         );
     };
     if crate::agent::active()
-        && app.config.agent.profiles.is_some()
+        && app.config.agent.restricts()
         && !app.config.agent.allows(&session.id)
     {
         return Err(not_open_to_agents(integration, 1));
