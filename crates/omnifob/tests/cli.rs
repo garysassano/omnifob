@@ -4976,53 +4976,19 @@ async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
         "[credential \"https://github.com\"]\n\tusername = octocat\n",
     )
     .unwrap();
-    // An account git names that fob does not hold: its token comes from the
-    // credential helper after fob's, as Git Credential Manager would give it.
-    let other_helper = bin.join("other-helper");
-    std::fs::write(
-        &other_helper,
-        "#!/bin/sh\n[ \"$1\" = get ] || exit 0\ngrep -q '^username=mona-client$' && printf 'username=mona-client\\npassword=tok-other\\n'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&other_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // An account git names that fob does not hold is refused, naming both fixes.
     std::fs::write(
         fob.home().join(".gitconfig"),
-        format!(
-            "[credential \"https://github.com\"]\n\tusername = mona-client\n\thelper =\n\thelper = !fob git-credential\n\thelper = {}\n",
-            other_helper.display()
-        ),
-    )
-    .unwrap();
-    let (ok, stdout, stderr) = gh(&repo, &["pr", "list"]);
-    assert!(ok, "{stderr}");
-    assert!(stdout.starts_with("token=tok-other "), "{stdout}");
-    // One the other helpers do not hold either: refused, naming the fixes.
-    std::fs::write(
-        fob.home().join(".gitconfig"),
-        format!(
-            "[credential \"https://github.com\"]\n\tusername = nobody\n\thelper =\n\thelper = !fob git-credential\n\thelper = {}\n",
-            other_helper.display()
-        ),
+        "[credential \"https://github.com\"]\n\tusername = mona-client\n",
     )
     .unwrap();
     let (ok, _, stderr) = gh(&repo, &["pr", "list"]);
     assert!(!ok);
     assert!(
-        stderr.contains("no other credential helper has its token"),
+        stderr.contains("fob add github <name> --username mona-client")
+            && stderr.contains("without the shim"),
         "{stderr}"
     );
-    // Under a coding agent, the missing borrowed token also carries the
-    // `login_required` error code.
-    let output = fob
-        .command(&["gh", "pr", "list"])
-        .current_dir(&repo)
-        .env("PATH", path(&bin))
-        .env("CLAUDECODE", "1")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let (_, stderr) = texts(&output);
-    assert!(stderr.contains("\"code\":\"login_required\""), "{stderr}");
     std::fs::write(
         fob.home().join(".gitconfig"),
         "[credential \"https://github.com\"]\n\tusername = octocat\n",
@@ -5056,8 +5022,7 @@ async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
     let stderr = fob.fails(&["shim", "gh", "--dir", bin.to_str().unwrap()]);
     assert!(stderr.contains("is not fob's shim"), "{stderr}");
 
-    // OMNIFOB_VAULT_PASSPHRASE and GIT_CONFIG_* never reach gh or third-party
-    // git credential helpers, `[agent] profiles` blocks borrowed accounts,
+    // OMNIFOB_VAULT_PASSPHRASE and GIT_CONFIG_* never reach gh,
     // and `[audit] enabled = true` logs both `gh` and `git-credential`.
     let env_gh = bin.join("gh");
     std::fs::write(
@@ -5066,12 +5031,6 @@ async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
     )
     .unwrap();
     std::fs::set_permissions(&env_gh, std::fs::Permissions::from_mode(0o755)).unwrap();
-    std::fs::write(
-        &other_helper,
-        "#!/bin/sh\n[ \"$1\" = get ] || exit 0\n[ -z \"${OMNIFOB_VAULT_PASSPHRASE:-}\" ] || exit 9\ngrep -q '^username=mona-client$' && printf 'username=mona-client\\npassword=tok-other\\n'\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&other_helper, std::fs::Permissions::from_mode(0o755)).unwrap();
     fob.write_config(
         "[audit]\nenabled = true\n\n[agent]\nprofiles = [\"me/*/*\"]\n\n[integrations.me]\ntype = \"github\"\nusername = \"octocat\"\n\n[integrations.client]\ntype = \"github\"\nusername = \"jdoe-client\"\n",
     );
@@ -5087,40 +5046,8 @@ async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
     assert!(output.status.success(), "{stderr}");
     assert_eq!(stdout, "pass= cfg=\n");
 
-    // Borrowed account succeeds for a person (and doesn't leak passphrase to the helper),
-    // but is refused under an agent restricted by `[agent] profiles`.
-    std::fs::write(
-        fob.home().join(".gitconfig"),
-        format!(
-            "[credential \"https://github.com\"]\n\tusername = mona-client\n\thelper =\n\thelper = !fob git-credential\n\thelper = {}\n",
-            other_helper.display()
-        ),
-    )
-    .unwrap();
-    let output = fob
-        .command(&["gh", "pr", "list"])
-        .current_dir(&repo)
-        .env("PATH", path(&bin))
-        .env("OMNIFOB_VAULT_PASSPHRASE", "top-secret-vault-pass")
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{}", texts(&output).1);
-    let output = fob
-        .command(&["gh", "pr", "list"])
-        .current_dir(&repo)
-        .env("PATH", path(&bin))
-        .env("CLAUDECODE", "1")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    let (_, stderr) = texts(&output);
-    assert!(
-        stderr.contains("\"code\":\"not_open_to_agents\""),
-        "{stderr}"
-    );
-
-    // `fob git-credential` refuses an account outside fob under an agent
-    // restricted by `[agent] profiles`, instead of passing through to GCM.
+    // `fob git-credential` refuses an account outside fob under a restricted
+    // agent, instead of passing through to another credential helper.
     let output = fob
         .command(&["git-credential", "get"])
         .env("CLAUDECODE", "1")
@@ -5143,7 +5070,7 @@ async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
         assert!(out.status.success(), "{stderr}");
         assert_eq!(stdout.trim(), "quit=1");
         assert!(stderr.contains("mona-client"), "{stderr}");
-        assert!(stderr.contains("[agent] profiles"), "{stderr}");
+        assert!(stderr.contains("[agent]"), "{stderr}");
     }
 
     // `fob git-credential` records an audit entry too.
