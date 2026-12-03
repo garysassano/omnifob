@@ -10,6 +10,7 @@ fob is built to be used by coding agents as much as by people. Agents run each c
    ```toml
    [agent]
    profiles = ["acme/dev/*", "*/*/ReadOnly"]   # only these; `*` matches within one segment
+   exclude_profiles = ["*/*/admin-root"]       # never these, even when `profiles` allows them
    max_ttl = "15m"                             # at most this long (not cached)
    auto_revoke = true                          # `fob exec` on a Cloudflare profile acts as `--revoke`
    aws_policy_file = "~/.config/omnifob/agent-readonly.json"  # optional STS GetScopedCredentials policy
@@ -33,7 +34,7 @@ fob recognises agents by the variables they set: `AI_AGENT`, which several agent
 
 - **Does not print credentials**: `fob creds` (JSON), `fob env` and `fob console --print` refuse and point to `fob exec`. `--format credential-process`, `fnox`, `k8s-exec` and `gcp-executable` still work, because the AWS SDKs, fnox, kubectl and Google's libraries run them inside the agent's commands and read the output themselves.
 - **Never prompts, and takes a profile only by its full id**, so a command does what it says and permission rules can match it. `fob list` shows the ids, marking those `[agent] profiles` keeps from agents with `(not open to agents)`, or `"open_to_agents": false` with `--json`.
-- **Hands out only the profiles `[agent] profiles` allows**, when it is set.
+- **Hands out only the profiles `[agent] profiles` allows**, when it is set, **and none that `[agent] exclude_profiles` names.** When a profile kept from agents is a chained role whose source profile is open to them with no scope-down policy, `fob list` warns: an agent with the source's credentials can assume the kept role itself ([below](#shorter-credentials)).
 - **Optionally marks what agents get on the provider's side (`mark = true`, off by default)**: when opted in, AWS roles whose config names no `session_name` get the session name `omnifob-agent` (instead of `omnifob`), shortened AWS sessions are described as `fob exec (agent)`, minted Cloudflare tokens are named `omnifob-agent <template>`, and under GitHub Copilot's agent, Entra ID tokens carry its session (`COPILOT_AGENT_SESSION_ID`). By default (`mark = false`), fob discloses no more to cloud audit trails than the AWS CLI does. Credentials cached before the agent asked keep their original marks.
 - **Optionally shortens and revokes what agents get**, with `max_ttl` and `auto_revoke` (below).
 - **Fails with a code** agents can act on (below).
@@ -55,7 +56,13 @@ AWS sessions whose length the provider sets (Identity Center roles, console sign
 What AWS documents about scoped credentials, and so about `max_ttl` and scope-down policies on these sessions:
 
 - **The permission is never implied.** `sts:GetScopedCredentials` must be allowed by the role's policies (`AdministratorAccess` allows it; a custom permission set may not), and an SCP may deny it above a lifetime with the `sts:DurationSeconds` condition key, so a `max_ttl` above an organisation's cap fails too. Try it once with `fob exec --scope-policy <file allowing everything> <profile> -- aws sts get-caller-identity` before relying on it.
-- **A scope-down does not follow into another role.** Scoped credentials that may call `sts:AssumeRole` can assume a role whose session has none of the scope-down, so an agent given a profile can still reach the roles that profile may assume, including ones `[agent] profiles` keeps from it. Deny `sts:AssumeRole*` in the policy for such profiles, as AWS's own deny-list example does.
+- **A scope-down does not follow into another role.** Scoped credentials that may call `sts:AssumeRole` can assume a role whose session has none of the scope-down, so an agent given a profile can still reach the roles that profile may assume, including ones `[agent] profiles` or `exclude_profiles` keeps from it (`fob list` warns when it finds one). Deny `sts:AssumeRole*` in the policy for such profiles, as AWS's own deny-list example does:
+
+  ```toml
+  [[agent.aws_policies]]
+  profiles = ["acme/*/PowerUserAccess"]
+  policy = '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","NotAction":"sts:AssumeRole*","Resource":"*"}]}'
+  ```
 - **Some services refuse scoped credentials:** Amazon MemoryDB, AWS Quick, Amazon CloudSearch, Neptune before engine 1.2.0.0 and older OpenSearch Service software releases. Agents' calls to them fail while `max_ttl` or a policy applies.
 - **Cached KMS data keys:** services that cache data keys without the session's context may still decrypt data the session read recently, even when the policy removes the KMS permissions.
 - **Layers:** a session takes at most three scope-down policies, fewer when the session token grows too large (`PackedPolicyTooLarge`). fob adds at most two (the `[agent]` policy and `--scope-policy`); a `command` integration whose program already returns scoped credentials leaves less room.

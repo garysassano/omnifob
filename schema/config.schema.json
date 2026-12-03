@@ -61,6 +61,14 @@
           "description": "Path to an IAM scope-down policy JSON file (`~/` expanded) passed to\nSTS `GetScopedCredentials` for AWS profiles used by an agent. Mutually\nexclusive with `aws_policy`.",
           "type": "string"
         },
+        "exclude_profiles": {
+          "default": [],
+          "description": "Profile ids agents may not get credentials for, as patterns like\nthose of `profiles`, checked after it: break-glass and other roles\nthat agents should leave to people, e.g. `\"*/*/admin-root\"`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "mark": {
           "default": false,
           "description": "Whether to mark sessions and tokens an agent gets on the provider's\nside: AWS session name `omnifob-agent`, shortened-session description\n`fob exec (agent)`, Cloudflare token name `omnifob-agent <template>`,\nand Entra ID `client_session` under Copilot. Off by default, so an\nagent looks like the user in cloud audit trails unless opted in.",

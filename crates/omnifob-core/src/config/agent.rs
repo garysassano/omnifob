@@ -78,6 +78,11 @@ pub struct AgentConfig {
     /// `"acme/dev/*"` or `"*/*/ReadOnly"`. Unset, agents may use every profile.
     #[serde(default)]
     pub profiles: Option<Vec<String>>,
+    /// Profile ids agents may not get credentials for, as patterns like
+    /// those of `profiles`, checked after it: break-glass and other roles
+    /// that agents should leave to people, e.g. `"*/*/admin-root"`.
+    #[serde(default)]
+    pub exclude_profiles: Vec<String>,
     /// The longest lifetime of credentials an agent gets, e.g. "15m".
     /// Where omnifob chooses the lifetime (Cloudflare tokens, chained and IAM
     /// users' roles, cross-partition roles, Google service accounts, and
@@ -116,11 +121,21 @@ pub struct AgentConfig {
 }
 
 impl AgentConfig {
-    /// Whether an agent may get credentials for `profile_id`.
+    /// Whether an agent may get credentials for `profile_id`: `profiles`
+    /// lets it in (or is unset) and `exclude_profiles` does not keep it out.
     pub fn allows(&self, profile_id: &str) -> bool {
         self.profiles
             .as_ref()
             .is_none_or(|patterns| patterns.iter().any(|p| matches_pattern(p, profile_id)))
+            && !self
+                .exclude_profiles
+                .iter()
+                .any(|p| matches_pattern(p, profile_id))
+    }
+
+    /// Whether `[agent]` keeps any profile from agents.
+    pub fn restricts(&self) -> bool {
+        self.profiles.is_some() || !self.exclude_profiles.is_empty()
     }
 
     /// The compacted IAM scope-down policy JSON that applies to `profile_id`
@@ -163,10 +178,20 @@ impl AgentConfig {
                 "max_ttl: at least 15 minutes, the shortest session AWS hands out".to_string(),
             );
         }
-        for pattern in self.profiles.iter().flatten() {
+        for (key, pattern) in self
+            .profiles
+            .iter()
+            .flatten()
+            .map(|p| ("profiles", p))
+            .chain(
+                self.exclude_profiles
+                    .iter()
+                    .map(|p| ("exclude_profiles", p)),
+            )
+        {
             if pattern.is_empty() || pattern.split('/').any(str::is_empty) {
                 return Err(format!(
-                    "profiles: '{pattern}' has an empty segment; write a profile id such as \"acme/dev/*\""
+                    "{key}: '{pattern}' has an empty segment; write a profile id such as \"acme/dev/*\""
                 ));
             }
         }
@@ -298,6 +323,21 @@ mod tests {
         assert!(agent(&["acme/dév/*"]).allows("acme/dév/Admin"));
         assert!(!agent(&[]).allows("acme/dev/Admin"));
         assert!(agent(&["*"]).allows("x"));
+        // Exclusions apply after `profiles`, and on their own.
+        let excluding = |profiles: Option<&[&str]>, exclude: &[&str]| AgentConfig {
+            profiles: profiles.map(|p| p.iter().map(|p| p.to_string()).collect()),
+            exclude_profiles: exclude.iter().map(|p| p.to_string()).collect(),
+            ..AgentConfig::default()
+        };
+        let no_root = excluding(None, &["*/*/root"]);
+        assert!(no_root.restricts());
+        assert!(no_root.allows("acme/dev/Admin"));
+        assert!(!no_root.allows("acme/dev/root"));
+        let dev_no_root = excluding(Some(&["acme/dev/*"]), &["acme/dev/root"]);
+        assert!(dev_no_root.allows("acme/dev/Admin"));
+        assert!(!dev_no_root.allows("acme/dev/root"));
+        assert!(!dev_no_root.allows("acme/prod/Admin"));
+        assert!(!AgentConfig::default().restricts());
         assert!(!agent(&["*"]).allows("x/y"));
         assert!(agent(&["a/**/c"]).allows("a//c"));
         assert!(agent(&["a/*b*/c"]).allows("a/abba/c"));

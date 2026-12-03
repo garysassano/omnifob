@@ -55,7 +55,7 @@ pub struct Renamed {
 }
 
 /// Rewrites profile ids and patterns that start with `<old>/` to start with
-/// `<new>/`, in `[agent] profiles`, `[directories]`, `[[labels]]` and
+/// `<new>/`, in `[agent] profiles` and `exclude_profiles`, `[directories]`, `[[labels]]` and
 /// `[[browsers.*.containers]]`, keeping comments; returns where.
 fn rename_references(doc: &mut toml_edit::DocumentMut, old: &str, new: &str) -> Vec<String> {
     let prefix = format!("{old}/");
@@ -108,6 +108,13 @@ fn rename_references(doc: &mut toml_edit::DocumentMut, old: &str, new: &str) -> 
             .and_then(|p| p.as_array_mut()),
     ) {
         references.push("[agent] profiles".to_string());
+    }
+    if rewrite_array(
+        doc.get_mut("agent")
+            .and_then(|a| a.get_mut("exclude_profiles"))
+            .and_then(|p| p.as_array_mut()),
+    ) {
+        references.push("[agent] exclude_profiles".to_string());
     }
     for i in rewrite_table_array(doc.get_mut("agent").and_then(|a| a.get_mut("aws_policies"))) {
         references.push(format!("agent.aws_policies[{i}].profiles"));
@@ -454,6 +461,7 @@ sso_region = "eu-west-1"
 [agent]
 profiles = ["mine/dev/*", # dev
   "other/*/*"]
+exclude_profiles = ["mine/*/root"]
 
 [directories]
 "~/code/a" = "mine/dev/Admin" # a
@@ -479,6 +487,7 @@ color = "red"
             renamed.references,
             [
                 "[agent] profiles",
+                "[agent] exclude_profiles",
                 "[directories]",
                 "labels[0].profiles",
                 "browsers.ff.containers[0].profiles"
