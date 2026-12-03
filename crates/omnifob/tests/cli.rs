@@ -2432,7 +2432,7 @@ async fn the_config_flag_names_the_config_file() {
 }
 
 /// `fob status` says when the token of a sign-in that renews has expired,
-/// rather than "signed in", and `--check` asks the provider.
+/// rather than "signed in", and points to `fob check`.
 #[tokio::test(flavor = "multi_thread")]
 async fn status_does_not_call_a_lapsed_portal_session_signed_in() {
     let (fob, _server) = synced_portal("status-lapsed").await;
@@ -2448,37 +2448,15 @@ async fn status_does_not_call_a_lapsed_portal_session_signed_in() {
         stdout.contains("if the portal session is still open"),
         "{stdout}"
     );
-    assert!(stdout.contains("fob status --check"), "{stdout}");
+    assert!(
+        stdout.contains("`fob check` asks the providers"),
+        "{stdout}"
+    );
     let (stdout, _) = fob.ok(&["status", "--json"]);
     let value: Value = serde_json::from_str(&stdout).unwrap();
     let acme = &value["integrations"][0];
     assert_eq!(acme["needs_check"], json!(true), "{acme}");
     assert_eq!(acme["renews"], json!(true), "{acme}");
-    assert_eq!(acme["check"], Value::Null, "{acme}");
-}
-
-/// With `--check`, the state comes from the provider, as in `fob check`.
-#[tokio::test(flavor = "multi_thread")]
-async fn status_check_asks_the_provider() {
-    let (fob, _server) = synced_portal("status-check").await;
-    let (stdout, _) = fob.ok(&["status", "--check"]);
-    assert!(stdout.contains("acme  aws-sso  works: "), "{stdout}");
-    assert!(!stdout.contains("fob status --check"), "{stdout}");
-    let (stdout, _) = fob.ok(&["status", "--check", "--json"]);
-    let value: Value = serde_json::from_str(&stdout).unwrap();
-    let acme = &value["integrations"][0];
-    assert_eq!(acme["check"]["ok"], json!(true), "{acme}");
-    assert_eq!(acme["signed_in"], json!(true), "{acme}");
-    assert_eq!(acme["needs_check"], json!(false), "{acme}");
-
-    std::fs::remove_file(fob.secret("aws-sso/acme/token")).unwrap();
-    let output = fob.run(&["status", "--check"]);
-    let (stdout, _) = texts(&output);
-    assert!(!output.status.success(), "{stdout}");
-    assert!(
-        stdout.contains("FAILS: not signed in to 'acme'"),
-        "{stdout}"
-    );
 }
 
 /// A copy of the agent skill from another release is pointed out, once
