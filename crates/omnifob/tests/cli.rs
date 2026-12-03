@@ -2657,13 +2657,35 @@ async fn status_says_why_an_integration_is_signed_out_and_how_to_fix_it() {
 
     let fresh = integrations.iter().find(|i| i["name"] == "fresh").unwrap();
     assert_eq!(fresh["signed_in"], false, "{fresh}");
-    assert_eq!(fresh["reason"], "never signed in", "{fresh}");
+    assert_eq!(fresh["reason"], "never_signed_in", "{fresh}");
     assert_eq!(fresh["run"], "fob login fresh", "{fresh}");
 
     let legacy = integrations.iter().find(|i| i["name"] == "legacy").unwrap();
     assert_eq!(legacy["signed_in"], false, "{legacy}");
-    assert_eq!(legacy["reason"], "stored by an older release", "{legacy}");
+    assert_eq!(legacy["reason"], "older_release", "{legacy}");
     assert_eq!(legacy["run"], "fob login legacy", "{legacy}");
+
+    // An integration that synced was signed in once: after its sign-in is
+    // gone it is signed out, not "never signed in".
+    mount_portal(&server, &[("111111111111", "prod")]).await;
+    fob.ok(&["sync", "acme"]);
+    fob.ok(&["logout", "acme"]);
+    let (stdout, _) = fob.ok(&["status"]);
+    assert!(
+        stdout.contains("acme    aws-sso  signed out (run `fob login acme`), 1 profile"),
+        "{stdout}"
+    );
+    let (stdout, _) = fob.ok(&["status", "--json"]);
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    let acme = &body["integrations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["name"] == "acme")
+        .unwrap();
+    assert_eq!(acme["signed_in"], false, "{acme}");
+    assert_eq!(acme["reason"], "signed_out", "{acme}");
+    assert_eq!(acme["run"], "fob login acme", "{acme}");
 }
 
 /// `fob list` labels each profile's environment and access level, from

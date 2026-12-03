@@ -674,7 +674,7 @@ pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::provider
             refreshable: t.can_refresh(now),
         },
         store::Read::Absent => {
-            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NeverSignedIn)
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NotSignedIn)
         }
         store::Read::Unreadable => {
             crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::OlderRelease)

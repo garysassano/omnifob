@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use anyhow::bail;
 use jiff::Timestamp;
-use omnifob_core::providers::{self, SignIn, azure, gcp};
+use omnifob_core::providers::{self, SignIn, SignedOutReason, azure, gcp};
 use omnifob_core::{Integration, paths};
 use serde_json::json;
 
@@ -153,7 +153,14 @@ impl App {
             let state = match &checked {
                 Some(Ok(detail)) => format!("works: {detail}"),
                 Some(Err(failure)) => format!("FAILS: {}", failure.message),
-                None => describe(name, integration, sign_in, account.as_deref(), now),
+                None => describe(
+                    name,
+                    integration,
+                    sign_in,
+                    account.as_deref(),
+                    synced.is_some(),
+                    now,
+                ),
             };
             rows.push(Row {
                 name,
@@ -176,14 +183,19 @@ impl App {
                 .iter()
                 .map(|row| {
                     let (mut signed_in, expires_at, renews, reason) = match row.sign_in {
-                        SignIn::SignedOut(reason) => (false, None, false, Some(reason.as_str())),
+                        SignIn::SignedOut(reason) => (
+                            false,
+                            None,
+                            false,
+                            Some(signed_out_reason(reason, row.synced_at.is_some()).0),
+                        ),
                         SignIn::Token => (true, None, false, None),
                         SignIn::Session {
                             expires_at,
                             refreshable,
                         } => {
                             let active = expires_at > now || refreshable;
-                            let reason = (!active).then_some("session expired");
+                            let reason = (!active).then_some("session_expired");
                             (active, Some(expires_at), refreshable, reason)
                         }
                     };
@@ -370,18 +382,35 @@ fn active_profile() -> Option<(String, Option<Timestamp>)> {
     Some((id, expires_at))
 }
 
+/// Why an integration is signed out: the stable code `fob status --json`
+/// gives as `reason`, and the words the table adds, if any. An integration
+/// that has synced was signed in once, so its sign-in ended (it expired and
+/// was cleared, or `fob logout` removed it) rather than never existing.
+fn signed_out_reason(
+    reason: SignedOutReason,
+    synced: bool,
+) -> (&'static str, Option<&'static str>) {
+    match reason {
+        SignedOutReason::NotSignedIn if synced => ("signed_out", None),
+        SignedOutReason::NotSignedIn => ("never_signed_in", Some("never signed in")),
+        SignedOutReason::OlderRelease => ("older_release", Some("stored by an older release")),
+    }
+}
+
 /// A sign-in's state in words.
 fn describe(
     name: &str,
     integration: &Integration,
     sign_in: SignIn,
     account: Option<&str>,
+    synced: bool,
     now: Timestamp,
 ) -> String {
     match sign_in {
-        SignIn::SignedOut(reason) => {
-            format!("signed out ({}; run `fob login {name}`)", reason.as_str())
-        }
+        SignIn::SignedOut(reason) => match signed_out_reason(reason, synced).1 {
+            Some(why) => format!("signed out ({why}; run `fob login {name}`)"),
+            None => format!("signed out (run `fob login {name}`)"),
+        },
         SignIn::Token => match integration {
             Integration::Cloudflare(_) => "signed in (bootstrap token)".to_string(),
             Integration::AwsIam(_) => "signed in (access key)".to_string(),

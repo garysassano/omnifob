@@ -852,7 +852,7 @@ pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::provider
     let now = jiff::Timestamp::now();
     Ok(match store::read::<Stored>(&token_key(integration))? {
         store::Read::Absent => {
-            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NeverSignedIn)
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NotSignedIn)
         }
         store::Read::Unreadable => {
             crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::OlderRelease)
@@ -860,7 +860,7 @@ pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::provider
         store::Read::Present(s) => {
             if !usable_stored(&s) {
                 return Ok(crate::providers::SignIn::SignedOut(
-                    crate::providers::SignedOutReason::NeverSignedIn,
+                    crate::providers::SignedOutReason::NotSignedIn,
                 ));
             }
             let ends = match s.refresh_token {
