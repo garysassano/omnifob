@@ -830,7 +830,7 @@ impl Pick<'_> {
 enum SignInState {
     SignedIn,
     /// The token expired and renews only while a session fob cannot see
-    /// lasts; `fob status --check` asks the provider.
+    /// lasts; `fob check` asks the provider.
     NeedsCheck,
     SignedOut,
     /// The stored sign-in could not be read (a locked vault).

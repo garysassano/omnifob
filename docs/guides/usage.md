@@ -35,7 +35,6 @@ fob console prod admin --service ec2 --region eu-west-1 --duration 8h
 fob console prod admin --copy   # copy the sign-in URL instead (over SSH, to your terminal's clipboard)
 fob status                # sign-ins, profile counts, when each was synced, and the active profile
 fob status --json         # the same for scripts and status bars
-fob status --check        # also ask each provider whether the sign-in still works
 fob check                 # do the sign-ins work? (exit 3 if login needed, 1 on other failures; -q, --json)
 fob check --integration acme   # only this sign-in
 fob check prod admin      # do this profile's credentials work, and what do they act as?

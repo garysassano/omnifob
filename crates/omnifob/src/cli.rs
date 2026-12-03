@@ -164,11 +164,6 @@ pub(crate) enum Command {
         /// Print JSON, for scripts and status bars
         #[arg(long)]
         json: bool,
-        /// Also ask each provider whether the sign-in still works, as `fob
-        /// check` does; the stored state alone cannot tell whether a session
-        /// that renews (an Identity Center portal session) has ended
-        #[arg(long)]
-        check: bool,
     },
     /// Check that sign-ins work, or that a profile's credentials do (never signs in)
     Check {

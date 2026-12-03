@@ -116,30 +116,14 @@ impl App {
         Ok(exit)
     }
 
-    /// What is configured and whether each sign-in is stored; with `check`,
-    /// whether each one works, asking the providers as `fob check` does.
-    pub(crate) async fn status(&self, json: bool, check: bool) -> anyhow::Result<ExitCode> {
+    /// What is configured and whether each sign-in is stored (offline; use
+    /// `fob check` to ask the providers).
+    pub(crate) fn status(&self, json: bool) -> anyhow::Result<()> {
         let now = Timestamp::now();
         let active = active_profile();
         let secrets = omnifob_core::store::description()?;
-        // Before reading the stored state, which a check may renew.
-        let mut checked: Vec<Option<Result<String, Failure>>> = if check {
-            futures_util::future::join_all(
-                self.config
-                    .integrations
-                    .iter()
-                    .map(|(name, integration)| providers::check_sign_in(name, integration)),
-            )
-            .await
-            .into_iter()
-            .map(|r| Some(r.map_err(Failure::from)))
-            .collect()
-        } else {
-            vec![None; self.config.integrations.len()]
-        };
         let mut rows = Vec::new();
-        for ((name, integration), checked) in self.config.integrations.iter().zip(checked.drain(..))
-        {
+        for (name, integration) in &self.config.integrations {
             let sign_in = providers::sign_in(name, integration)?;
             let account = match (sign_in, integration) {
                 (SignIn::Token, Integration::Gcp(_)) => gcp::account(name)?,
@@ -150,18 +134,14 @@ impl App {
                 _ => None,
             };
             let synced = self.cache.integrations.get(name);
-            let state = match &checked {
-                Some(Ok(detail)) => format!("works: {detail}"),
-                Some(Err(failure)) => format!("FAILS: {}", failure.message),
-                None => describe(
-                    name,
-                    integration,
-                    sign_in,
-                    account.as_deref(),
-                    synced.is_some(),
-                    now,
-                ),
-            };
+            let state = describe(
+                name,
+                integration,
+                sign_in,
+                account.as_deref(),
+                synced.is_some(),
+                now,
+            );
             rows.push(Row {
                 name,
                 kind: integration.kind(),
@@ -170,19 +150,14 @@ impl App {
                 account,
                 profiles: synced.map_or(0, |s| s.profiles.len()),
                 synced_at: synced.map(|s| s.synced_at),
-                checked,
             });
         }
         let skills = crate::skill::installed();
-        let code = check_exit_code(
-            rows.iter()
-                .filter_map(|row| row.checked.as_ref().and_then(|r| r.as_ref().err())),
-        );
         if json {
             let integrations: Vec<serde_json::Value> = rows
                 .iter()
                 .map(|row| {
-                    let (mut signed_in, expires_at, renews, reason) = match row.sign_in {
+                    let (signed_in, expires_at, renews, reason) = match row.sign_in {
                         SignIn::SignedOut(reason) => (
                             false,
                             None,
@@ -199,11 +174,7 @@ impl App {
                             (active, Some(expires_at), refreshable, reason)
                         }
                     };
-                    let mut needs_check = needs_check(row.sign_in, now);
-                    if let Some(result) = &row.checked {
-                        signed_in = result.is_ok();
-                        needs_check = false;
-                    }
+                    let needs_check = needs_check(row.sign_in, now);
                     let mut obj = serde_json::Map::new();
                     obj.insert("name".into(), json!(row.name));
                     obj.insert("type".into(), json!(row.kind));
@@ -217,7 +188,6 @@ impl App {
                     obj.insert("renews".into(), json!(renews));
                     obj.insert("account".into(), json!(row.account));
                     obj.insert("state".into(), json!(row.state));
-                    obj.insert("check".into(), json!(row.checked.as_ref().map(check_json)));
                     obj.insert("profiles".into(), json!(row.profiles));
                     obj.insert("synced_at".into(), json!(row.synced_at));
                     serde_json::Value::Object(obj)
@@ -244,7 +214,7 @@ impl App {
                 "warnings": crate::logging::warnings_json(),
             });
             println!("{}", serde_json::to_string_pretty(&value)?);
-            return Ok(code);
+            return Ok(());
         }
         println!("Secrets: {secrets}");
         if let Some((id, expires_at)) = &active {
@@ -283,21 +253,18 @@ impl App {
                 crate::profiles_count(row.profiles)
             );
         }
-        if rows
-            .iter()
-            .any(|row| row.checked.is_none() && needs_check(row.sign_in, now))
-        {
+        if rows.iter().any(|row| needs_check(row.sign_in, now)) {
             println!(
-                "Sign-ins that renew \"if still open\" may have ended since; `fob status --check` asks the providers."
+                "Sign-ins that renew \"if still open\" may have ended since; `fob check` asks the providers."
             );
         }
-        Ok(code)
+        Ok(())
     }
 }
 
-/// Exit status for `fob check` and `fob status --check`: 0 when every check
-/// passed, 3 (`EXIT_LOGIN_REQUIRED`) when every failure needs `fob login`, and
-/// 1 otherwise.
+/// Exit status for `fob check`: 0 when every check passed, 3
+/// (`EXIT_LOGIN_REQUIRED`) when every failure needs `fob login`, and 1
+/// otherwise.
 fn check_exit_code<'a>(failures: impl Iterator<Item = &'a Failure>) -> ExitCode {
     let mut any = false;
     let mut all_login = true;
@@ -366,8 +333,6 @@ struct Row<'a> {
     account: Option<String>,
     profiles: usize,
     synced_at: Option<Timestamp>,
-    /// What `--check` found.
-    checked: Option<Result<String, Failure>>,
 }
 
 /// The profile `fob use` made active in this shell, and when its

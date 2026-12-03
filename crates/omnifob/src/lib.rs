@@ -536,7 +536,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let integration = app.pick_integration(integration.as_deref(), "logout")?;
             app.logout(&integration).await?;
         }
-        Command::Status { json, check } => return app.status(json, check).await,
+        Command::Status { json } => app.status(json)?,
         Command::GitCredential { operation } => return app.git_credential(&operation).await,
         Command::Gh { args } => return app.gh(&args).await,
         Command::Shim { .. } => unreachable!("handled before loading the config"),
