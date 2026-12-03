@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use crate::support::Scratch;
 use omnifob_core::config::{AwsSsoConfig, Config, Integration};
 use omnifob_core::providers::aws::{self, sso::Flow};
+use omnifob_core::providers::{self, SignIn, SignedOutReason};
 use omnifob_core::{Context, Endpoints, Error, store};
 use serde_json::{Value, json};
 use wiremock::matchers::{
@@ -311,7 +312,58 @@ async fn an_ended_session_asks_for_sign_in_and_is_forgotten() {
         .await
         .unwrap_err();
     assert!(matches!(err, Error::NeedsLogin { .. }), "{err}");
+    let first = err.to_string();
+    assert!(first.contains("no longer accepts"), "{first}");
     assert!(aws::sso::session("ended").unwrap().is_none());
+
+    // Later calls find nothing stored, and still say why rather than "not
+    // signed in".
+    let again = aws::sso::credentials("ended", &config(), "111111111111", "Admin")
+        .await
+        .unwrap_err();
+    assert_eq!(again.to_string(), first);
+    let integration = Integration::AwsSso(config());
+    assert_eq!(
+        providers::sign_in("ended", &integration).unwrap(),
+        SignIn::SignedOut(SignedOutReason::Ended)
+    );
+
+    // A rename takes the note along; a sign-out the user asks for drops it.
+    providers::rename_sign_in("ended", "renamed", &integration).unwrap();
+    assert!(providers::ended::get("ended").is_none());
+    assert!(providers::ended::get("renamed").is_some());
+    providers::logout("renamed", &integration).unwrap();
+    let err = aws::sso::credentials("renamed", &config(), "111111111111", "Admin")
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().starts_with("not signed in to 'renamed'"),
+        "{err}"
+    );
+}
+
+#[tokio::test]
+async fn a_new_sign_in_forgets_that_the_last_one_ended() {
+    let (_guard, server) = setup().await;
+    device_login(&server, "again", 3600).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .and(body_partial_json(json!({ "grantType": "refresh_token" })))
+        .respond_with(aws_error(400, "InvalidGrantException"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/federation/credentials"))
+        .respond_with(aws_error(401, "UnauthorizedException"))
+        .mount(&server)
+        .await;
+    aws::sso::credentials("again", &config(), "111111111111", "Admin")
+        .await
+        .unwrap_err();
+    assert!(providers::ended::get("again").is_some());
+
+    device_login(&server, "again", 3600).await;
+    assert!(providers::ended::get("again").is_none());
 }
 
 #[tokio::test]

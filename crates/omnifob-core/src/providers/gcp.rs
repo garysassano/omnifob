@@ -262,6 +262,7 @@ pub async fn login(
     // it read.
     let _lock = store::lock(&lock_name(integration), RENEW_LOCK_TIMEOUT).await?;
     store::set(&token_key(integration), &stored)?;
+    crate::providers::ended::clear(integration);
     Ok(email)
 }
 
@@ -322,7 +323,8 @@ enum ExchangeError {
 }
 
 fn stored(integration: &str) -> Result<Stored> {
-    store::get::<Stored>(&token_key(integration))?.ok_or_else(|| Error::not_signed_in(integration))
+    store::get::<Stored>(&token_key(integration))?
+        .ok_or_else(|| crate::providers::ended::not_signed_in(integration))
 }
 
 fn lock_name(integration: &str) -> String {
@@ -362,11 +364,6 @@ async fn renew(integration: &str, config: &GcpConfig, replacing: Option<&str>) -
     let response = match response {
         Ok(r) => r,
         Err(ExchangeError::Refused(e)) if e.error == "invalid_grant" => {
-            // Revoked or expired: forgotten, so `fob status` stops showing
-            // it as signed in. Under the lock, so it is the one just read.
-            if let Err(e) = store::delete(&token_key(integration)) {
-                tracing::debug!("could not forget the ended Google sign-in: {e:#}");
-            }
             let reason = if e.subtype.as_deref() == Some("invalid_rapt") {
                 "Google Cloud session control wants you to sign in again".to_string()
             } else {
@@ -375,6 +372,14 @@ async fn renew(integration: &str, config: &GcpConfig, replacing: Option<&str>) -
                     e.description
                 )
             };
+            // Revoked or expired: forgotten, so `fob status` stops showing
+            // it as signed in, and the reason noted for later calls. Under
+            // the lock, so it is the one just read.
+            match store::delete(&token_key(integration)) {
+                Ok(true) => crate::providers::ended::record(integration, &reason),
+                Ok(false) => {}
+                Err(e) => tracing::debug!("could not forget the ended Google sign-in: {e:#}"),
+            }
             return Err(Error::needs_login(integration, reason));
         }
         Err(e) => return Err(anyhow::Error::from(e).into()),

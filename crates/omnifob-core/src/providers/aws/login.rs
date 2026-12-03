@@ -310,6 +310,7 @@ pub async fn login(
     // is under way cannot store the old session over this one.
     let _lock = store::lock(&format!("aws-login-{integration}"), REFRESH_LOCK_TIMEOUT).await?;
     store::set(&session_key(integration), &session)?;
+    crate::providers::ended::clear(integration);
     Ok(login_session)
 }
 
@@ -427,7 +428,7 @@ fn from_token(
 
 fn load(integration: &str) -> Result<Session> {
     store::get::<Session>(&session_key(integration))?
-        .ok_or_else(|| Error::needs_login(integration, format!("'{integration}' is not signed in")))
+        .ok_or_else(|| crate::providers::ended::not_signed_in(integration))
 }
 
 fn fresh(session: &Session, now: Timestamp) -> bool {
@@ -435,12 +436,14 @@ fn fresh(session: &Session, now: Timestamp) -> bool {
 }
 
 /// Deletes the stored session if it still holds `refresh_token`, so a
-/// session another process has just renewed is never thrown away.
-fn drop_if_current(integration: &str, refresh_token: &str) {
+/// session another process has just renewed is never thrown away, and notes
+/// `reason` for the calls that come after.
+fn drop_if_current(integration: &str, refresh_token: &str, reason: &str) {
     if let Ok(Some(stored)) = store::get::<Session>(&session_key(integration))
         && stored.refresh_token == refresh_token
+        && store::delete(&session_key(integration)).unwrap_or(false)
     {
-        let _ = store::delete(&session_key(integration));
+        crate::providers::ended::record(integration, reason);
     }
 }
 
@@ -494,7 +497,7 @@ async fn current(integration: &str, renew: bool) -> Result<Session> {
             };
             if let Some(reason) = ended {
                 tracing::debug!("AWS Sign-In refused to renew: {}", DisplayErrorContext(&e));
-                drop_if_current(integration, &session.refresh_token);
+                drop_if_current(integration, &session.refresh_token, &reason);
                 return Err(Error::needs_login(integration, reason));
             }
             if matches!(refusal(&e), Some(OAuth2ErrorCode::InsufficientPermissions)) {

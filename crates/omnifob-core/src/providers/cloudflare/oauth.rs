@@ -258,6 +258,7 @@ pub async fn login(
     // it read.
     let _lock = store::lock(&lock_name(integration), RENEW_LOCK_TIMEOUT).await?;
     store::set(&token_key(integration), &stored)?;
+    crate::providers::ended::clear(integration);
     Ok(session_ends)
 }
 
@@ -354,8 +355,8 @@ fn lock_name(integration: &str) -> String {
 }
 
 fn load(integration: &str, config: &CloudflareConfig) -> Result<Stored> {
-    let stored: Stored =
-        store::get(&token_key(integration))?.ok_or_else(|| Error::not_signed_in(integration))?;
+    let stored: Stored = store::get(&token_key(integration))?
+        .ok_or_else(|| crate::providers::ended::not_signed_in(integration))?;
     // The refresh token works only with the client it was issued to, and
     // the config now names another one.
     if !same_client(&stored, config) {
@@ -391,12 +392,14 @@ fn lasts(stored: &Stored, now: Timestamp) -> bool {
 }
 
 /// Deletes the stored sign-in if it still holds `refresh_token`, so a
-/// sign-in another process has just renewed (or made anew) is kept.
-fn drop_if_current(integration: &str, refresh_token: &str) {
+/// sign-in another process has just renewed (or made anew) is kept, and
+/// notes `reason` for the calls that come after.
+fn drop_if_current(integration: &str, refresh_token: &str, reason: &str) {
     if let Ok(Some(stored)) = store::get::<Stored>(&token_key(integration))
         && stored.refresh_token.as_deref() == Some(refresh_token)
+        && store::delete(&token_key(integration)).unwrap_or(false)
     {
-        let _ = store::delete(&token_key(integration));
+        crate::providers::ended::record(integration, reason);
     }
 }
 
@@ -472,11 +475,10 @@ async fn current(
         }
         Err(e) if e.is_final() => {
             tracing::debug!("Cloudflare refused to renew: {e}");
-            drop_if_current(integration, &refresh);
-            Err(Error::needs_login(
-                integration,
-                format!("Cloudflare no longer accepts the sign-in of '{integration}' ({e})"),
-            ))
+            let reason =
+                format!("Cloudflare no longer accepts the sign-in of '{integration}' ({e})");
+            drop_if_current(integration, &refresh, &reason);
+            Err(Error::needs_login(integration, reason))
         }
         Err(e) => {
             if rejected.is_none() && stored.expires_at > now {

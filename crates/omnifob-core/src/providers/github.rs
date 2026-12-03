@@ -816,6 +816,7 @@ pub(crate) async fn keep_token(
                 .flatten(),
         },
     )?;
+    crate::providers::ended::clear(integration);
     Ok(account)
 }
 
@@ -893,7 +894,7 @@ pub fn session_matches(integration: &str, config: &GitHubConfig) -> anyhow::Resu
 /// another account than the token's.
 pub(super) fn stored(integration: &str, config: &GitHubConfig) -> Result<Stored> {
     let Some(stored) = store::get::<Stored>(&token_key(integration))? else {
-        return Err(Error::not_signed_in(integration));
+        return Err(crate::providers::ended::not_signed_in(integration));
     };
     let expected = &config.username;
     if !expected.eq_ignore_ascii_case(&stored.login) {
@@ -1109,11 +1110,12 @@ async fn renew(integration: &str, config: &GitHubConfig) -> Result<Stored> {
             Ok(updated)
         }
         Err(RefreshError::Refused(message)) => {
-            let _ = store::delete(&token_key(integration));
-            Err(Error::needs_login(
-                integration,
-                format!("GitHub would not renew the sign-in: {message}"),
-            ))
+            let reason =
+                format!("GitHub would not renew the sign-in of '{integration}': {message}");
+            if store::delete(&token_key(integration)).unwrap_or(false) {
+                crate::providers::ended::record(integration, &reason);
+            }
+            Err(Error::needs_login(integration, reason))
         }
         Err(RefreshError::Other(e)) => {
             if current

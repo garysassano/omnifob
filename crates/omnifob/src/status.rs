@@ -358,6 +358,9 @@ fn signed_out_reason(
     match reason {
         SignedOutReason::NotSignedIn if synced => ("signed_out", None),
         SignedOutReason::NotSignedIn => ("never_signed_in", Some("never signed in")),
+        // fob dropped it when the provider would not renew it: the same
+        // code as a stored session that expired.
+        SignedOutReason::Ended => ("session_expired", Some("session ended")),
         SignedOutReason::OlderRelease => ("older_release", Some("stored by an older release")),
     }
 }
@@ -372,6 +375,14 @@ fn describe(
     now: Timestamp,
 ) -> String {
     match sign_in {
+        // When fob found it, not when it ended: the next use after the end.
+        SignIn::SignedOut(SignedOutReason::Ended) => match providers::ended::get(name) {
+            Some(ended) => format!(
+                "signed out (session ended, found {} ago; run `fob login {name}`)",
+                age(now.duration_since(ended.detected_at))
+            ),
+            None => format!("signed out (session ended; run `fob login {name}`)"),
+        },
         SignIn::SignedOut(reason) => match signed_out_reason(reason, synced).1 {
             Some(why) => format!("signed out ({why}; run `fob login {name}`)"),
             None => format!("signed out (run `fob login {name}`)"),
