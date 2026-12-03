@@ -166,6 +166,40 @@ struct Install {
 }
 
 impl BrowserType {
+    /// The `type` names of the browsers fob knows, which an integration's
+    /// `browser` may name without a `[browsers]` table (not `command`, which
+    /// needs one).
+    pub const KNOWN: [&str; 16] = [
+        "chrome",
+        "edge",
+        "brave",
+        "vivaldi",
+        "chromium",
+        "helium",
+        "thorium",
+        "opera",
+        "arc",
+        "firefox",
+        "zen",
+        "librewolf",
+        "waterfox",
+        "floorp",
+        "safari",
+        "orion",
+    ];
+
+    /// The browser fob knows by this `type` name; `None` for `command` and
+    /// anything else.
+    pub fn known(name: &str) -> Option<Self> {
+        use serde::de::IntoDeserializer;
+        if !Self::KNOWN.contains(&name) {
+            return None;
+        }
+        let name: serde::de::value::StrDeserializer<'_, serde::de::value::Error> =
+            name.into_deserializer();
+        Self::deserialize(name).ok()
+    }
+
     /// The browser's name as its maker writes it.
     pub fn name(self) -> &'static str {
         match self {
@@ -450,6 +484,20 @@ pub fn check_web_url(url: &str) -> anyhow::Result<()> {
 }
 
 impl Browser {
+    /// A browser fob knows, with nothing but its type set, as
+    /// `[browsers.<type>]` with only `type = "<type>"` would give.
+    pub fn of_type(kind: BrowserType) -> Self {
+        Self {
+            kind,
+            path: None,
+            profile: None,
+            command: Vec::new(),
+            engine: None,
+            isolate: None,
+            containers: Vec::new(),
+        }
+    }
+
     /// The kinds of isolation this browser supports, the default first.
     pub fn isolations(&self) -> &'static [Isolation] {
         match self.kind {
@@ -1182,13 +1230,53 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_type_needs_no_table_unless_it_is_changed() {
+        let config = Config::parse(
+            r#"
+            [browsers.firefox]
+            type = "firefox"
+            isolate = "none"
+
+            [integrations.acme]
+            type = "aws-sso"
+            start_url = "https://acme.awsapps.com/start"
+            sso_region = "eu-central-1"
+            browser = "chrome"
+
+            [integrations.other]
+            type = "aws-sso"
+            start_url = "https://other.awsapps.com/start"
+            sso_region = "eu-central-1"
+            browser = "firefox"
+            "#,
+        )
+        .unwrap();
+        // Named by its type alone: that browser, as fob finds it.
+        let chrome = config.browser_for("acme").unwrap().unwrap();
+        assert_eq!(chrome.kind, BrowserType::Chrome);
+        assert!(chrome.path.is_none() && chrome.profile.is_none());
+        // A table of the same name wins over the type.
+        let firefox = config.browser_for("other").unwrap().unwrap();
+        assert_eq!(firefox.isolate, Some(Isolation::Off));
+        assert_eq!(BrowserType::known("command"), None);
+        for name in BrowserType::KNOWN {
+            assert!(BrowserType::known(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
     fn a_browser_must_exist_and_be_described_fully() {
         let error = |text: &str| Config::parse(text).unwrap_err().to_string();
         let integration = "[integrations.c]\ntype = \"cloudflare-token\"\nbrowser = \"work\"\n";
         assert_eq!(
             error(integration),
-            "integration 'c' opens in browser 'work', which [browsers] does not define (defined: none)"
+            "integration 'c' opens in browser 'work', which [browsers] does not define (defined: none) \
+             and is not a browser type fob knows (chrome, edge, brave, vivaldi, chromium, helium, \
+             thorium, opera, arc, firefox, zen, librewolf, waterfox, floorp, safari, orion)"
         );
+        // `command` needs a table: it has no program of its own.
+        let command = "[integrations.c]\ntype = \"cloudflare-token\"\nbrowser = \"command\"\n";
+        assert!(error(command).contains("is not a browser type fob knows"));
         for (body, message) in [
             (
                 "type = \"command\"",

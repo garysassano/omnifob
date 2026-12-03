@@ -1,6 +1,6 @@
 # Browsers
 
-Sign-ins and consoles open in the system's default browser. To keep each identity's sessions in a browser, or a browser profile, of its own, define the browsers once and name one in each integration with `browser`; it applies to `fob login` and `fob console` alike, and integrations without it keep the default. AWS consoles are kept apart in the default browser too, where fob recognises it ([below](#the-default-browser)).
+Sign-ins and consoles open in the system's default browser. To keep each identity's sessions in a browser, or a browser profile, of its own, name one in each integration with `browser`; it applies to `fob login` and `fob console` alike, and integrations without it keep the default. A browser fob knows needs no definition: `browser = "chrome"` opens Google Chrome as fob finds it (any `type` from [the table below](#consoles-kept-apart) except `command`). Define a browser in `[browsers]` to choose its profile, path or isolation; a definition named like a type replaces that type's default. AWS consoles are kept apart in the default browser too, where fob recognises it ([below](#the-default-browser)).
 
 ## Defining browsers
 
