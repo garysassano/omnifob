@@ -363,7 +363,7 @@
           "type": "string"
         },
         "role_name": {
-          "description": "Name of the IAM role to assume in each of those accounts.",
+          "description": "Name of the IAM role to assume in each of those accounts; the rule's\nlabel (its table name) when left out.",
           "type": "string"
         },
         "session_name": {
@@ -384,8 +384,7 @@
         }
       },
       "required": [
-        "via_role",
-        "role_name"
+        "via_role"
       ],
       "type": "object"
     },
@@ -741,7 +740,7 @@
                 "$ref": "#/definitions/ChainedRule"
               },
               "default": {},
-              "description": "Roles chained the same way in every account where Identity Center\ngives a permission set: one rule stands for a `chained` table per\naccount, and covers accounts added later. Keyed by a label of the\nrule's own; profile ids take the account's segment and the role name.",
+              "description": "Roles chained the same way in every account where Identity Center\ngives a permission set: one rule stands for a `chained` table per\naccount, and covers accounts added later. Keyed by a label of the\nrule's own, which is also the role name when `role_name` is left out;\nprofile ids take the account's segment and the role name.",
               "type": "object"
             },
             "console_duration": {
