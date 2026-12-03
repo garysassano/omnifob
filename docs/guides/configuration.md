@@ -25,13 +25,13 @@ Integration names may contain only letters, digits, `.`, `_` and `-`, and may no
 
 Every key is checked when the config loads, and an error names the key: Regions, account IDs, role ARNs and their partitions, session names and lengths, `https://` start URLs, service account emails, Cloudflare template names, IP ranges and lifetimes (more than five minutes, when omnifob would mint the token again), token presets and variable names, and configured roles whose labels would give two profiles one id.
 
-The config has a JSON Schema, [schema/config.schema.json](../../schema/config.schema.json), for completion and checks in editors and [taplo](https://taplo.tamasfe.dev). Name it on the first line of the config:
+The config has a JSON Schema, [schema/config.schema.json](../../schema/config.schema.json), for completion and checks in editors and [taplo](https://taplo.tamasfe.dev). Name it on the first line of the config, with the release of fob you run, so the keys the editor offers are the ones that fob reads (`main` follows unreleased changes):
 
 ```toml
-#:schema https://raw.githubusercontent.com/garysassano/omnifob/main/schema/config.schema.json
+#:schema https://raw.githubusercontent.com/garysassano/omnifob/vX.Y.Z/schema/config.schema.json
 ```
 
-Then `taplo check ~/.config/omnifob/config.toml` checks the file, and editors with the Even Better TOML extension (which uses taplo) complete keys and show their descriptions. The schema knows the keys and their types; the checks above that need more than that (partitions, clashing ids) still run when omnifob loads the config.
+`fob add` writes that line, with its own version, into a config it creates, and `fob config check` suggests it when the line is missing or names another release; change the version when you upgrade fob. Then `taplo check ~/.config/omnifob/config.toml` checks the file, and editors with the Even Better TOML extension (which uses taplo) complete keys and show their descriptions. The schema knows the keys and their types; the checks above that need more than that (partitions, clashing ids) still run when omnifob loads the config.
 
 Commands write most of it for you, keeping the rest of the file as it is:
 
