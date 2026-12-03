@@ -14,7 +14,7 @@
     },
     "AgentAwsPolicy": {
       "additionalProperties": false,
-      "description": "A per-profile AWS scope-down policy rule under `[[agent.aws_policies]]`.\nThe first matching entry wins.",
+      "description": "An AWS scope-down policy rule under `[[agent.aws_policies]]`.\nThe first matching entry wins.",
       "properties": {
         "policy": {
           "description": "Inline IAM scope-down policy JSON passed to STS `GetScopedCredentials`\n(at most 2,048 characters compacted).",
@@ -25,7 +25,7 @@
           "type": "string"
         },
         "profiles": {
-          "description": "Profile id patterns this policy applies to (same syntax as\n`[agent] profiles`, e.g. `\"acme/prod/*\"`).",
+          "description": "Profile id patterns this policy applies to (same syntax as\n`[agent] profiles`, e.g. `\"acme/prod/*\"`, or `\"*/*/*\"` for a default\ncovering every AWS profile).",
           "items": {
             "type": "string"
           },
@@ -47,19 +47,11 @@
           "type": "boolean"
         },
         "aws_policies": {
-          "description": "Per-profile AWS scope-down policies; the first matching entry wins,\nfalling back to `aws_policy` / `aws_policy_file`.",
+          "description": "AWS scope-down policies passed to STS `GetScopedCredentials` when an\nagent uses a matching AWS profile; the first matching entry wins. Use\n`profiles = [\"*/*/*\"]` on a final entry for a default across all AWS\nprofiles.",
           "items": {
             "$ref": "#/definitions/AgentAwsPolicy"
           },
           "type": "array"
-        },
-        "aws_policy": {
-          "description": "Inline IAM scope-down policy JSON passed to STS `GetScopedCredentials`\nfor AWS profiles used by an agent (at most 2,048 characters compacted).\nMutually exclusive with `aws_policy_file`.",
-          "type": "string"
-        },
-        "aws_policy_file": {
-          "description": "Path to an IAM scope-down policy JSON file (`~/` expanded) passed to\nSTS `GetScopedCredentials` for AWS profiles used by an agent. Mutually\nexclusive with `aws_policy`.",
-          "type": "string"
         },
         "exclude_profiles": {
           "default": [],
