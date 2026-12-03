@@ -132,12 +132,8 @@ pub(crate) enum Command {
         /// cloudflare: your OAuth client's ID; github: your own OAuth app's
         #[arg(long)]
         client_id: Option<String>,
-        /// cloudflare with --sign-in token: who owns the bootstrap token
-        /// (default user)
-        #[arg(long, value_enum)]
-        token_type: Option<AddTokenType>,
-        /// cloudflare with --sign-in token: the account an account-owned
-        /// token belongs to
+        /// cloudflare: account ID for an account-owned bootstrap token
+        /// (implies --sign-in token)
         #[arg(long)]
         account_id: Option<String>,
         /// token: a non-secret variable for the provider's tools; repeat for more
@@ -669,15 +665,6 @@ impl AddOauthApp {
             AddOauthApp::Own => "own",
         }
     }
-}
-
-/// Who owns a Cloudflare bootstrap token, for `fob add`.
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum AddTokenType {
-    /// Owned by you: reaches every account you belong to
-    User,
-    /// Owned by one account, which `--account-id` names
-    Account,
 }
 
 #[derive(Clone, Copy, ValueEnum)]

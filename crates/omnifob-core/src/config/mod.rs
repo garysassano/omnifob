@@ -179,15 +179,18 @@ impl TryFrom<RawIntegration> for Integration {
             }
             RawIntegration::Cloudflare(c) => {
                 match c.sign_in {
-                    CloudflareSignIn::Token if c.client_id.is_some() || c.scopes.is_some() => {
-                        return Err(
-                            "client_id and scopes belong to sign_in = \"oauth\"".to_string()
-                        );
+                    CloudflareSignIn::Token if c.client_id.is_some() => {
+                        return Err("client_id belongs to sign_in = \"oauth\"".to_string());
                     }
-                    CloudflareSignIn::Oauth if c.token_type != CloudflareTokenType::default() => {
-                        return Err("token_type only applies to sign_in = \"token\"; a browser \
-                             sign-in mints account-owned tokens"
-                            .to_string());
+                    CloudflareSignIn::Oauth
+                        if c.account_id.is_some() || c.account_name.is_some() =>
+                    {
+                        return Err(
+                            "account_id and account_name belong to sign_in = \"token\" (an \
+                             account-owned bootstrap token); use accounts to restrict which \
+                             accounts OAuth discovers"
+                                .to_string(),
+                        );
                     }
                     _ => {}
                 }
@@ -582,7 +585,7 @@ mod tests {
         };
         assert_eq!(cf.ttl, SignedDuration::from_hours(8));
         assert_eq!(cf.sign_in, CloudflareSignIn::Token);
-        assert_eq!(cf.token_type, CloudflareTokenType::User);
+        assert_eq!(cf.minting(), CloudflareTokenType::Account);
         assert_eq!(
             cf.templates["pages"].ttl,
             Some(SignedDuration::from_mins(30))
@@ -818,7 +821,8 @@ mod tests {
                     let mut oauth = variant.clone();
                     {
                         let props = oauth["properties"].as_object_mut().unwrap();
-                        props.remove("token_type");
+                        props.remove("account_id");
+                        props.remove("account_name");
                         props["sign_in"] = sign_in_prop("oauth");
                         let required = oauth["required"].as_array_mut().unwrap();
                         required.push("client_id".into());
@@ -827,7 +831,6 @@ mod tests {
                     {
                         let props = token["properties"].as_object_mut().unwrap();
                         props.remove("client_id");
-                        props.remove("scopes");
                         props["sign_in"] = sign_in_prop("token");
                         token["required"]
                             .as_array_mut()
