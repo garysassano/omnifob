@@ -108,6 +108,10 @@ impl SsoToken {
     }
 }
 
+/// The OIDC scope Identity Center needs to issue a refresh token and let
+/// omnifob list accounts and fetch role credentials.
+const SSO_SCOPE: &str = "sso:account:access";
+
 /// omnifob's OIDC client registration with Identity Center. Not `Debug`: it
 /// holds the client secret.
 #[derive(Clone, Serialize, Deserialize)]
@@ -117,7 +121,6 @@ struct Registration {
     expires_at: Timestamp,
     start_url: String,
     region: String,
-    scopes: Vec<String>,
     /// The consent page, when `RegisterClient` named one.
     #[serde(default)]
     authorization_endpoint: Option<String>,
@@ -415,8 +418,7 @@ async fn registration(
         Ok(Some(r))
             if r.expires_at > usable_until
                 && r.start_url == config.start_url
-                && r.region == config.sso_region
-                && r.scopes == config.scopes =>
+                && r.region == config.sso_region =>
         {
             return Ok(r);
         }
@@ -428,7 +430,7 @@ async fn registration(
         .register_client()
         .client_name("omnifob")
         .client_type("public")
-        .set_scopes(Some(config.scopes.clone()));
+        .scopes(SSO_SCOPE);
     if flow == Flow::Browser {
         request = request
             .grant_types("authorization_code")
@@ -452,7 +454,6 @@ async fn registration(
         expires_at: Timestamp::from_second(client.client_secret_expires_at())?,
         start_url: config.start_url.clone(),
         region: config.sso_region.clone(),
-        scopes: config.scopes.clone(),
         authorization_endpoint: client
             .authorization_endpoint()
             .filter(|e| !e.is_empty())
@@ -489,7 +490,6 @@ async fn browser_sign_in(
             &redirect_uri,
             &pkce.state,
             &pkce.challenge,
-            &config.scopes,
         ),
         user_code: None,
     });
@@ -528,7 +528,7 @@ async fn authorization_endpoint(region: &str) -> anyhow::Result<String> {
     ))
 }
 
-/// The consent page URL. Identity Center takes the scopes as `scopes`, not
+/// The consent page URL. Identity Center takes the scope as `scopes`, not
 /// OAuth's `scope`, and spaces encoded as `%20`, as the AWS CLI sends them.
 fn authorize_url(
     endpoint: &str,
@@ -536,7 +536,6 @@ fn authorize_url(
     redirect_uri: &str,
     state: &str,
     challenge: &str,
-    scopes: &[String],
 ) -> String {
     let query = [
         ("response_type", "code"),
@@ -544,7 +543,7 @@ fn authorize_url(
         ("redirect_uri", redirect_uri),
         ("state", state),
         ("code_challenge_method", "S256"),
-        ("scopes", &scopes.join(" ")),
+        ("scopes", SSO_SCOPE),
         ("code_challenge", challenge),
     ]
     .iter()
@@ -682,27 +681,13 @@ pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::provider
     })
 }
 
-/// Whether the stored session was registered with the configured scopes, as
-/// far as the stored client registrations tell; `false` when signed out.
-pub fn session_has_scopes(integration: &str, config: &AwsSsoConfig) -> anyhow::Result<bool> {
+/// Whether the stored session belongs to the configured portal and Region;
+/// `false` when signed out.
+pub fn session_matches(integration: &str, config: &AwsSsoConfig) -> anyhow::Result<bool> {
     let Some(token) = store::get::<SsoToken>(&token_key(integration))? else {
         return Ok(false);
     };
-    for flow in [Flow::Browser, Flow::DeviceCode] {
-        if let Ok(Some(r)) = store::get::<Registration>(&registration_key(integration, flow))
-            && r.client_id == token.client_id
-        {
-            // The same scopes in any order.
-            let sorted = |scopes: &[String]| {
-                let mut scopes = scopes.to_vec();
-                scopes.sort();
-                scopes.dedup();
-                scopes
-            };
-            return Ok(sorted(&r.scopes) == sorted(&config.scopes));
-        }
-    }
-    Ok(true)
+    Ok(token.start_url == config.start_url && token.region == config.sso_region)
 }
 
 fn load(integration: &str, config: &AwsSsoConfig) -> Result<SsoToken> {
@@ -1809,7 +1794,6 @@ mod tests {
             "http://127.0.0.1:4321/oauth/callback",
             "st",
             "ch",
-            &["sso:account:access".into(), "other".into()],
         );
         assert!(
             url.starts_with("https://oidc.eu-west-1.amazonaws.com/authorize?response_type=code&"),
@@ -1821,10 +1805,7 @@ mod tests {
             "{url}"
         );
         assert!(url.contains("&code_challenge_method=S256&"), "{url}");
-        assert!(
-            url.contains("&scopes=sso%3Aaccount%3Aaccess%20other&"),
-            "{url}"
-        );
+        assert!(url.contains("&scopes=sso%3Aaccount%3Aaccess&"), "{url}");
         assert!(url.ends_with("&code_challenge=ch"), "{url}");
         assert!(!url.contains("&scope="), "{url}");
     }

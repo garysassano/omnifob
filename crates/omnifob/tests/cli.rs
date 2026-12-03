@@ -650,26 +650,13 @@ async fn login_force_signs_in_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn login_replaces_a_sign_in_made_with_other_scopes() {
+async fn login_replaces_a_sign_in_made_for_another_portal() {
     let server = MockServer::start().await;
-    let fob = Fob::new("login-scopes").with_server(&server);
-    fob.write_config(&portal_config("acme"));
+    let fob = Fob::new("login-portal").with_server(&server);
     fob.sign_in("acme");
-    // The stored session's client was registered with scopes the config no
-    // longer asks for.
-    let registration = json!({
-        "client_id": "client-1",
-        "client_secret": "client-secret-1",
-        "expires_at": "2100-01-01T00:00:00Z",
-        "start_url": START_URL,
-        "region": "eu-west-1",
-        "scopes": ["sso:account:access", "codewhisperer:completions"],
-    });
-    std::fs::write(
-        fob.secret("aws-sso/acme/client/device-code"),
-        registration.to_string(),
-    )
-    .unwrap();
+    // The stored session is for START_URL, while the config now points to
+    // another portal.
+    fob.write_config(&portal_config("acme").replace(START_URL, "https://other.awsapps.com/start"));
     mount_device_sign_in(&server).await;
     mount_portal(&server, &[("111111111111", "Dev")]).await;
     let (_, stderr) = fob.ok(&["login", "acme", "--device-code", "--no-browser"]);

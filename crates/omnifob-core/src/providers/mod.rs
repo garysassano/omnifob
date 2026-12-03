@@ -1037,8 +1037,8 @@ const KEEP_MARGIN: jiff::SignedDuration = jiff::SignedDuration::from_mins(15);
 
 /// Whether `fob login` can keep the stored sign-in instead of opening the
 /// browser again, as granted does: it works (checked as `fob check` does, so
-/// it may renew), was made for the configured portal and scopes, and does not
-/// end within `KEEP_MARGIN`. Returns the check's description when it can.
+/// it may renew), matches the configured portal, client, or tenant, and does
+/// not end within `KEEP_MARGIN`. Returns the check's description when it can.
 ///
 /// Only the browser sign-ins (Identity Center, console sign-in, Google,
 /// Azure and Cloudflare OAuth) are kept; for the others `fob login` is how a
@@ -1046,8 +1046,8 @@ const KEEP_MARGIN: jiff::SignedDuration = jiff::SignedDuration::from_mins(15);
 /// configured Region, a Google or Cloudflare one only for the configured
 /// OAuth client, and an Azure one only for the configured tenant.
 pub async fn keepable_sign_in(name: &str, integration: &Integration) -> Option<String> {
-    let scopes_match = match integration {
-        Integration::AwsSso(config) => aws::sso::session_has_scopes(name, config),
+    let matches = match integration {
+        Integration::AwsSso(config) => aws::sso::session_matches(name, config),
         Integration::AwsLogin(config) => aws::login::session_matches(name, config),
         Integration::Gcp(config) => gcp::session_matches(name, config),
         Integration::Azure(config) => azure::session_matches(name, config),
@@ -1059,7 +1059,7 @@ pub async fn keepable_sign_in(name: &str, integration: &Integration) -> Option<S
         }
         _ => return None,
     };
-    if !scopes_match.unwrap_or(false) {
+    if !matches.unwrap_or(false) {
         return None;
     }
     match sign_in(name, integration) {

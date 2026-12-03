@@ -26,8 +26,6 @@ pub struct AwsPortal {
     pub sso_region: String,
     /// The Region most of the portal's profiles use, written as `region`.
     pub default_region: Option<String>,
-    /// `sso_registration_scopes` of the portal's `sso-session` section.
-    pub scopes: Option<Vec<String>>,
     /// How many profiles in the file use this portal.
     pub profiles: usize,
     /// Roles assumed from this portal's roles (`role_arn` + `source_profile`),
@@ -223,34 +221,23 @@ struct SsoRef {
     start_url: String,
     sso_region: String,
     session_name: Option<String>,
-    scopes: Option<Vec<String>>,
     account_id: Option<String>,
     role_name: Option<String>,
 }
 
 fn sso_ref(keys: &BTreeMap<String, String>, sessions: &Sections) -> Option<SsoRef> {
     let get = |k: &str| keys.get(k).cloned();
-    let (start_url, sso_region, session_name, scopes) = if let Some(session) =
-        keys.get("sso_session")
-    {
+    let (start_url, sso_region, session_name) = if let Some(session) = keys.get("sso_session") {
         let s = sessions.get(session.as_str())?;
-        let scopes = s.get("sso_registration_scopes").map(|v| {
-            v.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        });
         (
             s.get("sso_start_url")?.clone(),
             s.get("sso_region")?.clone(),
             Some(session.clone()),
-            scopes.filter(|s| !s.is_empty()),
         )
     } else if let (Some(u), Some(r)) = (get("sso_start_url"), get("sso_region")) {
-        (u, r, None, None)
+        (u, r, None)
     } else if let (Some(u), Some(r)) = (get("granted_sso_start_url"), get("granted_sso_region")) {
-        (u, r, None, None)
+        (u, r, None)
     } else {
         return None;
     };
@@ -258,7 +245,6 @@ fn sso_ref(keys: &BTreeMap<String, String>, sessions: &Sections) -> Option<SsoRe
         start_url: normalize_start_url(&start_url),
         sso_region,
         session_name,
-        scopes,
         account_id: get("sso_account_id").or_else(|| get("granted_sso_account_id")),
         role_name: get("sso_role_name").or_else(|| get("granted_sso_role_name")),
     })
@@ -319,7 +305,6 @@ pub fn aws_import(text: &str) -> AwsImport {
     #[derive(Default)]
     struct Found {
         session_name: Option<String>,
-        scopes: Option<Vec<String>>,
         region: String,
         profiles: usize,
         regions: BTreeMap<String, usize>,
@@ -333,9 +318,6 @@ pub fn aws_import(text: &str) -> AwsImport {
         });
         if f.session_name.is_none() {
             f.session_name = sso.session_name.clone();
-        }
-        if f.scopes.is_none() {
-            f.scopes = sso.scopes.clone();
         }
         f
     }
@@ -550,7 +532,6 @@ pub fn aws_import(text: &str) -> AwsImport {
                 start_url,
                 sso_region: f.region,
                 default_region,
-                scopes: f.scopes,
                 profiles: f.profiles,
                 chained,
                 chained_rules,
@@ -823,12 +804,6 @@ pub fn aws_portal_toml(portal: &AwsPortal) -> String {
     );
     if let Some(region) = &portal.default_region {
         out.push_str(&format!("region = {}\n", toml_str(region)));
-    }
-    if let Some(scopes) = &portal.scopes
-        && scopes != &["sso:account:access"]
-    {
-        let list: Vec<String> = scopes.iter().map(|s| toml_str(s)).collect();
-        out.push_str(&format!("scopes = [{}]\n", list.join(", ")));
     }
     out.push_str(&chained_toml(&portal.name, &portal.chained));
     out.push_str(&chained_rules_toml(&portal.name, &portal.chained_rules));
@@ -1382,40 +1357,6 @@ credential_process = /usr/bin/creds
             sections[0].1["region"], "eu-west-1",
             "sub-settings are skipped"
         );
-    }
-
-    #[test]
-    fn maps_registration_scopes() {
-        let import = aws_import(CONFIG);
-        let client = portal(&import, "client");
-        assert_eq!(
-            client.scopes.as_deref(),
-            Some(
-                &[
-                    "sso:account:access".to_string(),
-                    "codewhisperer:completions".to_string()
-                ][..]
-            )
-        );
-        let toml = aws_portal_toml(client);
-        assert!(
-            toml.contains("scopes = [\"sso:account:access\", \"codewhisperer:completions\"]"),
-            "{toml}"
-        );
-        let config = crate::Config::parse(&toml).unwrap();
-        let crate::Integration::AwsSso(c) = &config.integrations["client"] else {
-            panic!()
-        };
-        assert_eq!(
-            c.scopes,
-            ["sso:account:access", "codewhisperer:completions"]
-        );
-
-        // The default is not repeated.
-        let default = aws_import(
-            "[profile p]\nsso_session = s\n[sso-session s]\nsso_start_url = https://s.awsapps.com/start\nsso_region = eu-west-1\nsso_registration_scopes = sso:account:access\n",
-        );
-        assert!(!aws_portal_toml(&default.portals[0]).contains("scopes"));
     }
 
     #[test]

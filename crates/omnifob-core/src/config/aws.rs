@@ -24,10 +24,6 @@ pub struct AwsSsoConfig {
     /// "omnifob-agent" when `[agent] mark = true`.
     #[serde(default)]
     pub session_name: Option<String>,
-    /// OIDC scopes. `sso:account:access` makes Identity Center issue a refresh
-    /// token, so sessions renew without a browser until the portal session ends.
-    #[serde(default = "default_sso_scopes")]
-    pub scopes: Vec<String>,
     /// Roles reached by assuming them from one of this portal's roles
     /// (`role_arn` + `source_profile` in `~/.aws/config`), keyed by a label
     /// that becomes the middle of the profile id.
@@ -69,13 +65,6 @@ impl AwsSsoConfig {
         }
         if let Some(name) = &self.session_name {
             check_session_name(name)?;
-        }
-        if self.scopes.is_empty() || self.scopes.iter().any(|s| s.trim().is_empty()) {
-            return Err(
-                "scopes must name at least one scope, and none may be empty; leave it out for \
-                 the default, [\"sso:account:access\"]"
-                    .to_string(),
-            );
         }
         for (label, role) in &self.chained {
             if let Some(region) = &role.region {
@@ -1090,10 +1079,6 @@ impl IamRole {
     }
 }
 
-fn default_sso_scopes() -> Vec<String> {
-    vec!["sso:account:access".to_string()]
-}
-
 /// Sentinel placed in `ChainedRule::role_name` when TOML omits the key, so
 /// [`rules_named_by_label`] defaults only omitted values to the label while an
 /// explicit `role_name = ""` stays empty and fails validation.
@@ -1814,8 +1799,6 @@ mod tests {
                 .unwrap_err()
                 .contains("start_url 'a.awsapps.com/start' is not a URL")
         );
-        assert!(error(with("scopes = []")).contains("scopes must name at least one scope"));
-        assert!(error(with("scopes = [\"\"]")).contains("scopes must name"));
 
         // Two chained labels that differ only in case would share an id.
         let error = error(with(&format!(
