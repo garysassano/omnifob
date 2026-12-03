@@ -572,10 +572,10 @@ mod tests {
         )
         .unwrap();
 
-        let Integration::AwsSso(aws) = &config.integrations["acme"] else {
-            panic!()
-        };
-        assert_eq!(aws.scopes, ["sso:account:access"]);
+        assert!(matches!(
+            &config.integrations["acme"],
+            Integration::AwsSso(_)
+        ));
 
         let Integration::Cloudflare(cf) = &config.integrations["cf"] else {
             panic!()

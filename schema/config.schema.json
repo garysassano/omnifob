@@ -799,16 +799,6 @@
               "description": "Region exported as `AWS_REGION` for every profile of this integration.",
               "type": "string"
             },
-            "scopes": {
-              "default": [
-                "sso:account:access"
-              ],
-              "description": "OIDC scopes. `sso:account:access` makes Identity Center issue a refresh\ntoken, so sessions renew without a browser until the portal session ends.",
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
             "session_name": {
               "description": "Default `RoleSessionName` for chained and cross-partition roles of this\nintegration that do not set their own. Unset, defaults to \"omnifob\", or\n\"omnifob-agent\" when `[agent] mark = true`.",
               "type": "string"
