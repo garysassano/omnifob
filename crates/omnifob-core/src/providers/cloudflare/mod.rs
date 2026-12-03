@@ -1063,7 +1063,7 @@ mod tests {
     #[test]
     fn bootstrap_urls() {
         let mut config: CloudflareConfig = match crate::Config::parse(
-            "[integrations.c]\ntype = \"cloudflare\"\nsign_in = \"token\"\naccount_id = \"abc123\"\ntoken_type = \"account\"\n",
+            "[integrations.c]\ntype = \"cloudflare\"\nsign_in = \"token\"\naccount_id = \"abc123\"\n",
         )
         .unwrap()
         .integrations
@@ -1082,7 +1082,7 @@ mod tests {
             q["permissionGroupKeys"],
             r#"[{"key":"account_api_tokens","type":"edit"}]"#
         );
-        config.token_type = CloudflareTokenType::User;
+        config.account_id = None;
         assert_eq!(
             bootstrap_url(&config),
             "https://dash.cloudflare.com/profile/api-tokens"

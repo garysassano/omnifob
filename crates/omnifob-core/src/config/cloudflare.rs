@@ -5,28 +5,25 @@ use std::collections::BTreeMap;
 use jiff::SignedDuration;
 use serde::Deserialize;
 
-use super::{check_name, duration, opt_duration};
+use super::{check_name, check_not_blank, duration, opt_duration};
 
 #[derive(Debug, Clone, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CloudflareConfig {
-    /// Account to mint tokens for. When omitted, every account the bootstrap
-    /// token can list is discovered. Mutually exclusive with `accounts`.
+    /// `sign_in = "token"`: Cloudflare account ID for an account-owned
+    /// bootstrap token. Omit it for a user-owned bootstrap token, which
+    /// discovers every account you belong to (and can be filtered with
+    /// `accounts`). Mutually exclusive with `accounts`.
     #[serde(default)]
     pub account_id: Option<String>,
-    /// Display name for `account_id`; defaults to the ID.
+    /// `sign_in = "token"`: display name for `account_id`; defaults to the ID.
     #[serde(default)]
     pub account_name: Option<String>,
     /// Restrict discovered accounts to these Cloudflare account IDs. Mutually
     /// exclusive with `account_id`.
     #[serde(default)]
     pub accounts: Option<Vec<String>>,
-    /// `sign_in = "token"`: who owns minted tokens, the user or the account.
-    // OAuth leaves it at the default yet mints account-owned tokens, so code
-    // that acts on the owner reads `CloudflareConfig::minting` instead.
-    #[serde(default)]
-    pub token_type: CloudflareTokenType,
     /// Lifetime of minted tokens unless a template overrides it.
     #[serde(default = "default_cloudflare_ttl", with = "duration")]
     #[cfg_attr(test, schemars(with = "String"))]
@@ -48,10 +45,6 @@ pub struct CloudflareConfig {
     /// `sign_in = "oauth"`: the OAuth client to sign in with.
     #[serde(default)]
     pub client_id: Option<String>,
-    /// `sign_in = "oauth"`: scopes requested at sign-in; defaults to the ones
-    /// minting needs.
-    #[serde(default)]
-    pub scopes: Option<Vec<String>>,
     /// How omnifob signs in: `oauth` (the default), in the browser through
     /// your OAuth client, or `token`, with a bootstrap API token you create.
     #[serde(default)]
@@ -95,16 +88,10 @@ impl CloudflareConfig {
                     .to_string(),
             );
         }
-        if self.minting() == CloudflareTokenType::Account
-            && !self.uses_oauth()
-            && self.account_id.is_none()
-        {
-            return Err(
-                "token_type = \"account\" needs account_id: account-owned tokens are made in \
-                 one account"
-                    .to_string(),
-            );
+        if self.account_name.is_some() && self.account_id.is_none() {
+            return Err("account_name requires account_id".to_string());
         }
+        check_not_blank("account_name", self.account_name.as_deref())?;
         if self.account_id.is_some() && self.accounts.is_some() {
             return Err("set either account_id or accounts, not both".to_string());
         }
@@ -146,27 +133,35 @@ impl CloudflareConfig {
             ));
         }
         check_ips("ips", &self.ips)?;
-        if let Some(scopes) = &self.scopes
-            && (scopes.is_empty() || scopes.iter().any(|s| s.trim().is_empty()))
-        {
-            return Err("scopes must name at least one scope, and none may be empty".to_string());
-        }
         for (name, template) in &self.templates {
             check_name("template name", name).map_err(|e| format!("templates: {e}"))?;
             template
                 .validate()
                 .map_err(|e| format!("templates.{name}.{e}"))?;
+            if self.uses_oauth() {
+                for permission in template.permissions.iter().chain(&template.optional) {
+                    if permission.eq_ignore_ascii_case("User Details Read") {
+                        continue;
+                    }
+                    if crate::providers::cloudflare::oauth::scope_for(permission).is_none() {
+                        return Err(format!(
+                            "templates.{name}: no known Cloudflare OAuth scope for '{permission}'; \
+                             use sign_in = \"token\" for permissions without a mapped OAuth scope"
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
 
-    /// Who owns the tokens omnifob mints. With OAuth sign-in they are
-    /// account-owned, created in each approved account.
+    /// Who owns the tokens omnifob mints: account-owned for OAuth sign-in or
+    /// when a token sign-in names `account_id`, otherwise user-owned.
     pub fn minting(&self) -> CloudflareTokenType {
-        if self.uses_oauth() {
+        if self.uses_oauth() || self.account_id.is_some() {
             CloudflareTokenType::Account
         } else {
-            self.token_type
+            CloudflareTokenType::User
         }
     }
 }
@@ -199,14 +194,12 @@ fn check_ips(key: &str, ips: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(rename_all = "kebab-case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloudflareTokenType {
     /// Minted with a user-owned bootstrap token ("Create additional tokens").
-    #[default]
     User,
-    /// Minted with an account-owned bootstrap token ("Account API Tokens Edit").
+    /// Minted with an account-owned bootstrap token ("Account API Tokens Edit")
+    /// or a browser OAuth sign-in.
     Account,
 }
 
@@ -324,15 +317,28 @@ mod tests {
         let token = cf("[integrations.c]\ntype = \"cloudflare\"\nsign_in = \"token\"\n").unwrap();
         assert!(!token.uses_oauth());
         assert_eq!(token.minting(), CloudflareTokenType::User);
+        let account = cf(
+            "[integrations.c]\ntype = \"cloudflare\"\nsign_in = \"token\"\naccount_id = \"abc\"\n",
+        )
+        .unwrap();
+        assert_eq!(account.minting(), CloudflareTokenType::Account);
         assert!(
             error(
                 "[integrations.c]\ntype = \"cloudflare\"\nsign_in = \"token\"\nclient_id = \"x\"\n"
             )
-            .contains("client_id and scopes belong to sign_in = \"oauth\"")
+            .contains("client_id belongs to sign_in = \"oauth\"")
         );
         assert!(
-            error("[integrations.c]\ntype = \"cloudflare\"\nclient_id = \"x\"\ntoken_type = \"account\"\n")
-                .contains("token_type only applies to sign_in = \"token\"")
+            error(
+                "[integrations.c]\ntype = \"cloudflare\"\nclient_id = \"x\"\naccount_id = \"abc\"\n"
+            )
+            .contains("account_id and account_name belong to sign_in = \"token\"")
+        );
+        assert!(
+            error(
+                "[integrations.c]\ntype = \"cloudflare\"\nclient_id = \"x\"\naccount_name = \"me\"\n"
+            )
+            .contains("account_id and account_name belong to sign_in = \"token\"")
         );
     }
 
@@ -377,9 +383,14 @@ mod tests {
             ("oauth", "", "client_id is required"),
             ("oauth", "client_id = \" \"", "client_id is required"),
             (
+                "oauth",
+                "client_id = \"x\"\n[integrations.c.templates.p]\npermissions = [\"Made Up Write\"]",
+                "no known Cloudflare OAuth scope for 'Made Up Write'",
+            ),
+            (
                 "token",
-                "token_type = \"account\"",
-                "token_type = \"account\" needs account_id",
+                "account_name = \"me\"",
+                "account_name requires account_id",
             ),
             ("token", "ttl = \"5m\"", "ttl must be longer than 5m"),
             (
@@ -446,7 +457,8 @@ mod tests {
             let error = cf(kind, extra).unwrap_err();
             assert!(error.contains(message), "{extra}: {error}");
         }
-        assert!(cf("token", "token_type = \"account\"\naccount_id = \"abc\"").is_ok());
+        assert!(cf("token", "account_id = \"abc\"").is_ok());
         assert!(cf("token", "accounts = [\"abc123\", \"def456\"]").is_ok());
+        assert!(cf("oauth", "client_id = \"x\"\naccounts = [\"abc123\"]").is_ok());
     }
 }

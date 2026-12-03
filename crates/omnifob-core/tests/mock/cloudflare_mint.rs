@@ -34,13 +34,17 @@ fn config(token_type: &str, permissions: &str) -> CloudflareConfig {
 }
 
 fn config_with_optional(token_type: &str, permissions: &str, optional: &str) -> CloudflareConfig {
+    let account = if token_type == "account" {
+        format!("account_id = \"{ACCOUNT}\"")
+    } else {
+        String::new()
+    };
     let text = format!(
         r#"
         [integrations.cf]
         type = "cloudflare"
         sign_in = "token"
-        account_id = "{ACCOUNT}"
-        token_type = "{token_type}"
+        {account}
         ttl = "1h"
 
         [integrations.cf.templates.t]
@@ -743,7 +747,6 @@ async fn narrow_tokens_carry_ip_conditions_buckets_and_s3_credentials() {
         type = "cloudflare"
         sign_in = "token"
         account_id = "{ACCOUNT}"
-        token_type = "account"
         ips = ["198.51.100.0/24"]
 
         [integrations.cf.templates.backup]
@@ -835,7 +838,6 @@ async fn zone_permissions_are_limited_to_the_templates_zones() {
             type = "cloudflare"
             sign_in = "token"
             account_id = "{ACCOUNT}"
-            token_type = "account"
 
             [integrations.cf.templates.dns]
             permissions = ["DNS Write", "Workers Scripts Write"]
@@ -1639,7 +1641,6 @@ async fn r2_buckets_in_a_jurisdiction_get_its_endpoint() {
         type = "cloudflare"
         sign_in = "token"
         account_id = "{ACCOUNT}"
-        token_type = "account"
 
         [integrations.cf.templates.backup]
         permissions = ["Workers R2 Storage Bucket Item Write"]

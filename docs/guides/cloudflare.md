@@ -30,9 +30,9 @@ The client is private: only members of the account that owns it can sign in with
 
 ## The bootstrap token
 
-Without a browser sign-in, `fob login cf` needs one bootstrap token that can create others. You make it once in the dashboard; omnifob keeps it in the keychain and mints short-lived tokens from it. There are two kinds, set with `token_type`, and they map onto the AWS model:
+Without a browser sign-in, `fob login cf` needs one bootstrap token that can create others. You make it once in the dashboard; omnifob keeps it in the keychain and mints short-lived tokens from it. There are two kinds — setting `account_id` makes it account-owned, and omitting it makes it user-owned — and they map onto the AWS model:
 
-|             | Account-owned (`token_type = "account"`)                                                                                                                                                                                    | User-owned (`token_type = "user"`, the default)                                                                                     |
+|             | Account-owned (`account_id = "..."`)                                                                                                                                                                                        | User-owned (no `account_id`)                                                                                                        |
 | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
 | Like in AWS | An IAM role scoped to one account                                                                                                                                                                                           | One Identity Center sign-in that reaches many accounts                                                                              |
 | Reaches     | The configured `account_id` only                                                                                                                                                                                            | Every account you belong to; omnifob discovers them                                                                                 |
@@ -53,7 +53,6 @@ A bootstrap token without an expiry works forever and needs no second factor, so
 [integrations.cf]
 type = "cloudflare"
 sign_in = "token"
-token_type = "account"
 account_id = "..."
 session = "12h"
 ```

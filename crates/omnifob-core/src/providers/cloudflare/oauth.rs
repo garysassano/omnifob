@@ -154,13 +154,10 @@ fn client_id(integration: &str, config: &CloudflareConfig) -> anyhow::Result<Str
     })
 }
 
-/// The scopes to request: `scopes` from the config, or the base ones plus
-/// every scope the integration's templates need, so a template mints the
-/// same token whichever way the integration signs in.
+/// The scopes to request: the base ones plus every scope the integration's
+/// templates need, so a template mints the same token whichever way the
+/// integration signs in.
 pub fn scopes(config: &CloudflareConfig) -> Vec<String> {
-    if let Some(scopes) = &config.scopes {
-        return scopes.clone();
-    }
     let account_owned = config.minting() == crate::config::CloudflareTokenType::Account;
     let mut scopes: Vec<String> = BASE_SCOPES.iter().map(|s| s.to_string()).collect();
     for template in super::templates(config).values() {
@@ -168,11 +165,8 @@ pub fn scopes(config: &CloudflareConfig) -> Vec<String> {
             if account_owned && permission.eq_ignore_ascii_case("User Details Read") {
                 continue;
             }
-            match scope_for(permission) {
-                Some(scope) => scopes.push(scope.to_string()),
-                None => tracing::warn!(
-                    "no known OAuth scope for '{permission}'; add it to the integration's `scopes`"
-                ),
+            if let Some(scope) = scope_for(permission) {
+                scopes.push(scope.to_string());
             }
         }
     }

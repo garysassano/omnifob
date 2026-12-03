@@ -157,8 +157,6 @@ pub async fn revoke_all(
                 }
             }
         }
-        // `minting()`, not `token_type`: OAuth leaves `token_type` at its
-        // default (user) but mints account-owned tokens, listed per account.
         if user_tokens {
             break; // user tokens are listed once, not per account
         }

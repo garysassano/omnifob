@@ -479,20 +479,6 @@
       ],
       "type": "object"
     },
-    "CloudflareTokenType": {
-      "oneOf": [
-        {
-          "const": "user",
-          "description": "Minted with a user-owned bootstrap token (\"Create additional tokens\").",
-          "type": "string"
-        },
-        {
-          "const": "account",
-          "description": "Minted with an account-owned bootstrap token (\"Account API Tokens Edit\").",
-          "type": "string"
-        }
-      ]
-    },
     "CommandFormat": {
       "description": "What a `command` integration's program prints.",
       "oneOf": [
@@ -1030,14 +1016,6 @@
         {
           "additionalProperties": false,
           "properties": {
-            "account_id": {
-              "description": "Account to mint tokens for. When omitted, every account the bootstrap\ntoken can list is discovered. Mutually exclusive with `accounts`.",
-              "type": "string"
-            },
-            "account_name": {
-              "description": "Display name for `account_id`; defaults to the ID.",
-              "type": "string"
-            },
             "accounts": {
               "description": "Restrict discovered accounts to these Cloudflare account IDs. Mutually\nexclusive with `account_id`.",
               "items": {
@@ -1060,13 +1038,6 @@
             "ips": {
               "default": [],
               "description": "Addresses minted tokens may be used from, unless a template sets its\nown: IPs or CIDR ranges, or \"current\" for this machine's public\naddresses at minting time. Empty means anywhere.",
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "scopes": {
-              "description": "`sign_in = \"oauth\"`: scopes requested at sign-in; defaults to the ones\nminting needs.",
               "items": {
                 "type": "string"
               },
@@ -1108,11 +1079,11 @@
           "additionalProperties": false,
           "properties": {
             "account_id": {
-              "description": "Account to mint tokens for. When omitted, every account the bootstrap\ntoken can list is discovered. Mutually exclusive with `accounts`.",
+              "description": "`sign_in = \"token\"`: Cloudflare account ID for an account-owned\nbootstrap token. Omit it for a user-owned bootstrap token, which\ndiscovers every account you belong to (and can be filtered with\n`accounts`). Mutually exclusive with `accounts`.",
               "type": "string"
             },
             "account_name": {
-              "description": "Display name for `account_id`; defaults to the ID.",
+              "description": "`sign_in = \"token\"`: display name for `account_id`; defaults to the ID.",
               "type": "string"
             },
             "accounts": {
@@ -1153,14 +1124,6 @@
               },
               "description": "Extra templates, added to (or replacing) the built-in ones.",
               "type": "object"
-            },
-            "token_type": {
-              "allOf": [
-                {
-                  "$ref": "#/definitions/CloudflareTokenType"
-                }
-              ],
-              "description": "`sign_in = \"token\"`: who owns minted tokens, the user or the account."
             },
             "ttl": {
               "default": "1h",
