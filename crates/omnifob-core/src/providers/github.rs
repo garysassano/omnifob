@@ -1,12 +1,12 @@
 //! GitHub accounts: one token per account, which gh and other tools get as
 //! `GH_TOKEN` and `GITHUB_TOKEN`, and git through `fob git-credential`.
 //!
-//! OAuth app tokens do not expire when registered with token expiry unticked,
-//! personal access tokens expire on the schedule chosen when created, and
-//! GitHub App user tokens last eight hours and renew automatically via their
-//! refresh token. The account's `username` is configured on the integration
-//! and checked against `GET /user` at sign-in, and its organisations come from
-//! each sync, for choosing an account by the repository a command names.
+//! OAuth app tokens do not expire unless the app opts into expiring tokens (in
+//! which case eight-hour tokens renew automatically via their refresh token),
+//! and personal access tokens expire on the schedule chosen when created. The
+//! account's `username` is configured on the integration and checked against
+//! `GET /user` at sign-in, and its organisations come from each sync, for
+//! choosing an account by the repository a command names.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -18,8 +18,6 @@ use crate::config::{
     Config, GitHubConfig, GitHubOauthApp, GitHubSignIn, GitHubTokenKind, Integration,
 };
 use crate::{Credentials, Error, Profile, Result, Target, store};
-
-pub mod app;
 
 const API: &str = "https://api.github.com";
 const WEB: &str = "https://github.com";
@@ -131,14 +129,9 @@ fn pending_key(integration: &str) -> String {
 }
 
 /// The keychain keys of an integration's sign-in, the sign-in first: the
-/// token, a device sign-in waiting to be approved, and the GitHub App fob
-/// created for it.
+/// token and any device sign-in waiting to be approved.
 pub fn keys(integration: &str) -> Vec<String> {
-    vec![
-        token_key(integration),
-        pending_key(integration),
-        app::app_key(integration),
-    ]
+    vec![token_key(integration), pending_key(integration)]
 }
 
 /// GitHub CLI's OAuth app, as `oauthClientID` in gh's
@@ -209,9 +202,6 @@ fn require_client_id<'a>(integration: &str, config: &'a GitHubConfig) -> anyhow:
         GitHubSignIn::Oauth => {}
         GitHubSignIn::Token => bail!(
             "'{integration}' signs in with a pasted token (sign_in = \"token\"), not through an OAuth app; run `fob login {integration}`, or pass the token with --token-stdin or --from-clipboard"
-        ),
-        GitHubSignIn::App => bail!(
-            "'{integration}' signs in through its GitHub App in a browser on this machine; run `fob login {integration}`, which waits for you there"
         ),
     }
     client_id(config).with_context(|| {
@@ -962,8 +952,8 @@ pub async fn credentials(integration: &str, config: &GitHubConfig) -> Result<Cre
     })
 }
 
-/// Whether a stored GitHub App token has five minutes or less left.
-pub(super) fn due(stored: &Stored) -> bool {
+/// Whether a refreshable stored token has five minutes or less left.
+fn due(stored: &Stored) -> bool {
     stored.refresh_token.is_some()
         && stored.expires_at.is_some_and(|at| {
             at <= jiff::Timestamp::now()
@@ -972,7 +962,7 @@ pub(super) fn due(stored: &Stored) -> bool {
         })
 }
 
-/// The stored token, renewed first when it is a GitHub App's and is due,
+/// The stored token, renewed first when it has a refresh token and is due,
 /// and refused with `NeedsLogin` when a non-refreshable token has expired.
 async fn fresh(integration: &str, config: &GitHubConfig) -> Result<Stored> {
     let stored = stored(integration, config)?;
@@ -989,7 +979,157 @@ async fn fresh(integration: &str, config: &GitHubConfig) -> Result<Stored> {
     if !due(&stored) {
         return Ok(stored);
     }
-    app::renew(integration, config).await
+    renew(integration, config).await
+}
+
+enum RefreshError {
+    Refused(String),
+    Other(anyhow::Error),
+}
+
+fn from_now(seconds: Option<i64>) -> Option<jiff::Timestamp> {
+    jiff::Timestamp::now()
+        .saturating_add(jiff::SignedDuration::from_secs(seconds?))
+        .ok()
+}
+
+/// Renews an expiring OAuth-app device-flow token with its refresh token
+/// (no client secret, as GitHub documents for device-flow tokens), under a
+/// lock so two processes do not spend the same refresh token.
+///
+/// The rotated token and refresh token are stored immediately without an
+/// extra `GET /user` call. On transient failures, a still-valid access token
+/// is returned; on permanent refusals, the dead stored token is forgotten and
+/// `NeedsLogin` is returned.
+async fn renew(integration: &str, config: &GitHubConfig) -> Result<Stored> {
+    #[derive(Deserialize)]
+    struct RefreshResponse {
+        #[serde(default)]
+        access_token: Option<String>,
+        #[serde(default)]
+        expires_in: Option<i64>,
+        #[serde(default)]
+        refresh_token: Option<String>,
+        #[serde(default)]
+        refresh_token_expires_in: Option<i64>,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        error_description: Option<String>,
+    }
+
+    let _lock = store::lock(&lock_name(integration), RENEW_LOCK_TIMEOUT).await?;
+    let current = stored(integration, config)?;
+    if !due(&current) {
+        return Ok(current);
+    }
+    let Some(client_id) = current.client_id.as_deref() else {
+        return Err(Error::needs_login(
+            integration,
+            format!("'{integration}' has no client_id to renew its sign-in through"),
+        ));
+    };
+    let refresh = current.refresh_token.clone().unwrap_or_default();
+    let renewed: std::result::Result<
+        (String, Option<jiff::Timestamp>, Option<Refresh>),
+        RefreshError,
+    > = async {
+        let tokens: RefreshResponse = crate::http::client()
+            .post(format!("{}/login/oauth/access_token", web_base()))
+            .header("Accept", "application/json")
+            .form(&[
+                ("client_id", client_id),
+                ("grant_type", "refresh_token"),
+                ("refresh_token", refresh.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| {
+                RefreshError::Other(anyhow::anyhow!(
+                    "could not reach GitHub: {}",
+                    e.without_url()
+                ))
+            })?
+            .error_for_status()
+            .map_err(|e| {
+                RefreshError::Other(anyhow::anyhow!(
+                    "GitHub refused the token request: {}",
+                    e.without_url()
+                ))
+            })?
+            .json()
+            .await
+            .map_err(|e| {
+                RefreshError::Other(
+                    anyhow::Error::from(e).context("reading GitHub's answer to the token request"),
+                )
+            })?;
+        if let Some(error) = &tokens.error {
+            let detail = match &tokens.error_description {
+                Some(d) => format!("{d} ({error})"),
+                None => error.clone(),
+            };
+            return Err(RefreshError::Refused(format!(
+                "GitHub refused the token request: {detail}"
+            )));
+        }
+        let token = tokens
+            .access_token
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                RefreshError::Other(anyhow::anyhow!("GitHub answered without a token"))
+            })?;
+        let next_refresh = tokens
+            .refresh_token
+            .filter(|t| !t.is_empty())
+            .map(|token| Refresh {
+                token,
+                expires_at: from_now(tokens.refresh_token_expires_in),
+            });
+        Ok((token, from_now(tokens.expires_in), next_refresh))
+    }
+    .await;
+    match renewed {
+        Ok((token, expires_at, next_refresh)) => {
+            let (refresh_token, refresh_expires_at) = match next_refresh {
+                Some(r) => (Some(r.token), r.expires_at),
+                None => (current.refresh_token, current.refresh_expires_at),
+            };
+            let updated = Stored {
+                token,
+                login: current.login,
+                scopes: current.scopes,
+                expires_at: expires_at.or(current.expires_at),
+                refresh_token,
+                refresh_expires_at,
+                sign_in: current.sign_in,
+                client_id: current.client_id,
+            };
+            store::set(&token_key(integration), &updated)?;
+            Ok(updated)
+        }
+        Err(RefreshError::Refused(message)) => {
+            let _ = store::delete(&token_key(integration));
+            Err(Error::needs_login(
+                integration,
+                format!("GitHub would not renew the sign-in: {message}"),
+            ))
+        }
+        Err(RefreshError::Other(e)) => {
+            if current
+                .expires_at
+                .is_some_and(|at| at > jiff::Timestamp::now())
+            {
+                tracing::debug!(
+                    "renewing the GitHub token for '{integration}' failed ({e:#}); using the token that is still valid"
+                );
+                return Ok(current);
+            }
+            Err(Error::Other(e.context(format!(
+                "could not renew the GitHub sign-in for '{integration}'; try again, or run `fob login {integration}` if it persists"
+            ))))
+        }
+    }
 }
 
 /// Checks the stored token with GitHub; says whom it acts as.

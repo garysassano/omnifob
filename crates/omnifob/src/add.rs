@@ -8,7 +8,7 @@ use omnifob_core::providers::aws::partition::check_region_name;
 use omnifob_core::providers::token::{self, AuthScheme, Preset};
 use omnifob_core::{Config, paths};
 
-use crate::cli::{AddGitHubSignIn, AddOauthApp};
+use crate::cli::{AddOauthApp, AddSignIn};
 use crate::files::write_atomically;
 use crate::{App, interactive};
 
@@ -39,7 +39,7 @@ pub(crate) struct AddArgs {
     pub(crate) tenant: Option<String>,
     pub(crate) username: Option<String>,
     pub(crate) projects: Vec<String>,
-    pub(crate) sign_in: Option<AddGitHubSignIn>,
+    pub(crate) sign_in: Option<AddSignIn>,
     pub(crate) oauth_app: Option<AddOauthApp>,
     pub(crate) client_id: Option<String>,
     pub(crate) account_id: Option<String>,
@@ -162,11 +162,10 @@ fn check_options(kind: Kind, args: &AddArgs) -> anyhow::Result<()> {
     }
     if ty == "cloudflare" {
         match args.sign_in {
-            Some(AddGitHubSignIn::App) => bail!("--sign-in app applies only to github"),
-            Some(AddGitHubSignIn::Token) if args.client_id.is_some() => {
+            Some(AddSignIn::Token) if args.client_id.is_some() => {
                 bail!("--client-id applies to --sign-in oauth, the browser sign-in")
             }
-            Some(AddGitHubSignIn::Oauth) if args.account_id.is_some() => {
+            Some(AddSignIn::Oauth) if args.account_id.is_some() => {
                 bail!("--account-id applies to --sign-in token, an account-owned bootstrap token")
             }
             _ => {}
@@ -180,7 +179,7 @@ fn check_options(kind: Kind, args: &AddArgs) -> anyhow::Result<()> {
     }
     if ty == "github"
         && (args.client_id.is_some() || args.oauth_app.is_some())
-        && args.sign_in.is_some_and(|s| s != AddGitHubSignIn::Oauth)
+        && args.sign_in.is_some_and(|s| s != AddSignIn::Oauth)
     {
         bail!("--client-id and --oauth-app apply to --sign-in oauth");
     }
@@ -385,8 +384,11 @@ fn keys(
             );
             let (sign_in, oauth_app) = match (args.sign_in, args.oauth_app) {
                 (Some(s), app) => (s, app),
-                (None, Some(app)) => (AddGitHubSignIn::Oauth, Some(app)),
-                (None, None) if ask.interactive && args.client_id.is_none() => {
+                (None, Some(app)) => (AddSignIn::Oauth, Some(app)),
+                (None, None) if args.client_id.is_some() => {
+                    (AddSignIn::Oauth, Some(AddOauthApp::Own))
+                }
+                (None, None) if ask.interactive => {
                     let picked = dialoguer::Select::new()
                         .with_prompt("How does this account sign in?")
                         .items([
@@ -394,41 +396,34 @@ fn keys(
                             "Through an OAuth app you register on this account",
                             "Through Git Credential Manager's OAuth app",
                             "With a classic personal access token you paste",
-                            "Through a private GitHub App fob creates (your own repositories only)",
                         ])
                         .default(0)
                         .interact_on(&Term::stderr())?;
                     match picked {
-                        0 => (AddGitHubSignIn::Oauth, None),
-                        1 => (AddGitHubSignIn::Oauth, Some(AddOauthApp::Own)),
-                        2 => (
-                            AddGitHubSignIn::Oauth,
-                            Some(AddOauthApp::GitCredentialManager),
-                        ),
-                        3 => (AddGitHubSignIn::Token, None),
-                        _ => (AddGitHubSignIn::App, None),
+                        0 => (AddSignIn::Oauth, None),
+                        1 => (AddSignIn::Oauth, Some(AddOauthApp::Own)),
+                        2 => (AddSignIn::Oauth, Some(AddOauthApp::GitCredentialManager)),
+                        _ => (AddSignIn::Token, None),
                     }
                 }
-                (None, None) => (AddGitHubSignIn::Oauth, None),
+                (None, None) => (AddSignIn::Oauth, None),
             };
-            if sign_in != AddGitHubSignIn::Oauth {
+            if sign_in != AddSignIn::Oauth {
                 push("sign_in", Some(sign_in.as_str().into()));
             }
-            // GitHub CLI's app is the default, and a client ID alone means
-            // the account's own app; `own` without one has `fob login`
-            // register it and save the client ID.
-            let oauth_app = oauth_app.filter(|app| {
-                *app != AddOauthApp::GithubCli
-                    && !(*app == AddOauthApp::Own && args.client_id.is_some())
-            });
+            // GitHub CLI's app is the default; `client_id` requires
+            // `oauth_app = "own"`.
+            let oauth_app = oauth_app
+                .or_else(|| args.client_id.is_some().then_some(AddOauthApp::Own))
+                .filter(|app| *app != AddOauthApp::GithubCli);
             push("oauth_app", oauth_app.map(|app| app.as_str().into()));
             push("client_id", args.client_id.take());
         }
         Kind::Type("cloudflare") => {
             let sign_in = match args.sign_in {
                 Some(sign_in) => sign_in,
-                None if args.account_id.is_some() => AddGitHubSignIn::Token,
-                None if args.client_id.is_some() || !ask.interactive => AddGitHubSignIn::Oauth,
+                None if args.account_id.is_some() => AddSignIn::Token,
+                None if args.client_id.is_some() || !ask.interactive => AddSignIn::Oauth,
                 None => {
                     let picked = dialoguer::Select::new()
                         .with_prompt("How does fob sign in to Cloudflare?")
@@ -440,13 +435,13 @@ fn keys(
                         .default(0)
                         .interact_on(&Term::stderr())?;
                     if picked == 0 {
-                        AddGitHubSignIn::Oauth
+                        AddSignIn::Oauth
                     } else {
-                        AddGitHubSignIn::Token
+                        AddSignIn::Token
                     }
                 }
             };
-            if sign_in == AddGitHubSignIn::Token {
+            if sign_in == AddSignIn::Token {
                 push("sign_in", Some("token".into()));
                 let account_owned = args.account_id.is_some()
                     || (ask.interactive
@@ -696,22 +691,16 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(err, "--tenant applies only to azure, not gcp");
-        // Cloudflare's sign-in modes take their own options, and not `app`.
+        // Cloudflare's sign-in modes take their own options.
         for (sign_in, client_id, account_id, message) in [
             (
-                Some(AddGitHubSignIn::App),
-                None,
-                None,
-                "--sign-in app applies only to github",
-            ),
-            (
-                Some(AddGitHubSignIn::Token),
+                Some(AddSignIn::Token),
                 Some("x"),
                 None,
                 "--client-id applies to --sign-in oauth",
             ),
             (
-                Some(AddGitHubSignIn::Oauth),
+                Some(AddSignIn::Oauth),
                 None,
                 Some("abc"),
                 "applies to --sign-in token",

@@ -70,10 +70,6 @@ impl Pkce {
 pub struct Loopback {
     listener: TcpListener,
     port: u16,
-    /// A page served at a path while waiting, as `(path, html)`: one that
-    /// sends the browser on to the provider with a form it cannot get from a
-    /// link (GitHub's app manifest is posted).
-    start: Option<(String, String)>,
 }
 
 impl Loopback {
@@ -89,19 +85,7 @@ impl Loopback {
             }
         })?;
         let port = listener.local_addr()?.port();
-        Ok(Self {
-            listener,
-            port,
-            start: None,
-        })
-    }
-
-    /// Serves `html` at `path` (a GET without a query) while waiting for the
-    /// callback, so the browser can be sent to `http://127.0.0.1:<port><path>`
-    /// first.
-    pub fn serve_page(mut self, path: &str, html: String) -> Self {
-        self.start = Some((path.to_string(), html));
-        self
+        Ok(Self { listener, port })
     }
 
     /// The port listened on, for the redirect URI.
@@ -117,7 +101,6 @@ impl Loopback {
         let (path, state, provider) = (path.to_string(), state.to_string(), provider.to_string());
         let cancel = Cancel(Arc::new(AtomicBool::new(false)));
         let cancelled = cancel.0.clone();
-        let mut start = self.start;
         let result = tokio::task::spawn_blocking(move || {
             wait(
                 &self.listener,
@@ -126,7 +109,6 @@ impl Loopback {
                 CALLBACK_TIMEOUT,
                 &provider,
                 &cancelled,
-                &mut start,
             )
         })
         .await?;
@@ -243,7 +225,6 @@ pub fn wait_for_code(
         timeout,
         provider,
         &AtomicBool::new(false),
-        &mut None,
     )
 }
 
@@ -255,7 +236,6 @@ fn wait(
     timeout: Duration,
     provider: &str,
     cancelled: &AtomicBool,
-    start: &mut Option<(String, String)>,
 ) -> anyhow::Result<String> {
     listener.set_nonblocking(true)?;
     let deadline = Instant::now() + timeout;
@@ -320,7 +300,7 @@ fn wait(
                 Progress::Request(head) => {
                     busy = true;
                     let conn = pending.swap_remove(i);
-                    if let Some(result) = answer(conn.stream, &head, path, state, provider, start) {
+                    if let Some(result) = answer(conn.stream, &head, path, state, provider) {
                         return result;
                     }
                 }
@@ -431,7 +411,6 @@ fn answer(
     path: &str,
     state: &str,
     provider: &str,
-    start: &mut Option<(String, String)>,
 ) -> Option<anyhow::Result<String>> {
     if head.host.as_deref().is_some_and(|h| !is_loopback_host(h)) {
         if stream.set_nonblocking(false).is_ok() {
@@ -444,22 +423,7 @@ fn answer(
         }
         return None;
     }
-    let request_line = &head.line;
-    let target = request_line
-        .strip_prefix("GET ")
-        .and_then(|r| r.split(' ').next());
-    let is_start = start
-        .as_ref()
-        .is_some_and(|(page, _)| target == Some(page.as_str()));
-    let (status, content_type, body, result) = match callback_query(request_line, path) {
-        // Consume the start page on first fetch so nothing else can read its
-        // embedded `state` later.
-        None if is_start => (
-            "200 OK",
-            "text/html",
-            start.take().map(|(_, html)| html).unwrap_or_default(),
-            None,
-        ),
+    let (status, content_type, body, result) = match callback_query(&head.line, path) {
         None => ("404 Not Found", "text/plain", String::new(), None),
         Some(query) => match parse_callback(&query, state, provider) {
             None => (
@@ -967,7 +931,7 @@ mod tests {
     }
 
     #[test]
-    fn start_page_is_served_once_and_non_loopback_hosts_are_refused() {
+    fn non_loopback_hosts_are_refused() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let client = std::thread::spawn(move || {
@@ -978,45 +942,26 @@ mod tests {
                 stream.read_to_string(&mut reply).unwrap();
                 reply
             };
-            // DNS-rebinding Host header is refused on both start and callback.
-            let reb = send("GET /start-abc HTTP/1.1\r\nHost: evil.example\r\n\r\n");
-            assert!(reb.starts_with("HTTP/1.1 403"), "{reb}");
-            // First loopback GET receives the start page.
-            let first = send(&format!(
-                "GET /start-abc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-            ));
-            assert!(
-                first.starts_with("HTTP/1.1 200") && first.contains("hello-once"),
-                "{first}"
-            );
-            // Second GET to the same path gets 404 (consumed).
-            let second = send(&format!(
-                "GET /start-abc HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
-            ));
-            assert!(second.starts_with("HTTP/1.1 404"), "{second}");
-            // Non-loopback callback is also refused.
+            // DNS-rebinding Host header is refused.
             let reb_cb =
-                send("GET /created?code=c1&state=s1 HTTP/1.1\r\nHost: evil.example\r\n\r\n");
+                send("GET /callback?code=c1&state=s1 HTTP/1.1\r\nHost: evil.example\r\n\r\n");
             assert!(reb_cb.starts_with("HTTP/1.1 403"), "{reb_cb}");
             // Real callback succeeds.
             let ok = send(&format!(
-                "GET /created?code=c1&state=s1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
+                "GET /callback?code=c1&state=s1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n"
             ));
             assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
         });
-        let mut start = Some(("/start-abc".to_string(), "<p>hello-once</p>".to_string()));
         let code = wait(
             &listener,
-            "/created",
+            "/callback",
             "s1",
             Duration::from_secs(5),
             "GitHub",
             &AtomicBool::new(false),
-            &mut start,
         )
         .unwrap();
         client.join().unwrap();
         assert_eq!(code, "c1");
-        assert!(start.is_none());
     }
 }

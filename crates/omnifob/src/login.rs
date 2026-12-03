@@ -401,53 +401,6 @@ impl App {
                 let arn = aws::iam::login(name, config, &key_id, &secret).await?;
                 eprintln!("fob: the access key belongs to {arn}; it stays in the keychain");
             }
-            Integration::GitHub(config) if config.sign_in == GitHubSignIn::App => {
-                if token_stdin || from_clipboard {
-                    bail!(
-                        "'{name}' signs in through its GitHub App in the browser; it takes no token"
-                    );
-                }
-                if !force && self.keeps_sign_in(name, integration).await {
-                    return Ok(());
-                }
-                if agent::active() {
-                    bail!(
-                        "'{name}' signs in through a local browser redirect, which an agent cannot complete; ask the user to run `fob login {name}`"
-                    );
-                }
-                if omnifob_core::oauth::browser_is_elsewhere() {
-                    bail!(
-                        "'{name}' signs in through a local browser redirect, which cannot reach this machine over SSH or without a local browser; sign in on a machine with a browser, or use `sign_in = \"oauth\"`"
-                    );
-                }
-                if !github::app::has_app(name)? {
-                    eprintln!(
-                        "fob: '{name}' signs in through a private GitHub App of your own; fob creates it on your account first"
-                    );
-                }
-                let mode = link_mode(no_browser)?;
-                let open = |url: &str| {
-                    self.open_or_copy(name, url, None, mode);
-                };
-                let account = github::app::login(name, config, |step| match step {
-                    github::app::Step::Create(url) => {
-                        eprintln!("fob: check the app's details on GitHub and click Create GitHub App:");
-                        open(url);
-                    }
-                    github::app::Step::Authorize(url) => {
-                        eprintln!("fob: approve the sign-in through the app:");
-                        open(url);
-                    }
-                    github::app::Step::Install(url) => {
-                        eprintln!(
-                            "fob: install the app on your account and choose its repositories; fob waits until it is installed:"
-                        );
-                        open(url);
-                    }
-                })
-                .await?;
-                eprintln!("fob: the token acts as {}", account.describe());
-            }
             Integration::GitHub(config)
                 if !token_stdin && !from_clipboard && config.sign_in == GitHubSignIn::Oauth =>
             {

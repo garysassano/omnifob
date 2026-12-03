@@ -12,8 +12,7 @@ pub struct GitHubConfig {
     /// another account is refused, and git and gh pick the integration by it.
     pub username: String,
     /// How `fob login` signs in: through an OAuth app (the default;
-    /// `oauth_app`), with a pasted personal access token, or through a
-    /// private GitHub App of your own that `fob login` creates.
+    /// `oauth_app`), or with a pasted personal access token.
     #[serde(default)]
     pub sign_in: GitHubSignIn,
     /// The OAuth app `fob login` signs in through with GitHub's device flow
@@ -22,8 +21,8 @@ pub struct GitHubConfig {
     /// `client_id`).
     #[serde(default)]
     pub oauth_app: Option<GitHubOauthApp>,
-    /// The client ID of the OAuth app registered on this account, for
-    /// `oauth_app = "own"`; setting it alone means `own`.
+    /// The client ID of the OAuth app registered on this account; requires
+    /// `oauth_app = "own"`.
     #[serde(default)]
     pub client_id: Option<String>,
     /// With `sign_in = "token"`, the kind of token `fob login` asks you to
@@ -52,10 +51,6 @@ pub enum GitHubSignIn {
     /// A personal access token you create on GitHub and paste: classic by
     /// default (`token`).
     Token,
-    /// A private GitHub App created on your account, whose user tokens
-    /// last eight hours and renew; it reaches only your account's
-    /// repositories, so it cannot contribute to other people's.
-    App,
 }
 
 impl GitHubSignIn {
@@ -64,7 +59,6 @@ impl GitHubSignIn {
         match self {
             GitHubSignIn::Oauth => "oauth",
             GitHubSignIn::Token => "token",
-            GitHubSignIn::App => "app",
         }
     }
 }
@@ -118,14 +112,10 @@ impl GitHubConfig {
         self.token.unwrap_or_default()
     }
 
-    /// The OAuth app a `sign_in = "oauth"` integration signs in through:
-    /// `oauth_app`, else its own when `client_id` is set, else GitHub CLI's.
+    /// The OAuth app a `sign_in = "oauth"` integration signs in through;
+    /// defaults to GitHub CLI's.
     pub fn oauth_app(&self) -> GitHubOauthApp {
-        match (self.oauth_app, &self.client_id) {
-            (Some(app), _) => app,
-            (None, Some(_)) => GitHubOauthApp::Own,
-            (None, None) => GitHubOauthApp::GithubCli,
-        }
+        self.oauth_app.unwrap_or_default()
     }
 
     pub(super) fn validate(&self) -> Result<(), String> {
@@ -152,13 +142,22 @@ impl GitHubConfig {
                 ));
             }
         }
-        if let (Some(app), Some(_)) = (self.oauth_app, &self.client_id)
-            && app != GitHubOauthApp::Own
-        {
-            return Err(format!(
-                "client_id belongs to oauth_app = \"own\", not \"{}\", whose client ID fob knows",
-                app.as_str()
-            ));
+        if self.client_id.is_some() {
+            match self.oauth_app {
+                Some(GitHubOauthApp::Own) => {}
+                Some(app) => {
+                    return Err(format!(
+                        "client_id belongs to oauth_app = \"own\", not \"{}\", whose client ID fob knows",
+                        app.as_str()
+                    ));
+                }
+                None => {
+                    return Err(
+                        "client_id requires oauth_app = \"own\"; omit both to use GitHub CLI's app"
+                            .to_string(),
+                    );
+                }
+            }
         }
         if self.owner.is_some() && self.token_kind() == GitHubTokenKind::Classic {
             return Err(
@@ -233,12 +232,13 @@ mod tests {
             Config::parse("[integrations.g]\ntype = \"github\"\n").unwrap_err()
         );
         assert!(error.contains("missing field `username`"), "{error}");
-        assert!(github("client_id = \"Ov23liAbC.d_e-1\"").is_ok());
-        assert!(github("sign_in = \"oauth\"\nclient_id = \"Ov23li\"").is_ok());
+        assert!(github("oauth_app = \"own\"\nclient_id = \"Ov23liAbC.d_e-1\"").is_ok());
+        assert!(github("sign_in = \"oauth\"\noauth_app = \"own\"\nclient_id = \"Ov23li\"").is_ok());
         assert!(github("sign_in = \"token\"\nowner = \"acme\"\ntoken = \"fine-grained\"").is_ok());
         assert!(github("sign_in = \"token\"\ntoken = \"classic\"").is_ok());
         assert!(github("sign_in = \"token\"").is_ok());
-        assert!(github("sign_in = \"app\"").is_ok());
+        let error = github("sign_in = \"app\"").unwrap_err();
+        assert!(error.contains("unknown variant `app`"), "{error}");
         let parsed = Config::parse(
             "[integrations.g]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"token\"\n",
         )
@@ -262,11 +262,6 @@ mod tests {
             ),
             "{error}"
         );
-        let error = github("sign_in = \"app\"\nowner = \"acme\"").unwrap_err();
-        assert!(
-            error.contains("owner belongs to sign_in = \"token\", not \"app\""),
-            "{error}"
-        );
         let error = github("sign_in = \"token\"\nclient_id = \"Ov23li\"").unwrap_err();
         assert!(
             error.contains("client_id belongs to sign_in = \"oauth\", not \"token\""),
@@ -282,7 +277,7 @@ mod tests {
         }
         let error = github("sign_in = \"token\"\ntoken = \"oauth\"").unwrap_err();
         assert!(error.contains("unknown variant `oauth`"), "{error}");
-        let error = github("client_id = \"a b\"").unwrap_err();
+        let error = github("oauth_app = \"own\"\nclient_id = \"a b\"").unwrap_err();
         assert!(error.contains("is not an OAuth app's client ID"), "{error}");
         let error = github("host = \"ghe.example.com\"").unwrap_err();
         assert!(error.contains("unknown field `host`"), "{error}");
@@ -309,12 +304,15 @@ mod tests {
             app("oauth_app = \"git-credential-manager\""),
             Ok(GitHubOauthApp::GitCredentialManager)
         );
-        // A client ID alone is the account's own app, as configs had it.
-        assert_eq!(app("client_id = \"Ov23li\""), Ok(GitHubOauthApp::Own));
         assert_eq!(app("oauth_app = \"own\""), Ok(GitHubOauthApp::Own));
         assert_eq!(
             app("oauth_app = \"own\"\nclient_id = \"Ov23li\""),
             Ok(GitHubOauthApp::Own)
+        );
+        let error = app("client_id = \"Ov23li\"").unwrap_err();
+        assert!(
+            error.contains("client_id requires oauth_app = \"own\""),
+            "{error}"
         );
         let error = app("oauth_app = \"github-cli\"\nclient_id = \"Ov23li\"").unwrap_err();
         assert!(

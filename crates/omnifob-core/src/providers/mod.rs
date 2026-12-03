@@ -176,15 +176,7 @@ pub fn logout(name: &str, integration: &Integration) -> anyhow::Result<bool> {
         Integration::Azure(_) => azure::logout(name),
         Integration::Cloudflare(_) => cloudflare::logout(name),
         Integration::Token(_) => token::logout(name),
-        Integration::GitHub(c) => {
-            let had_token = github::logout(name)?;
-            let had_app = if c.sign_in != crate::config::GitHubSignIn::App {
-                github::app::forget_app(name)?
-            } else {
-                false
-            };
-            Ok(had_token || had_app)
-        }
+        Integration::GitHub(_) => github::logout(name),
         // Nothing is stored but cached credentials, which logout clears.
         Integration::Command(_) => Ok(false),
     }

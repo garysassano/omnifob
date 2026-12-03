@@ -122,10 +122,9 @@ pub(crate) enum Command {
         /// gcp: offer only this project; repeat for more
         #[arg(long = "project", value_name = "PROJECT")]
         projects: Vec<String>,
-        /// github and cloudflare: how it signs in (default oauth; app is
-        /// GitHub's alone)
+        /// github and cloudflare: how it signs in (default oauth)
         #[arg(long, value_enum)]
-        sign_in: Option<AddGitHubSignIn>,
+        sign_in: Option<AddSignIn>,
         /// github: the OAuth app it signs in through (default github-cli)
         #[arg(long, value_enum)]
         oauth_app: Option<AddOauthApp>,
@@ -625,23 +624,20 @@ pub(crate) enum CloudflareCommand {
 
 /// How a GitHub account or a Cloudflare integration signs in, for `fob add`.
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub(crate) enum AddGitHubSignIn {
+pub(crate) enum AddSignIn {
     /// In the browser: GitHub's device flow through an OAuth app, as gh
     /// does, or Cloudflare's OAuth client, as wrangler does
     Oauth,
     /// With a token you create and paste: a GitHub classic personal access
     /// token, or a Cloudflare bootstrap token
     Token,
-    /// Through a private GitHub App of your own (your own repositories only)
-    App,
 }
 
-impl AddGitHubSignIn {
+impl AddSignIn {
     pub(crate) fn as_str(self) -> &'static str {
         match self {
-            AddGitHubSignIn::Oauth => "oauth",
-            AddGitHubSignIn::Token => "token",
-            AddGitHubSignIn::App => "app",
+            AddSignIn::Oauth => "oauth",
+            AddSignIn::Token => "token",
         }
     }
 }

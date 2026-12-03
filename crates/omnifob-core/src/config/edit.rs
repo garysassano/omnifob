@@ -432,13 +432,13 @@ mod tests {
 
     #[test]
     fn a_key_is_set_in_one_integration_keeping_the_rest() {
-        let text = "# mine\n[integrations.me] # personal\ntype = \"github\"\nusername = \"octocat\"\n\n[integrations.other]\ntype = \"github\"\nusername = \"monalisa\"\n";
+        let text = "# mine\n[integrations.me] # personal\ntype = \"github\"\nusername = \"octocat\"\noauth_app = \"own\"\n\n[integrations.other]\ntype = \"github\"\nusername = \"monalisa\"\n";
         let set = set_integration_key(text, "me", "client_id", "Ov23li").unwrap();
         assert_eq!(
             set,
             text.replace(
-                "username = \"octocat\"\n",
-                "username = \"octocat\"\nclient_id = \"Ov23li\"\n"
+                "oauth_app = \"own\"\n",
+                "oauth_app = \"own\"\nclient_id = \"Ov23li\"\n"
             )
         );
         let error = set_integration_key(text, "nope", "client_id", "x").unwrap_err();
