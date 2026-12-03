@@ -200,18 +200,19 @@ subscriptions = ["..."]              # optional: by default every subscription y
 
 ## Cloudflare
 
-Two types sign in differently and work the same afterwards: `cloudflare-oauth` signs in in the browser like `wrangler login`, and `cloudflare-token` uses a bootstrap token you create once. Registering the OAuth client, and creating a bootstrap token instead, account-owned or user-owned, are explained in the [Cloudflare guide](cloudflare.md).
+One type, `cloudflare`, signs in two ways and works the same afterwards: `sign_in = "oauth"` (the default) signs in in the browser like `wrangler login`, and `sign_in = "token"` uses a bootstrap token you create once. Registering the OAuth client, and creating a bootstrap token instead, account-owned or user-owned, are explained in the [Cloudflare guide](cloudflare.md).
 
 ```toml
 [integrations.cf]
-type = "cloudflare-oauth"       # browser sign-in, like `wrangler login`
+type = "cloudflare"             # browser sign-in, like `wrangler login` (sign_in = "oauth")
 client_id = "..."               # your OAuth client; see the Cloudflare guide
 session = "12h"                 # optional: sign in again after this long
 ttl = "1h"                      # optional: lifetime of minted tokens (default 1h)
 accounts = ["0123456789abcdef0123456789abcdef"]  # optional: keep only these of the accounts discovered (not with account_id)
 
 [integrations.cf-token]
-type = "cloudflare-token"       # a bootstrap token instead of the browser
+type = "cloudflare"
+sign_in = "token"               # a bootstrap token instead of the browser
 token_type = "account"          # optional: bootstrap owned by the account; "user" (default) for a user-owned one
 account_id = "0123456789abcdef0123456789abcdef"  # required for token_type = "account"
 account_name = "personal"       # optional: the account's segment of profile ids

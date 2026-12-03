@@ -1,4 +1,4 @@
-//! Cloudflare browser sign-in (`cloudflare-oauth`) against a mock of the
+//! Cloudflare browser sign-in (`sign_in = "oauth"`) against a mock of the
 //! dashboard's OAuth endpoints and the v4 API. Secrets go to an in-memory
 //! store, never the keychain.
 
@@ -34,7 +34,7 @@ async fn setup() -> (Scratch, MutexGuard<'static, ()>, MockServer) {
 }
 
 fn config() -> CloudflareConfig {
-    let text = "[integrations.cf]\ntype = \"cloudflare-oauth\"\nclient_id = \"client-1\"\n";
+    let text = "[integrations.cf]\ntype = \"cloudflare\"\nclient_id = \"client-1\"\n";
     match Config::parse(text)
         .unwrap()
         .integrations

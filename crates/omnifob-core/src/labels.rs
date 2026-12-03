@@ -330,7 +330,8 @@ mod tests {
         let config = Config::parse(
             r#"
             [integrations.cf]
-            type = "cloudflare-token"
+            type = "cloudflare"
+            sign_in = "token"
 
             [integrations.cf.templates.mixed]
             permissions = ["Zone Read", "Cache Purge"]

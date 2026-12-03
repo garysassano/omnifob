@@ -87,8 +87,8 @@ pub(crate) enum Command {
         Chained roles, templates and the other keys are edited in the config file; \
         see docs/guides/configuration.md")]
     Add {
-        /// The type (aws-sso, aws-login, aws-iam, gcp, azure, cloudflare-token,
-        /// cloudflare-oauth, github) or a token preset (hetzner, vercel, ...);
+        /// The type (aws-sso, aws-login, aws-iam, gcp, azure, cloudflare,
+        /// github) or a token preset (hetzner, vercel, ...);
         /// without it, pick one from a list
         #[arg(add = ArgValueCandidates::new(add_kind_candidates))]
         kind: Option<String>,
@@ -121,19 +121,22 @@ pub(crate) enum Command {
         /// gcp: offer only this project; repeat for more
         #[arg(long = "project", value_name = "PROJECT")]
         projects: Vec<String>,
-        /// github: how the account signs in (default oauth)
+        /// github and cloudflare: how it signs in (default oauth; app is
+        /// GitHub's alone)
         #[arg(long, value_enum)]
         sign_in: Option<AddGitHubSignIn>,
         /// github: the OAuth app it signs in through (default github-cli)
         #[arg(long, value_enum)]
         oauth_app: Option<AddOauthApp>,
-        /// cloudflare-oauth: your OAuth client's ID; github: your own OAuth app's
+        /// cloudflare: your OAuth client's ID; github: your own OAuth app's
         #[arg(long)]
         client_id: Option<String>,
-        /// cloudflare-token: who owns the bootstrap token (default user)
+        /// cloudflare with --sign-in token: who owns the bootstrap token
+        /// (default user)
         #[arg(long, value_enum)]
         token_type: Option<AddTokenType>,
-        /// cloudflare-token: the account an account-owned token belongs to
+        /// cloudflare with --sign-in token: the account an account-owned
+        /// token belongs to
         #[arg(long)]
         account_id: Option<String>,
         /// token: a non-secret variable for the provider's tools; repeat for more
@@ -628,12 +631,14 @@ pub(crate) enum CloudflareCommand {
     },
 }
 
-/// How a GitHub account signs in, for `fob add`.
+/// How a GitHub account or a Cloudflare integration signs in, for `fob add`.
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum AddGitHubSignIn {
-    /// Through an OAuth app, with the device flow, as gh does
+    /// In the browser: GitHub's device flow through an OAuth app, as gh
+    /// does, or Cloudflare's OAuth client, as wrangler does
     Oauth,
-    /// With a classic personal access token you paste
+    /// With a token you create and paste: a GitHub classic personal access
+    /// token, or a Cloudflare bootstrap token
     Token,
     /// Through a private GitHub App of your own (your own repositories only)
     App,

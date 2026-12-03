@@ -1688,7 +1688,8 @@ mod tests {
             role_arn = "arn:aws:iam::333333333333:role/Plain"
 
             [integrations.cf]
-            type = "cloudflare-token"
+            type = "cloudflare"
+            sign_in = "token"
             account_id = "abc"
             "#,
         )

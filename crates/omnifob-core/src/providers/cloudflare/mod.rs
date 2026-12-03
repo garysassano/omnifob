@@ -178,7 +178,7 @@ fn r2_s3_env(
 }
 
 /// A client authenticated with what mints tokens: the bootstrap token, or
-/// for `cloudflare-oauth` the browser sign-in's access token.
+/// for `sign_in = "oauth"` the browser sign-in's access token.
 async fn bootstrap_client(integration: &str, config: &CloudflareConfig) -> Result<Client> {
     if config.uses_oauth() {
         return Client::for_sign_in(api_base(), integration, config).await;
@@ -1063,7 +1063,7 @@ mod tests {
     #[test]
     fn bootstrap_urls() {
         let mut config: CloudflareConfig = match crate::Config::parse(
-            "[integrations.c]\ntype = \"cloudflare-token\"\naccount_id = \"abc123\"\ntoken_type = \"account\"\n",
+            "[integrations.c]\ntype = \"cloudflare\"\nsign_in = \"token\"\naccount_id = \"abc123\"\ntoken_type = \"account\"\n",
         )
         .unwrap()
         .integrations
