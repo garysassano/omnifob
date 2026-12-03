@@ -2773,6 +2773,43 @@ async fn profiles_are_listed_with_labels_and_sign_in_state() {
     assert_eq!(body["profiles"][0]["sign_in"], "signed_out");
 }
 
+/// `fob list` puts the profiles of integrations that are signed in before
+/// those of signed-out ones, whatever their names; `--account` keeps its own
+/// order.
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_in_integrations_are_listed_first() {
+    let (fob, _server) = synced_portal("list-order").await;
+    // `aaa` sorts first, and is synced, then signed out.
+    fob.write_config(&format!(
+        "{}\n{}",
+        portal_config("aaa"),
+        portal_config("acme")
+    ));
+    fob.sign_in("aaa");
+    fob.ok(&["sync", "aaa"]);
+    std::fs::remove_file(fob.secret("aws-sso/aaa/token")).unwrap();
+
+    let expected = [
+        "acme/dev/Admin",
+        "acme/prod/Admin",
+        "aaa/dev/Admin",
+        "aaa/prod/Admin",
+    ];
+    let (stdout, _) = fob.ok(&["list"]);
+    assert_eq!(lines(&stdout), expected);
+    let (stdout, _) = fob.ok(&["list", "--json"]);
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    let ids: Vec<&str> = body["profiles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, expected);
+    let (stdout, _) = fob.ok(&["list", "admin"]);
+    assert_eq!(lines(&stdout), expected);
+}
+
 /// Under an agent, `fob list` shows every profile but marks the ones
 /// `[agent] profiles` keeps from it.
 #[tokio::test(flavor = "multi_thread")]

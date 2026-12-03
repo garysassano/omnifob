@@ -340,6 +340,13 @@ impl App {
             Some(q) => self.cache.find(q),
             None => self.cache.all().collect(),
         };
+        // Each integration's sign-in, read once.
+        let mut sign_ins: HashMap<&str, SignInState> = HashMap::new();
+        for profile in &profiles {
+            sign_ins
+                .entry(profile.integration.as_str())
+                .or_insert_with(|| sign_in_state(&self.config, &profile.integration));
+        }
         if let Some(account) = account {
             let account = self.account_of(account)?;
             profiles.retain(|p| p.target.account_id() == Some(account.as_str()));
@@ -351,6 +358,11 @@ impl App {
                 None => (true, None),
             };
             profiles.sort_by_key(|p| rank(p));
+        } else {
+            // Integrations that can be used now come first, so a long list
+            // of signed-out ones does not bury them; the sort is stable, so
+            // each keeps its alphabetical order.
+            profiles.sort_by_key(|p| sign_ins[p.integration.as_str()].order());
         }
         let via = |p: &Profile| self.via_profile(p);
         // An agent sees every profile, so it can tell the user which one to
@@ -358,13 +370,6 @@ impl App {
         // marked, so it does not try them.
         let marks = agent::active() && self.config.agent.restricts();
         let closed = |p: &Profile| marks && !self.config.agent.allows(&p.id);
-        // Each integration's sign-in, read once.
-        let mut sign_ins: HashMap<&str, SignInState> = HashMap::new();
-        for profile in &profiles {
-            sign_ins
-                .entry(profile.integration.as_str())
-                .or_insert_with(|| sign_in_state(&self.config, &profile.integration));
-        }
         if json {
             let rows = profiles
                 .iter()
@@ -838,6 +843,19 @@ enum SignInState {
 }
 
 impl SignInState {
+    /// Where `fob list` puts the integration's profiles: usable ones first,
+    /// then ones that may need a sign-in again, then signed-out ones. A
+    /// session whose token needs renewing stays near the top, since it is
+    /// still in use.
+    fn order(self) -> u8 {
+        match self {
+            SignInState::SignedIn => 0,
+            SignInState::NeedsCheck => 1,
+            SignInState::SignedOut => 2,
+            SignInState::Unknown => 3,
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             SignInState::SignedIn => "signed_in",

@@ -8,6 +8,8 @@ use anyhow::Context;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
+use crate::labels;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     /// `<integration>/<account>/<role or template>`, e.g. `acme/prod/AdministratorAccess`.
@@ -273,9 +275,12 @@ impl ProfileCache {
     /// profile whose id, or account ID, contains all whitespace- or
     /// `/`-separated words of the query, case-insensitively. When some
     /// profiles match better, only those are returned: a word equal to a
-    /// whole id segment or the account ID beats one starting a segment, which
-    /// beats one found anywhere. So `acme/test` picks `acme/test/...` over
-    /// `acme2/test/...`, and `123456789012 admin` finds that account's admin role.
+    /// whole id segment or the account ID beats one equal to a word inside a
+    /// segment (`dev` in `acme-dev`), which beats one starting a segment or a
+    /// word, which beats one found anywhere. So `acme/test` picks
+    /// `acme/test/...` over `acme2/test/...`, `cs dev` picks `org-cs-dev` over
+    /// `org-brdcst-dev`, and `123456789012 admin` finds that account's admin
+    /// role.
     ///
     /// ```
     /// use omnifob_core::profile::{ProfileCache, SyncedProfiles};
@@ -335,27 +340,41 @@ impl ProfileCache {
     }
 }
 
-/// How well `words` match a profile: 0 when every word is a whole id
-/// segment (or the account ID), 1 when every word at least starts one, 2 when
-/// every word appears somewhere, `None` when some word does not appear.
+/// How well `words` match a profile, by the worst-matching word: 0 when
+/// every word is a whole id segment (or the account ID), 1 when every word
+/// is at least a whole word of a segment (`dev` in `acme-cs-dev`, `read` in
+/// `ReadOnly`), 2 when every word at least starts a segment or one of its
+/// words (`admin` in `AdministratorAccess`), 3 when every word appears
+/// somewhere (`cs-dev`, or `cs` inside `brdcst`), `None` when some word does
+/// not appear.
+///
+/// A whole word ranks above a prefix so that `dev` finds `acme-cs-dev/ReadOnly`
+/// rather than only `acme-cs-prod/Developer`.
 fn match_quality(profile: &Profile, words: &[String]) -> Option<u8> {
-    let mut id = profile.id.to_lowercase();
-    let mut segments: Vec<String> = id.split('/').map(str::to_string).collect();
+    let mut raw: Vec<&str> = profile.id.split('/').collect();
     if let Some(account) = profile.target.account_id() {
-        let account = account.to_lowercase();
-        id.push('/');
-        id.push_str(&account);
-        segments.push(account);
+        raw.push(account);
     }
+    let segments: Vec<String> = raw.iter().map(|s| s.to_lowercase()).collect();
+    // Split before lowercasing, so `ReadOnly` gives `read only`.
+    let segment_words: Vec<String> = raw.iter().flat_map(|s| labels::words(s)).collect();
+    let id = segments.join("/");
     words
         .iter()
         .map(|w| {
+            let w = w.as_str();
             if segments.iter().any(|s| s == w) {
                 Some(0)
-            } else if segments.iter().any(|s| s.starts_with(w.as_str())) {
+            } else if segment_words.iter().any(|s| s == w) {
                 Some(1)
-            } else if id.contains(w.as_str()) {
+            } else if segments
+                .iter()
+                .chain(&segment_words)
+                .any(|s| s.starts_with(w))
+            {
                 Some(2)
+            } else if id.contains(w) {
+                Some(3)
             } else {
                 None
             }
@@ -414,6 +433,49 @@ mod tests {
         for nothing in ["", "   ", "/", " / "] {
             assert!(cache.find(nothing).is_empty(), "{nothing:?}");
         }
+    }
+
+    #[test]
+    fn find_ranks_whole_words_inside_segments() {
+        let mut cache = ProfileCache::default();
+        cache.integrations.insert(
+            "org".into(),
+            SyncedProfiles {
+                synced_at: Timestamp::UNIX_EPOCH,
+                profiles: vec![
+                    aws("org", "org-brdcst-cs-dev", "ReadOnly"),
+                    aws("org", "org-brdcst-ac-dev", "ReadOnly"),
+                    aws("org", "org-brdcst-cs-prod", "Developer"),
+                    aws("org", "org-brdcst-cs-prod", "RoleAdmin"),
+                    aws("org", "dev-tools", "ReadOnly"),
+                ],
+            },
+        );
+        let ids = |q: &str| {
+            let mut ids: Vec<String> = cache.find(q).iter().map(|p| p.id.clone()).collect();
+            ids.sort();
+            ids
+        };
+        // `cs` inside `brdcst` is only a substring; the account word wins.
+        assert_eq!(ids("cs dev"), ["org/org-brdcst-cs-dev/ReadOnly"]);
+        // A whole word beats a prefix: `dev` is not narrowed to `Developer`.
+        assert_eq!(
+            ids("dev"),
+            [
+                "org/dev-tools/ReadOnly",
+                "org/org-brdcst-ac-dev/ReadOnly",
+                "org/org-brdcst-cs-dev/ReadOnly",
+            ]
+        );
+        // Words come from case changes too, so `read` is a word of `ReadOnly`.
+        assert_eq!(ids("prod read").len(), 0);
+        assert_eq!(ids("dev read").len(), 3);
+        // A word prefix beats a substring: `adm` starts `Admin` in `RoleAdmin`
+        // and appears in no other id.
+        assert_eq!(ids("adm"), ["org/org-brdcst-cs-prod/RoleAdmin"]);
+        assert_eq!(ids("onl").len(), 3, "`onl` starts `Only`");
+        // A query word with a hyphen stays one word, matched as text.
+        assert_eq!(ids("cs-dev"), ["org/org-brdcst-cs-dev/ReadOnly"]);
     }
 
     #[test]

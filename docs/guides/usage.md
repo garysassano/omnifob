@@ -52,7 +52,7 @@ Sign-ins and consoles open in the system's default browser; on WSL without a Lin
 
 Profiles are `<integration>/<account>/<role or template>`, but you rarely type the full id.
 
-- Any words that together match one profile select it (`prod admin`, or just `dns-read`); a word equal to a whole segment wins, so `read` picks `cf/personal/read` over `cf/personal/dns-read`.
+- Any words that together match one profile select it (`prod admin`, or just `dns-read`); a word equal to a whole segment wins, so `read` picks `cf/personal/read` over `cf/personal/dns-read`. Next comes a whole word inside a segment, split at `-`, `_` and capitals (`dev` in `acme-cs-dev`, `read` in `ReadOnly`), then the start of one (`admin` in `AdministratorAccess`), then text anywhere. So `cs dev` picks `acme-cs-dev` over `acme-brdcst-dev`, where `cs` is only text inside `brdcst`. `fob list` shows the profiles of signed-in integrations first.
 - An account ID works too (`fob exec 123456789012 admin -- ...`).
 - `--account-id` with `--role` picks a profile without naming it at all, so a command written in a runbook works for colleagues whose integrations and accounts are named differently: `fob exec --account-id 123456789012 --role AdministratorAccess -- aws sts get-caller-identity` (also on `fob env`, `fob creds`, `fob console`, `fob check`, `fob revoke` and `fob export gcp-adc`). The account is the provider's (an AWS account, an Azure subscription, a Google Cloud project, a Cloudflare account) and the role is the last part of the id, ignoring case.
 - With no match or several, `fob` shows a fuzzy picker that lists recently used profiles first; without a terminal it lists the matches instead.
