@@ -31,7 +31,7 @@ From developers.cloudflare.com/fundamentals/oauth:
 
 ## How omnifob does it
 
-- `type = "cloudflare"` with `sign_in = "oauth"` (the default), a browser sign-in (below), or `sign_in = "token"`, a stored bootstrap token (`fob login <name>` prompts for it with instructions). Both share the configuration, templates and minting. The type was `cloudflare` (a bootstrap token) until 0.5, then `cloudflare-token` and `cloudflare-oauth` until 0.20.
+- `type = "cloudflare"` with `sign_in = "oauth"` (the default), a browser sign-in (below), or `sign_in = "token"`, a stored bootstrap token (`fob login <name>` prompts for it with instructions). Both share the configuration, templates and minting.
 - Templates list permission _names_; names resolve to IDs at mint time, case-insensitive, with suggestions for typos.
 - One policy per resource scope, limited to the profile's account; user-level permissions get the user tag from the bootstrap token's own policy (no extra permission needed).
 - Built-in templates: `workers` (the full developer platform: the dashboard's "Edit Cloudflare Workers" set plus D1, Queues, Workers AI, Vectorize, Hyperdrive, Containers, Pipelines, and optional Browser Run, AI Gateway, Observability, Agents, Agent Memory, Artifacts, Flagship, Secrets Store, Workers CI, Cloudchamber, Images, AI Search, Email Sending), `dns-read`, `dns-edit`, `read`. Required names verified against the docs; optional names are guesses where the docs lag the dashboard, which is why they are optional.

@@ -5,8 +5,6 @@ omnifob mints short-lived Cloudflare API tokens, scoped by permission name, from
 - `sign_in = "oauth"` (the default): in the browser, like `wrangler login`. You pick the accounts on Cloudflare's consent page, and fob renews the sign-in by itself.
 - `sign_in = "token"`: a bootstrap token you create once in the dashboard and paste. Works without a browser, and can be owned by an account rather than by you.
 
-Before 0.20.0 these were the types `cloudflare-oauth` and `cloudflare-token`; a config that still names them fails to load and says what to write instead.
-
 ## Browser sign-in
 
 ```toml
