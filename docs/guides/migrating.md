@@ -174,7 +174,7 @@ gcm="$(git config --global --get credential.helper || true)"
 [ -n "$gcm" ] && git config --global --add credential.https://github.com.helper "$gcm"
 ```
 
-Keep setting `credential.https://github.com.username` per directory through `includeIf`, as Git Credential Manager needed: git sends it, and fob answers for that account. A hand-written `gh` wrapper that picked the account per directory is replaced by `fob shim gh --force`, which writes `gh` where the wrapper was (`~/.local/bin` unless `--dir`). For accounts that stay with Git Credential Manager, git falls through to it and the `gh` shim borrows its token.
+Keep setting `credential.https://github.com.username` per directory through `includeIf`, as Git Credential Manager needed: git sends it, and fob answers for that account. A hand-written `gh` wrapper that picked the account per directory is replaced by `fob shim gh --force`, which writes `gh` where the wrapper was (`~/.local/bin` unless `--dir`). For accounts that stay with Git Credential Manager, git still falls through to it after fob, while the `gh` shim serves only accounts configured in fob.
 
 Once every GitHub account has moved, drop the Git Credential Manager line from `[credential "https://github.com"]`, remove the accounts from Git Credential Manager (`git-credential-manager github logout <login>`, or on WSL call the Windows `.exe` returned by `git config --global --get credential.helper`), and revoke **Git Credential Manager** under `https://github.com/settings/applications` if no other machine uses it.
 

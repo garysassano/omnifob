@@ -159,12 +159,12 @@ async fn answer_with_warnings(
         };
     let (integration, login) = match choice {
         GitChoice::NotOurs => {
-            if agent && config.agent.profiles.is_some() {
+            if agent && config.agent.restricts() {
                 let why = match request.username.as_deref() {
                     Some(username) => format!(
-                        "GitHub account '{username}' is outside fob ([agent] profiles restricts agents); ask the user to run the git command"
+                        "GitHub account '{username}' is outside fob ([agent] restricts agents); ask the user to run the git command"
                     ),
-                    None => "GitHub is outside fob ([agent] profiles restricts agents); ask the user to run the git command".to_string(),
+                    None => "GitHub is outside fob ([agent] restricts agents); ask the user to run the git command".to_string(),
                 };
                 return Ok((Reply::Refuse(why), unreadable));
             }
@@ -211,9 +211,7 @@ impl App {
     /// and a refused request does not prove the token bad.
     pub(crate) async fn git_credential(&self, operation: &str) -> anyhow::Result<ExitCode> {
         let request = parse_request(std::io::stdin().lock())?;
-        // `fob gh` asking the helpers after this one for an account fob
-        // does not hold.
-        if operation != "get" || std::env::var_os(crate::gh::PASS_VAR).is_some() {
+        if operation != "get" {
             return Ok(ExitCode::SUCCESS);
         }
         let (reply, unreadable) =
@@ -359,6 +357,10 @@ mod tests {
             "[agent]\nprofiles = [\"gh/*/*\"]\n\n[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n",
         )
         .unwrap();
+        let excluded = Config::parse(
+            "[agent]\nexclude_profiles = [\"*/*/root\"]\n\n[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n",
+        )
+        .unwrap();
         let unrestricted =
             Config::parse("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n")
                 .unwrap();
@@ -369,15 +371,17 @@ mod tests {
             username: Some("stranger".into()),
             authtype_capable: false,
         };
-        // Restricted agent on github.com refuses instead of falling through to
-        // another credential helper, matching `fob gh`.
-        let Reply::Refuse(why) = answer(&restricted, &github_other, true).await.unwrap() else {
-            panic!("expected Reply::Refuse for borrowed account under [agent] profiles");
-        };
-        assert!(why.contains("stranger"), "{why}");
-        assert!(why.contains("[agent] profiles"), "{why}");
+        // Restricted agent (profiles or exclude_profiles) on github.com refuses
+        // instead of falling through to another credential helper.
+        for cfg in [&restricted, &excluded] {
+            let Reply::Refuse(why) = answer(cfg, &github_other, true).await.unwrap() else {
+                panic!("expected Reply::Refuse for unheld account under [agent] restriction");
+            };
+            assert!(why.contains("stranger"), "{why}");
+            assert!(why.contains("[agent]"), "{why}");
+        }
 
-        // Without [agent] profiles, or for a person, it still passes through.
+        // Without [agent] restrictions, or for a person, it still passes through.
         assert_eq!(
             answer(&unrestricted, &github_other, true).await.unwrap(),
             Reply::Pass

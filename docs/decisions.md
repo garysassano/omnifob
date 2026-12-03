@@ -620,6 +620,8 @@ The sign-in is the web flow with PKCE rather than the device flow. A device-flow
 
 ## 2026-12-01: Accounts fob does not hold stay with their credential helper
 
+> Partly superseded on 2026-12-03: `fob gh` no longer borrows tokens from other git credential helpers ([`fob gh` serves only accounts fob holds](#2026-12-03-fob-gh-serves-only-accounts-fob-holds)); `fob git-credential` still passes unheld accounts to git's next helper.
+
 An account can stay with Git Credential Manager while the others move to fob: git already reaches it, since `fob git-credential` leaves an account it does not hold to the next helper, and the `gh` shim now asks git's other helpers for that account's token, as the hand-written wrapper did, instead of refusing. It asks outside any repository, so no repository's own helper can answer, with prompts off and fob's helper passing through `OMNIFOB_GIT_CREDENTIAL_PASS`, and refuses an answer for another account. An account whose organisation has not said which credentials it accepts can stay on Git Credential Manager this way: a classic token or an OAuth app of one's own would show up among the organisation's SSO-authorized credentials, and some organisations admit only approved apps. Accounts fob does hold never fall back, so a signed-out integration is refused rather than answered by another helper.
 
 ## 2026-12-01: An OAuth app per account by default, a classic token as the fallback
@@ -725,3 +727,7 @@ AWS documents that scoped-down credentials which may call `sts:AssumeRole` can s
 ## 2026-12-03: One `cloudflare` type, with `sign_in`
 
 Cloudflare was two integration types, `cloudflare-oauth` and `cloudflare-token`, sharing one configuration and differing only in how fob signs in, while GitHub was one type with a `sign_in` key. Cloudflare now follows GitHub: `type = "cloudflare"` with `sign_in = "oauth"` (the default, as GitHub's) or `sign_in = "token"`. A type names a provider and `sign_in` the way into it. The three AWS types stay apart: their keys and sign-ins differ too much for one table to check well. A config that still names an old type fails to load with the line to write instead, as the Region keys did on 2026-11-28, rather than being read with a guessed meaning; `fob status` and `fob list --json` report the type as `cloudflare`.
+
+## 2026-12-03: `fob gh` serves only accounts fob holds
+
+Borrowing tokens from other git credential helpers (`git credential fill` with `OMNIFOB_GIT_CREDENTIAL_PASS`) existed as a gradual migration bridge before GitHub CLI's and Git Credential Manager's OAuth apps were supported directly in fob. Now every GitHub account can sign in through fob, so the borrowed-token path is dropped: `fob gh` refuses accounts fob does not hold and names both fixes (`fob add github`, or running `gh` without the shim). `fob git-credential` still passes unheld accounts to git's next helper for humans, and fails closed under any `[agent]` restriction (`profiles` or `exclude_profiles`).
