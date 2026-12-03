@@ -306,7 +306,7 @@ impl Config {
     /// # anyhow::Ok(())
     /// ```
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        let config: Self = toml::from_str(text)?;
+        let mut config: Self = toml::from_str(text)?;
         for name in config.integrations.keys() {
             check_name("integration name", name)?;
         }
@@ -328,21 +328,35 @@ impl Config {
                 bail!("browser '{name}': {e}");
             }
         }
+        // A browser fob knows may be named by its type without a table of
+        // its own (`browser = "chrome"`); a table of that name still wins.
+        let mut implied = BTreeMap::new();
         for (name, integration) in &config.integrations {
-            if let Some(browser) = integration.browser()
-                && !config.browsers.contains_key(browser)
-            {
-                let known: Vec<_> = config.browsers.keys().map(String::as_str).collect();
-                bail!(
-                    "integration '{name}' opens in browser '{browser}', which [browsers] does not define (defined: {})",
-                    if known.is_empty() {
-                        "none".to_string()
-                    } else {
-                        known.join(", ")
-                    }
-                );
+            let Some(browser) = integration.browser() else {
+                continue;
+            };
+            if config.browsers.contains_key(browser) || implied.contains_key(browser) {
+                continue;
+            }
+            match BrowserType::known(browser) {
+                Some(kind) => {
+                    implied.insert(browser.to_string(), Browser::of_type(kind));
+                }
+                None => {
+                    let defined: Vec<_> = config.browsers.keys().map(String::as_str).collect();
+                    bail!(
+                        "integration '{name}' opens in browser '{browser}', which [browsers] does not define (defined: {}) and is not a browser type fob knows ({})",
+                        if defined.is_empty() {
+                            "none".to_string()
+                        } else {
+                            defined.join(", ")
+                        },
+                        BrowserType::KNOWN.join(", ")
+                    );
+                }
             }
         }
+        config.browsers.extend(implied);
         Ok(config)
     }
 
