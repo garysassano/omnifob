@@ -398,7 +398,7 @@ pub(crate) fn bootstrap_sign_in_state(
 ) -> anyhow::Result<crate::providers::SignIn> {
     Ok(match store::read::<String>(&bootstrap_key(integration))? {
         store::Read::Absent => {
-            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NeverSignedIn)
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NotSignedIn)
         }
         store::Read::Unreadable => {
             crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::OlderRelease)

@@ -540,7 +540,7 @@ pub fn sign_in_ends(integration: &str) -> anyhow::Result<Option<(Timestamp, bool
 pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::providers::SignIn> {
     Ok(match store::read::<Stored>(&token_key(integration))? {
         store::Read::Absent => {
-            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NeverSignedIn)
+            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NotSignedIn)
         }
         store::Read::Unreadable => {
             crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::OlderRelease)

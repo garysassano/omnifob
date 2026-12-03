@@ -195,20 +195,11 @@ pub fn logout(name: &str, integration: &Integration) -> anyhow::Result<bool> {
 /// Why an integration has no usable sign-in stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignedOutReason {
-    /// No sign-in is stored (never signed in, or signed out).
-    NeverSignedIn,
+    /// No sign-in is stored: never signed in, signed out with `fob logout`,
+    /// or a session that ended and was cleared. Which one is not recorded.
+    NotSignedIn,
     /// A sign-in is stored in a shape this release cannot read.
     OlderRelease,
-}
-
-impl SignedOutReason {
-    /// Short human- and machine-readable label for `fob status`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NeverSignedIn => "never signed in",
-            Self::OlderRelease => "stored by an older release",
-        }
-    }
 }
 
 /// Whether an integration has a usable sign-in stored.
