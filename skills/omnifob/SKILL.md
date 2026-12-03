@@ -30,7 +30,11 @@ For GitHub, run `gh` and `git` as usual when the user has set fob up for them (a
 
 For AWS, profiles exported with `fob export aws-config` work without fob in the command: `aws s3 ls --profile fob-acme-dev-ReadOnly`, or `AWS_PROFILE` for tools and SDKs. Check `~/.aws/config` for `fob-` profiles before assuming they exist; do not run `fob export aws-config --write` unless asked.
 
-`fob exec` exits with the command's own status; 125 means fob failed before running it, 127 that the command was not found.
+Tools set up for the AWS CLI keep working under `fob exec`: the credentials fob passes take precedence over an `AWS_PROFILE` that a tool sets itself, such as a kubeconfig's `exec.env`, so `fob exec <profile> -- kubectl --context <context> ...` works with the repository's kubeconfig as it is. Change the tool's setup (drop that `AWS_PROFILE`, or write a kubeconfig with `aws eks update-kubeconfig`) only when the command fails, for example with "The config profile (...) could not be found".
+
+`fob exec` exits with the command's own status; 125 means fob failed before running it, 127 that the command was not found. It never waits for a sign-in or a prompt: when one is needed it fails at once with 125 and a `login_required` error. A command that hangs under `fob exec` is waiting on the network (a VPN or proxy that is off, an endpoint that admits only some addresses), whether in fob's own calls to the provider or in the command; it is not waiting for a sign-in.
+
+fob writes its errors and warnings to stderr, so leave `fob`'s stderr alone: no `2>/dev/null` or `>/dev/null 2>&1` on a `fob` command, or the `fob-error` line that says what to do is lost. To quiet the command itself, redirect inside it (`fob exec <profile> -- sh -c '<command> 2>/dev/null'`).
 
 ## Never
 
