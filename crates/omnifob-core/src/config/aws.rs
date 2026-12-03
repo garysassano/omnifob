@@ -338,7 +338,12 @@ pub struct ChainedRule {
     pub via_role: String,
     /// Name of the IAM role to assume in each of those accounts; the rule's
     /// label (its table name) when left out.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default = "omitted_role_name",
+        deserialize_with = "explicit_role_name",
+        skip_serializing_if = "String::is_empty"
+    )]
+    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub role_name: String,
     /// The role's IAM path, starting and ending with `/`; `/` unless set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1089,6 +1094,28 @@ fn default_sso_scopes() -> Vec<String> {
     vec!["sso:account:access".to_string()]
 }
 
+/// Sentinel placed in `ChainedRule::role_name` when TOML omits the key, so
+/// [`rules_named_by_label`] defaults only omitted values to the label while an
+/// explicit `role_name = ""` stays empty and fails validation.
+const OMITTED_ROLE_NAME: &str = "\0";
+
+fn omitted_role_name() -> String {
+    OMITTED_ROLE_NAME.to_string()
+}
+
+fn explicit_role_name<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let name = String::deserialize(deserializer)?;
+    if name == OMITTED_ROLE_NAME {
+        return Err(serde::de::Error::custom(
+            "role_name must be an IAM role name",
+        ));
+    }
+    Ok(name)
+}
+
 /// Reads `chained_rules`, giving a rule without `role_name` its label as the
 /// role name, so `[...chained_rules.admin-root]` alone names `admin-root`.
 fn rules_named_by_label<'de, D>(deserializer: D) -> Result<BTreeMap<String, ChainedRule>, D::Error>
@@ -1097,7 +1124,7 @@ where
 {
     let mut rules = BTreeMap::<String, ChainedRule>::deserialize(deserializer)?;
     for (label, rule) in &mut rules {
-        if rule.role_name.is_empty() {
+        if rule.role_name == OMITTED_ROLE_NAME {
             rule.role_name.clone_from(label);
         }
     }
@@ -1560,6 +1587,14 @@ mod tests {
             error.contains("role_name 'ops root' (the rule's label when role_name is left out)"),
             "{error}"
         );
+        // An explicit blank role_name is refused rather than silently taking the label.
+        let error = Config::parse(&format!(
+            "{portal}[integrations.acme.chained_rules.admin-root]\nvia_role = \"pe\"\nrole_name = \"\"\n"
+        ))
+        .map(|_| ())
+        .map_err(|e| format!("{e:#}"))
+        .unwrap_err();
+        assert!(error.contains("role_name ''"), "{error}");
     }
 
     #[test]
