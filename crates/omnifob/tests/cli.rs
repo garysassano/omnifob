@@ -683,9 +683,9 @@ async fn one_account_is_listed_by_access_with_the_role_each_chained_one_comes_fr
     let server = MockServer::start().await;
     let fob = Fob::new("account").with_server(&server);
     fob.write_config(&format!(
-        "{}[integrations.acme.chained_rules.root]\nvia_role = \"Admin\"\nrole_name = \"root\"\n\
-         [integrations.acme.chained_rules.ro]\nvia_role = \"Admin\"\nrole_name = \"ReadOnly\"\n\
-         [integrations.acme.chained_rules.bg]\nvia_role = \"Admin\"\nrole_name = \"breakglass\"\n",
+        "{}[integrations.acme.chained.root]\nvia_role = \"Admin\"\nrole_name = \"root\"\n\
+         [integrations.acme.chained.ro]\nvia_role = \"Admin\"\nrole_name = \"ReadOnly\"\n\
+         [integrations.acme.chained.bg]\nvia_role = \"Admin\"\nrole_name = \"breakglass\"\n",
         portal_config("acme")
     ));
     fob.sign_in("acme");
@@ -757,7 +757,7 @@ async fn excluded_profiles_are_kept_from_agents_and_a_way_around_is_named() {
     let server = MockServer::start().await;
     let fob = Fob::new("exclude").with_server(&server);
     let base = format!(
-        "{}[integrations.acme.chained_rules.root]\nvia_role = \"Admin\"\n\n\
+        "{}[integrations.acme.chained.root]\nvia_role = \"Admin\"\n\n\
          [integrations.acme.cross_partition.gov-audit]\n\
          via_account_id = \"111111111111\"\nvia_role = \"Admin\"\n\
          role_arn = \"arn:aws-us-gov:iam::222222222222:role/GovAudit\"\n\
@@ -1491,12 +1491,12 @@ async fn config_check_validates_offline_and_sync_dry_run_previews_changes() {
     let fob = Fob::new("dry-run").with_server(&server);
     let initial = format!(
         "{}\n\
-         [integrations.acme.chained_rules.dev_ro]\n\
+         [integrations.acme.chained.dev_ro]\n\
          via_role = \"Admin\"\n\
          role_name = \"ReadOnly\"\n\
          accounts = [\"111111111111\"]\n\
          \n\
-         [integrations.acme.chained_rules.prod_ro]\n\
+         [integrations.acme.chained.prod_ro]\n\
          via_role = \"Admin\"\n\
          role_name = \"ReadOnly\"\n\
          accounts = [\"222222222222\"]\n\
@@ -1535,14 +1535,14 @@ async fn config_check_validates_offline_and_sync_dry_run_previews_changes() {
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(body["integrations"], 2, "{body}");
 
-    // Fold the two `chained_rules` into one, add a new rule, and drop `tok`.
+    // Fold the two `chained` rules into one, add a new rule, and drop `tok`.
     let rewritten = format!(
         "{}\n\
-         [integrations.acme.chained_rules.ro]\n\
+         [integrations.acme.chained.ro]\n\
          via_role = \"Admin\"\n\
          role_name = \"ReadOnly\"\n\
          \n\
-         [integrations.acme.chained_rules.deploy]\n\
+         [integrations.acme.chained.deploy]\n\
          via_role = \"Admin\"\n\
          role_name = \"Deploy\"\n\
          accounts = [\"222222222222\"]\n",
@@ -2122,7 +2122,8 @@ async fn a_ttl_request_leaves_the_cache_alone() {
 [integrations.acme.chained.deploy]
 via_account_id = "111111111111"
 via_role = "Admin"
-role_arn = "arn:aws:iam::333333333333:role/Deploy"
+role_name = "Deploy"
+accounts = ["333333333333"]
 duration = "1h"
 "#,
         portal_config("acme")
@@ -2156,12 +2157,12 @@ duration = "1h"
             .unwrap()
             .to_string()
     };
-    assert_eq!(key(&["creds", "acme/deploy/Deploy"]), "ASIAFULL");
+    assert_eq!(key(&["creds", "acme/333333333333/Deploy"]), "ASIAFULL");
     assert_eq!(
-        key(&["creds", "acme/deploy/Deploy", "--ttl", "15m"]),
+        key(&["creds", "acme/333333333333/Deploy", "--ttl", "15m"]),
         "ASIATTL"
     );
-    assert_eq!(key(&["creds", "acme/deploy/Deploy"]), "ASIAFULL");
+    assert_eq!(key(&["creds", "acme/333333333333/Deploy"]), "ASIAFULL");
     server.verify().await;
 }
 
@@ -2887,16 +2888,15 @@ fn import_brings_in_console_sign_ins_and_skips_what_the_config_would_refuse() {
         "{stdout}"
     );
     // One role name assumed in two accounts from the same hub permission set
-    // folds into a hub-and-spoke rule.
+    // folds into a hub-and-spoke chained rule.
     assert!(
         stdout.contains(
-            "[integrations.acme.chained_rules.\"deploy\"]\nvia_account_id = \"111111111111\"\n\
+            "[integrations.acme.chained.\"deploy\"]\nvia_account_id = \"111111111111\"\n\
              via_role = \"Admin\"\nrole_name = \"Deploy\"\n\
              accounts = [\"222222222222\", \"333333333333\"]\n"
         ),
         "{stdout}"
     );
-    assert!(!stdout.contains("chained.\""), "{stdout}");
 
     let (_, stderr) = fob.ok(&["import", "aws", "--write"]);
     assert!(
@@ -2911,8 +2911,7 @@ fn import_brings_in_console_sign_ins_and_skips_what_the_config_would_refuse() {
     let omnifob_core::Integration::AwsSso(portal) = &config.integrations["acme"] else {
         panic!("{:?}", config.integrations.keys());
     };
-    assert!(portal.chained.is_empty());
-    let rule = &portal.chained_rules["deploy"];
+    let rule = &portal.chained["deploy"];
     assert_eq!(rule.via_account_id.as_deref(), Some("111111111111"));
     assert_eq!(rule.accounts, ["222222222222", "333333333333"]);
     let (_, stderr) = fob.ok(&["import", "aws"]);
@@ -2934,61 +2933,53 @@ fn import_folds_a_role_every_account_has_into_a_rule_once() {
     }
     std::fs::write(fob.aws_config(), &text).unwrap();
     let (_, stderr) = fob.ok(&["import", "aws", "--write"]);
-    assert!(
-        stderr.contains("0 chained role(s), 1 chained rule(s)"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("1 chained role(s)"), "{stderr}");
     let config = omnifob_core::Config::load(&fob.config_file()).unwrap();
     let omnifob_core::Integration::AwsSso(portal) = &config.integrations["acme"] else {
         panic!("{:?}", config.integrations.keys());
     };
     assert_eq!(
-        portal.chained_rules["root"].accounts,
+        portal.chained["root"].accounts,
         ["111111111111", "222222222222"]
     );
-    assert!(portal.chained.is_empty());
 
     // A third account's role is one the rule does not cover yet, so it comes
-    // in as a table; the two the rule gives are not imported again.
+    // in as a new rule for that account; the two already covered are skipped.
     text.push_str(
         "[profile ops-pe]\nsso_session = acme\nsso_account_id = 333333333333\nsso_role_name = pe\n\
          [profile ops-root]\nsource_profile = ops-pe\nrole_arn = arn:aws:iam::333333333333:role/root\n",
     );
     std::fs::write(fob.aws_config(), &text).unwrap();
     let (stdout, stderr) = fob.ok(&["import", "aws"]);
+    assert!(stderr.contains("1 chained role(s) to add"), "{stderr}");
     assert!(
-        stderr.contains("1 chained role(s) and 0 chained rule(s) to add"),
-        "{stderr}"
-    );
-    assert!(
-        stdout.contains("chained.\"root-333333333333\"]")
-            && stdout.contains("arn:aws:iam::333333333333:role/root"),
+        stdout.contains("chained.\"root-2\"]")
+            && stdout.contains("role_name = \"root\"")
+            && stdout.contains("accounts = [\"333333333333\"]"),
         "{stdout}"
     );
 
-    // Importing again adds nothing: the table written for the third account
-    // is not expanded from the rule a second time.
+    // Importing again adds nothing: the new rule written for the third account
+    // is already covered.
     fob.ok(&["import", "aws", "--write"]);
     let (_, stderr) = fob.ok(&["import", "aws"]);
     assert!(stderr.contains("nothing new to import"), "{stderr}");
 
-    // A table labelled like a configured rule gets a label of its own, so
-    // the config still loads.
+    // Another role in the same account comes in under its own label, and the
+    // config still loads.
     text.push_str(
         "[profile root]\nsource_profile = ops-pe\nrole_arn = arn:aws:iam::333333333333:role/admin\n",
     );
     std::fs::write(fob.aws_config(), &text).unwrap();
     let (stdout, _) = fob.ok(&["import", "aws"]);
-    assert!(stdout.contains("chained.\"root-2\"]"), "{stdout}");
+    assert!(stdout.contains("chained.\"admin\"]"), "{stdout}");
     fob.ok(&["import", "aws", "--write"]);
     let config = omnifob_core::Config::load(&fob.config_file()).unwrap();
     let omnifob_core::Integration::AwsSso(portal) = &config.integrations["acme"] else {
         panic!("{:?}", config.integrations.keys());
     };
-    assert_eq!(
-        portal.chained["root-2"].role_arn,
-        "arn:aws:iam::333333333333:role/admin"
-    );
+    assert_eq!(portal.chained["admin"].role_name, "admin");
+    assert_eq!(portal.chained["admin"].accounts, ["333333333333"]);
 }
 
 /// An access key or `aws login` profile named like an integration of
@@ -3109,16 +3100,13 @@ async fn discovery_writes_a_rule_for_a_role_every_account_has() {
     let (fob, server) = synced_portal("discover").await;
     mount_iam(&server).await;
     let (stdout, stderr) = fob.ok(&["discover", "aws", "acme", "--via", "Admin"]);
-    assert!(
-        stderr.contains("found 0 chained role(s) and 1 chained rule(s)"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("found 1 chained role(s)"), "{stderr}");
     assert!(
         stdout.starts_with("# Found by `fob discover aws`"),
         "{stdout}"
     );
     assert!(
-        stdout.contains("[integrations.acme.chained_rules.\"admin-root\"]"),
+        stdout.contains("[integrations.acme.chained.\"admin-root\"]"),
         "{stdout}"
     );
     assert!(!stdout.contains("lambda"), "{stdout}");
@@ -3128,7 +3116,7 @@ async fn discovery_writes_a_rule_for_a_role_every_account_has() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("chained_rules.admin-root lists every account where Admin was searched"),
+        stderr.contains("chained.admin-root lists every account where Admin was searched"),
         "{stderr}"
     );
     // CDK bootstrap roles differ by account, so they stay tables.

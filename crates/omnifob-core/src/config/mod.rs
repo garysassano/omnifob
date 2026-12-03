@@ -632,7 +632,7 @@ mod tests {
         let gcp = parse_error("[integrations.g]\ntype = \"gcp\"\nprojects = []\n");
         assert!(gcp.contains("projects must name"), "{gcp}");
         let chained = parse_error(
-            "[integrations.p]\ntype = \"aws-sso\"\nstart_url = \"https://x.awsapps.com/start\"\nsso_region = \"eu-west-1\"\n[integrations.p.chained.c]\nvia_account_id = \"111111111111\"\nvia_role = \"A\"\nrole_arn = \"arn:aws:iam::222222222222:role/R\"\nexternal_id = \"\"\n",
+            "[integrations.p]\ntype = \"aws-sso\"\nstart_url = \"https://x.awsapps.com/start\"\nsso_region = \"eu-west-1\"\n[integrations.p.chained.c]\nvia_account_id = \"111111111111\"\nvia_role = \"A\"\nrole_name = \"R\"\naccounts = [\"222222222222\"]\nexternal_id = \"\"\n",
         );
         assert!(
             chained.contains("external_id must not be empty"),

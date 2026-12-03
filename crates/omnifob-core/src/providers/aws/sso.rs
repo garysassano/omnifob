@@ -1017,7 +1017,7 @@ pub async fn discover(integration: &str, config: &AwsSsoConfig) -> Result<Vec<Pr
     Ok(profiles)
 }
 
-/// Re-evaluates `chained`, `chained_rules`, and `cross_partition` offline
+/// Re-evaluates `chained` and `cross_partition` offline
 /// against the Identity Center roles in `cached`, without calling AWS.
 pub(crate) fn discover_offline(
     integration: &str,
@@ -1214,32 +1214,16 @@ pub async fn credentials(
     })
 }
 
-/// Adds a profile per configured role, chained and cross-partition, each
-/// `<integration>/<label>/<role name>`. A role whose id a discovered
-/// profile already has gets a suffix on its label, `-chained` or
-/// `-cross-partition`, and a warning that says how to choose another label;
-/// if that id is taken too, discovery fails. The config check refuses
-/// collisions between configured roles, so only Identity Center roles (and
-/// earlier suffixed ids) can take a configured role's id here.
+/// Adds a profile per configured role, chained and cross-partition.
+/// Chained rules expand per matching account (`<integration>/<account>/<role_name>`);
+/// cross-partition roles keep `<integration>/<label>/<role_name>`. A role whose
+/// id a discovered profile already has gets a suffix on its segment (`-chained`
+/// or `-cross-partition`) with a warning; if that id is taken too, discovery fails.
 fn add_configured(
     integration: &str,
     config: &AwsSsoConfig,
     profiles: &mut Vec<Profile>,
 ) -> anyhow::Result<()> {
-    for (label, role) in &config.chained {
-        let target = Target::AwsChained {
-            label: label.clone(),
-            account_id: role.account_id().to_string(),
-        };
-        let profile = configured_profile(
-            integration,
-            ("chained", label, "-chained"),
-            role.role_name(),
-            target,
-            profiles,
-        )?;
-        profiles.push(profile);
-    }
     add_rules(integration, config, profiles)?;
     for (label, role) in &config.cross_partition {
         let target = Target::AwsCrossPartition {
@@ -1258,21 +1242,20 @@ fn add_configured(
     Ok(())
 }
 
-/// Adds a chained profile for every account where a `chained_rules` rule's
+/// Adds a chained profile for every account where a `chained` rule's
 /// `via_role` is an Identity Center role, named like that role with the
-/// rule's `role_name` as the leaf. An account whose `chained` tables already
-/// assume the same role ARN keeps that profile instead. When the id is an
-/// Identity Center role's, the profile takes `-chained` after the account
-/// segment, as a `chained` table's would, and fails when that is taken too.
+/// rule's `role_name` as the leaf (or the 12-digit account ID for spoke
+/// accounts not listed by the portal). When the id is already taken, the
+/// profile takes `-chained` after the account segment, and fails when that is
+/// taken too.
 fn add_rules(
     integration: &str,
     config: &AwsSsoConfig,
     profiles: &mut Vec<Profile>,
 ) -> anyhow::Result<()> {
-    if config.chained_rules.is_empty() {
+    if config.chained.is_empty() {
         return Ok(());
     }
-    let partition = config.partition()?;
     let known_accounts: std::collections::BTreeMap<String, String> = profiles
         .iter()
         .filter_map(|p| match &p.target {
@@ -1283,7 +1266,7 @@ fn add_rules(
             _ => None,
         })
         .collect();
-    for (label, rule) in &config.chained_rules {
+    for (label, rule) in &config.chained {
         let sources: Vec<(String, String)> = match &rule.via_account_id {
             None => profiles
                 .iter()
@@ -1338,10 +1321,6 @@ fn add_rules(
             }
         };
         for (segment, account_id) in sources {
-            let role_arn = rule.role_for(&account_id, partition).role_arn;
-            if config.chained.values().any(|c| c.role_arn == role_arn) {
-                continue;
-            }
             let target = Target::AwsChained {
                 label: label.clone(),
                 account_id: account_id.clone(),
@@ -1360,7 +1339,7 @@ fn add_rules(
                         "the chained rule '{label}' of '{integration}' would give account \
                          {account_id} the profile {} or {}, and both are taken by other profiles; \
                          leave the account out with exclude_accounts in \
-                         [integrations.{integration}.chained_rules.{label}]",
+                         [integrations.{integration}.chained.{label}]",
                         profile.id,
                         suffixed.id
                     );
@@ -1523,10 +1502,8 @@ mod tests {
     #[test]
     fn chained_rules_add_a_profile_per_account() {
         let config = sso_config(
-            "[integrations.acme.chained_rules.root]\nvia_role = \"Admin\"\nrole_name = \"root\"\n\
-             exclude_accounts = [\"444444444444\"]\n\
-             [integrations.acme.chained.prod-root]\nvia_account_id = \"222222222222\"\n\
-             via_role = \"Admin\"\nrole_arn = \"arn:aws:iam::222222222222:role/root\"\n",
+            "[integrations.acme.chained.root]\nvia_role = \"Admin\"\nrole_name = \"root\"\n\
+             exclude_accounts = [\"444444444444\"]\n",
         );
         let mut profiles = vec![
             role("dev", "111111111111"),
@@ -1550,9 +1527,8 @@ mod tests {
         assert_eq!(
             chained,
             [
-                // The account's own table wins over the rule.
-                ("acme/prod-root/root", "prod-root", "222222222222"),
                 ("acme/dev/root", "root", "111111111111"),
+                ("acme/prod/root", "root", "222222222222"),
                 ("acme/stage-chained/root", "root", "333333333333"),
             ]
         );
@@ -1576,7 +1552,7 @@ mod tests {
     #[test]
     fn chained_rules_can_name_their_accounts() {
         let config = sso_config(
-            "[integrations.acme.chained_rules.root]\nvia_role = \"Admin\"\nrole_name = \"root\"\n\
+            "[integrations.acme.chained.root]\nvia_role = \"Admin\"\nrole_name = \"root\"\n\
              accounts = [\"222222222222\"]\n",
         );
         let mut profiles = vec![role("dev", "111111111111"), role("prod", "222222222222")];
@@ -1588,7 +1564,7 @@ mod tests {
     #[test]
     fn hub_and_spoke_chained_rules_expand_from_one_hub_account() {
         let config = sso_config(
-            "[integrations.acme.chained_rules.org-admin]\n\
+            "[integrations.acme.chained.org-admin]\n\
              via_account_id = \"111111111111\"\n\
              via_role = \"Admin\"\n\
              role_name = \"OrganizationAccountAccessRole\"\n\
@@ -1617,56 +1593,6 @@ mod tests {
     }
 
     #[test]
-    fn chained_roles_become_profiles() {
-        let config = match crate::Config::parse(
-            r#"
-            [integrations.acme]
-            type = "aws-sso"
-            start_url = "https://acme.awsapps.com/start"
-            sso_region = "eu-west-1"
-            [integrations.acme.chained.prod]
-            via_account_id = "111111111111"
-            via_role = "Admin"
-            role_arn = "arn:aws:iam::222222222222:role/path/Deploy"
-            [integrations.acme.chained.Shared]
-            via_account_id = "111111111111"
-            via_role = "Admin"
-            role_arn = "arn:aws:iam::333333333333:role/Admin"
-            "#,
-        )
-        .unwrap()
-        .integrations
-        .remove("acme")
-        .unwrap()
-        {
-            crate::Integration::AwsSso(c) => c,
-            _ => unreachable!(),
-        };
-        assert_eq!(config.chained["prod"].account_id(), "222222222222");
-        let mut profiles = vec![role("shared", "111")];
-        add_configured("acme", &config, &mut profiles).unwrap();
-        let ids: Vec<_> = profiles.iter().map(|p| p.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            [
-                "acme/shared/Admin",
-                "acme/shared-chained/Admin",
-                "acme/prod/Deploy"
-            ]
-        );
-
-        // An account named like the suffixed label takes that id too.
-        let mut profiles = vec![role("shared", "111"), role("shared-chained", "444")];
-        let error = add_configured("acme", &config, &mut profiles).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "the chained role 'Shared' of 'acme' would be acme/shared/Admin or \
-             acme/shared-chained/Admin, and both are taken by other profiles; give it another \
-             label in [integrations.acme.chained]"
-        );
-    }
-
-    #[test]
     fn cross_partition_roles_become_profiles() {
         let config = match crate::Config::parse(
             r#"
@@ -1677,7 +1603,8 @@ mod tests {
             [integrations.acme.chained.ops]
             via_account_id = "111111111111"
             via_role = "Admin"
-            role_arn = "arn:aws:iam::222222222222:role/Ops"
+            role_name = "Ops"
+            accounts = ["222222222222"]
             [integrations.acme.cross_partition.gov-audit]
             via_account_id = "111111111111"
             via_role = "AdministratorAccess"
@@ -1704,42 +1631,45 @@ mod tests {
             profiles.iter().map(|p| p.id.clone()).collect()
         };
 
-        let mut profiles = vec![role("dev", "444444444444")];
+        let mut profiles = vec![role("hub", "111111111111"), role("dev", "444444444444")];
         add_configured("acme", &config, &mut profiles).unwrap();
         assert_eq!(
             ids(&profiles),
             [
+                "acme/hub/Admin",
                 "acme/dev/Admin",
-                "acme/ops/Ops",
+                "acme/222222222222/Ops",
                 "acme/prod/Admin",
                 "acme/gov-audit/Audit"
             ]
         );
         assert_eq!(
-            profiles[3].target,
+            profiles[4].target,
             Target::AwsCrossPartition {
                 label: "gov-audit".into(),
                 account_id: "222222222222".into(),
             }
         );
-        assert!(profiles[3].target.is_aws());
-        assert_eq!(profiles[3].target.account_id(), Some("222222222222"));
+        assert!(profiles[4].target.is_aws());
+        assert_eq!(profiles[4].target.account_id(), Some("222222222222"));
 
         // An Identity Center role with the same id keeps it; the
         // cross-partition role is suffixed.
-        let mut profiles = vec![role("prod", "444444444444")];
+        let mut profiles = vec![role("hub", "111111111111"), role("prod", "444444444444")];
         add_configured("acme", &config, &mut profiles).unwrap();
         assert_eq!(
             ids(&profiles),
             [
+                "acme/hub/Admin",
                 "acme/prod/Admin",
-                "acme/ops/Ops",
+                "acme/222222222222/Ops",
                 "acme/prod-cross-partition/Admin",
                 "acme/gov-audit/Audit"
             ]
         );
         // With the suffixed id taken too, discovery says what to change.
         let mut profiles = vec![
+            role("hub", "111111111111"),
             role("prod", "444444444444"),
             role("prod-cross-partition", "5"),
         ];

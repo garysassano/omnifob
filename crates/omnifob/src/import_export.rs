@@ -242,78 +242,39 @@ fn backup_path(path: &std::path::Path) -> std::path::PathBuf {
 /// Leaves out of imported or discovered tables and rules what a configured
 /// portal already has: chained roles with a configured table's label or
 /// role, chained roles one of its rules gives, including the accounts of an
-/// imported rule for the same permission set, role name and path (the rest
-/// of that rule's accounts come in as tables, since the configured rule is
-/// not rewritten). What remains gets labels of its own where theirs is
-/// taken by a configured table or rule, so the config still parses once it
-/// is added.
+/// Leaves in `chained` only accounts and rules not already covered by
+/// `existing`: accounts already given by a configured rule (with the same
+/// source role and destination ARN) are dropped, and remaining rules get
+/// unique labels where theirs is already taken.
 fn keep_new(
     existing: &omnifob_core::config::AwsSsoConfig,
-    chained: &mut std::collections::BTreeMap<String, omnifob_core::config::ChainedRole>,
-    chained_rules: &mut std::collections::BTreeMap<String, omnifob_core::config::ChainedRule>,
+    chained: &mut std::collections::BTreeMap<String, omnifob_core::config::ChainedRule>,
 ) {
-    let Ok(partition) = existing.partition() else {
+    let Ok(partition) = existing.arn_partition() else {
         return;
     };
-    // A rule matching a configured one may name accounts that one does not
-    // cover; it comes in as a table per account, filtered with the rest.
-    let rules = std::mem::take(chained_rules);
-    for (label, rule) in rules {
-        if !existing.chained_rules.values().any(|r| {
-            r.via_account_id == rule.via_account_id
-                && r.via_role == rule.via_role
-                && r.role_name == rule.role_name
-                && r.path == rule.path
-        }) {
-            chained_rules.insert(label, rule);
+    let configured_labels: Vec<String> = existing.chained.keys().map(|l| slug(l)).collect();
+    let incoming = std::mem::take(chained);
+    for (label, mut rule) in incoming {
+        let accounts = std::mem::take(&mut rule.accounts);
+        rule.accounts = accounts
+            .into_iter()
+            .filter(|account| {
+                let role = rule.role_for(account, &partition);
+                !existing.chained.values().any(|ex| {
+                    let generated = ex.role_for(account, &partition);
+                    ex.applies_to(account)
+                        && generated.via_account_id == role.via_account_id
+                        && generated.via_role == role.via_role
+                        && generated.role_arn == role.role_arn
+                })
+            })
+            .collect();
+        if rule.accounts.is_empty() {
             continue;
         }
-        for account in &rule.accounts {
-            chained.insert(
-                format!("{label}-{account}"),
-                rule.role_for(account, partition),
-            );
-        }
-    }
-    // Labels become lowercase in ids, so `Prod` there is `prod` here.
-    let tables: Vec<String> = existing.chained.keys().map(|l| slug(l)).collect();
-    chained.retain(|label, role| {
-        let target = role.account_id();
-        let given_by_rule = existing.chained_rules.values().any(|rule| {
-            let generated = rule.role_for(target, partition);
-            rule.applies_to(target)
-                && generated.via_account_id == role.via_account_id
-                && generated.via_role == role.via_role
-                && generated.role_arn == role.role_arn
-        });
-        let configured = existing.chained.values().any(|c| {
-            c.via_account_id == role.via_account_id
-                && c.via_role == role.via_role
-                && c.role_arn == role.role_arn
-        });
-        !given_by_rule && !configured && !tables.contains(&slug(label))
-    });
-    let configured: Vec<String> = existing
-        .chained
-        .keys()
-        .chain(existing.chained_rules.keys())
-        .map(|l| slug(l))
-        .collect();
-    for (label, role) in std::mem::take(chained) {
-        let taken = |l: &str| {
-            configured.contains(&slug(l))
-                || chained.contains_key(l)
-                || chained_rules.contains_key(l)
-        };
-        chained.insert(unique_label(&label, taken), role);
-    }
-    for (label, rule) in std::mem::take(chained_rules) {
-        let taken = |l: &str| {
-            configured.contains(&slug(l))
-                || chained.contains_key(l)
-                || chained_rules.contains_key(l)
-        };
-        chained_rules.insert(unique_label(&label, taken), rule);
+        let taken = |l: &str| configured_labels.contains(&slug(l)) || chained.contains_key(l);
+        chained.insert(unique_label(&label, taken), rule);
     }
 }
 
@@ -494,7 +455,7 @@ async fn discover_sso(
     options: omnifob_core::providers::aws::discover::Options,
     output: DiscoverOutput,
 ) -> anyhow::Result<()> {
-    use omnifob_core::import::{chained_rules_toml, chained_toml, fold_chained};
+    use omnifob_core::import::{chained_toml, fold_chained};
     use omnifob_core::providers::aws::discover::{Origin, Source, discover_from};
     let agent_limits = crate::agent::active() && app.config.agent.restricts();
     let all_sources = app
@@ -557,19 +518,14 @@ async fn discover_sso(
     let writable = report_discovery(integration, &discovery, hidden);
     let mut chained = std::collections::BTreeMap::new();
     for found in &writable {
-        // Already a table, under any label.
-        if config
-            .chained
-            .values()
-            .any(|c| c.role_arn == found.role.role_arn)
-        {
+        if configured(config, &found.role) {
             continue;
         }
         note_found(found);
         chained.insert(found.label.clone(), found.role.clone());
     }
-    let (mut chained, mut rules) = fold_chained(chained);
-    keep_new(config, &mut chained, &mut rules);
+    let mut rules = fold_chained(chained);
+    keep_new(config, &mut rules);
     // A rule found in every account its permission set was searched in
     // could cover accounts added later too, which only the user can judge.
     for (label, rule) in &rules {
@@ -586,6 +542,7 @@ async fn discover_sso(
             .iter()
             .any(|s| s.source.via_role == rule.via_role);
         if !skipped
+            && searched.len() > 1
             && rule
                 .accounts
                 .iter()
@@ -593,25 +550,20 @@ async fn discover_sso(
                 .eq(searched.iter().copied())
         {
             eprintln!(
-                "fob: chained_rules.{label} lists every account where {} was searched; remove \
+                "fob: chained.{label} lists every account where {} was searched; remove \
                  `accounts` to cover accounts added later as well",
                 rule.via_role
             );
         }
     }
-    if chained.is_empty() && rules.is_empty() {
+    if rules.is_empty() {
         eprintln!("fob: nothing new found");
         return Ok(());
     }
     let mut toml = found_header(&writable);
-    let mut found = chained_toml(integration, &chained);
-    found.push_str(&chained_rules_toml(integration, &rules));
+    let found = chained_toml(integration, &rules);
     toml.push_str(found.trim_start());
-    eprintln!(
-        "fob: found {} chained role(s) and {} chained rule(s)",
-        chained.len(),
-        rules.len()
-    );
+    eprintln!("fob: found {} chained role(s)", rules.len());
     print_or_write(integration, &toml, output)
 }
 
@@ -749,23 +701,21 @@ fn not_signed_in(integration: &str) -> anyhow::Error {
     .into()
 }
 
-/// Whether the config already gives `role`, as a chained table or through
-/// a rule.
+/// Whether the config already covers `role` through a `chained` rule.
 fn configured(
     config: &omnifob_core::config::AwsSsoConfig,
     role: &omnifob_core::config::ChainedRole,
 ) -> bool {
     let target = role.account_id();
-    let by_rule = config.partition().is_ok_and(|partition| {
-        config.chained_rules.values().any(|rule| {
-            let generated = rule.role_for(target, partition);
+    config.arn_partition().is_ok_and(|partition| {
+        config.chained.values().any(|rule| {
+            let generated = rule.role_for(target, &partition);
             rule.applies_to(target)
                 && generated.via_account_id == role.via_account_id
                 && generated.via_role == role.via_role
                 && generated.role_arn == role.role_arn
         })
-    });
-    by_rule || config.chained.values().any(|c| c.role_arn == role.role_arn)
+    })
 }
 
 /// What `fob discover aws --json` prints: each role found with what it
@@ -841,8 +791,8 @@ pub(crate) fn import_aws(
     write: bool,
 ) -> anyhow::Result<()> {
     use omnifob_core::import::{
-        aws_iam_user_toml, aws_import, aws_login_toml, aws_portal_toml, chained_rules_toml,
-        chained_toml, iam_roles_toml, normalize_start_url,
+        aws_iam_user_toml, aws_import, aws_login_toml, aws_portal_toml, chained_toml,
+        iam_roles_toml, normalize_start_url,
     };
     let file = aws_config_file(file)?;
     let text =
@@ -882,37 +832,34 @@ pub(crate) fn import_aws(
     }
     for mut portal in import.portals {
         if let Some((name, existing)) = configured.get(&portal.start_url) {
-            keep_new(existing, &mut portal.chained, &mut portal.chained_rules);
-            if portal.chained.is_empty() && portal.chained_rules.is_empty() {
+            keep_new(existing, &mut portal.chained);
+            if portal.chained.is_empty() {
                 eprintln!(
                     "fob: {} is already configured as '{name}'",
                     portal.start_url
                 );
             } else {
                 eprintln!(
-                    "fob: {} is configured as '{name}'; {} chained role(s) and {} chained rule(s) to add",
+                    "fob: {} is configured as '{name}'; {} chained role(s) to add",
                     portal.start_url,
                     portal.chained.len(),
-                    portal.chained_rules.len()
                 );
-                new_chained += portal.chained.len() + portal.chained_rules.len();
-                let mut toml = chained_toml(name, &portal.chained);
-                toml.push_str(&chained_rules_toml(name, &portal.chained_rules));
+                new_chained += portal.chained.len();
+                let toml = chained_toml(name, &portal.chained);
                 sections.push(toml.trim_start().to_string());
             }
             continue;
         }
         unique(&mut portal.name);
         eprintln!(
-            "fob: {} as '{}': {} profile(s), {} chained role(s), {} chained rule(s)",
+            "fob: {} as '{}': {} profile(s), {} chained role(s)",
             portal.start_url,
             portal.name,
             portal.profiles,
             portal.chained.len(),
-            portal.chained_rules.len()
         );
         new_portals += 1;
-        new_chained += portal.chained.len() + portal.chained_rules.len();
+        new_chained += portal.chained.len();
         sections.push(aws_portal_toml(&portal));
     }
     for mut user in import.iam_users {

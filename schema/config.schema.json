@@ -307,55 +307,9 @@
         }
       ]
     },
-    "ChainedRole": {
-      "additionalProperties": false,
-      "description": "A role assumed with the credentials of an Identity Center role.",
-      "properties": {
-        "duration": {
-          "description": "Session length, 15 minutes to 1 hour (AWS caps role-chaining sessions\nat one hour); defaults to one hour.",
-          "type": "string"
-        },
-        "external_id": {
-          "type": "string"
-        },
-        "mfa_serial": {
-          "description": "MFA device the role's trust policy requires (`mfa_serial` in\n`~/.aws/config`); a code is asked for each new session.",
-          "type": "string"
-        },
-        "region": {
-          "description": "Region exported for this role; defaults to the integration's.",
-          "type": "string"
-        },
-        "role_arn": {
-          "type": "string"
-        },
-        "session_name": {
-          "description": "`RoleSessionName`; defaults to \"omnifob\", or \"omnifob-agent\" for\nsessions a coding agent starts.",
-          "type": "string"
-        },
-        "source_identity": {
-          "description": "`SourceIdentity` set on the assumed session, for trust policies that\nrequire `sts:SetSourceIdentity`.",
-          "type": "string"
-        },
-        "via_account_id": {
-          "description": "Account of the Identity Center role to start from.",
-          "type": "string"
-        },
-        "via_role": {
-          "description": "Name of the Identity Center role (permission set) to start from.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "via_account_id",
-        "via_role",
-        "role_arn"
-      ],
-      "type": "object"
-    },
     "ChainedRule": {
       "additionalProperties": false,
-      "description": "One role name chained from a permission set in every account that has\nit (`[integrations.<name>.chained_rules.<label>]`): discovery adds a\nchained profile for each account where Identity Center lists `via_role`,\nassuming `arn:<partition>:iam::<account>:role<path><role_name>` there.\nProfiles are named like the account's Identity Center roles, with\n`role_name` as the leaf.",
+      "description": "A role assumed from a permission set (`[integrations.<name>.chained.<label>]`):\ndiscovery adds a chained profile for each matching account, assuming\n`arn:<partition>:iam::<account>:role<path><role_name>` there. Profiles are\nnamed `<integration>/<account>/<role_name>` (next to that account's\nIdentity Center roles, or using the 12-digit account ID for accounts outside\nIdentity Center).",
       "properties": {
         "accounts": {
           "description": "Only these accounts (12-digit IDs); every account with `via_role`\nwhen empty.",
@@ -747,18 +701,10 @@
             },
             "chained": {
               "additionalProperties": {
-                "$ref": "#/definitions/ChainedRole"
-              },
-              "default": {},
-              "description": "Roles reached by assuming them from one of this portal's roles\n(`role_arn` + `source_profile` in `~/.aws/config`), keyed by a label\nthat becomes the middle of the profile id.",
-              "type": "object"
-            },
-            "chained_rules": {
-              "additionalProperties": {
                 "$ref": "#/definitions/ChainedRule"
               },
               "default": {},
-              "description": "Roles chained the same way in every account where Identity Center\ngives a permission set: one rule stands for a `chained` table per\naccount, and covers accounts added later. Keyed by a label of the\nrule's own, which is also the role name when `role_name` is left out;\nprofile ids take the account's segment and the role name.",
+              "description": "Roles assumed from one of this portal's Identity Center roles\n(`role_arn` + `source_profile` in `~/.aws/config`): one rule adds a\nchained profile per matching account, named\n`<integration>/<account>/<role_name>` (or `<account_id>` for accounts\noutside Identity Center). Keyed by a label of the rule's own, which is\nalso the role name when `role_name` is left out.",
               "type": "object"
             },
             "console_duration": {

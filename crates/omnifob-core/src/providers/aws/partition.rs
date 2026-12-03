@@ -219,6 +219,18 @@ pub fn check_region_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The ARN partition name (`aws`, `aws-cn`, `aws-us-gov`, `aws-eusc`,
+/// `aws-iso`, `aws-iso-b`, `aws-iso-e`, `aws-iso-f`) that `region` belongs to.
+/// Unlike [`Partition::of_region`], this also covers isolated partitions so
+/// chained role ARNs can be constructed in any AWS partition.
+pub fn arn_partition_of_region(region: &str) -> anyhow::Result<String> {
+    check_region_name(region)?;
+    if let Some(isolated) = isolated_partition(region) {
+        return Ok(isolated);
+    }
+    Ok(Partition::of_region(region)?.arn_name().to_string())
+}
+
 /// The isolated partition a Region is in, if any: `us-iso-east-1` is in
 /// `aws-iso`, `us-isob-east-1` in `aws-iso-b`, `eu-isoe-west-1` in
 /// `aws-iso-e`, `us-isof-south-1` in `aws-iso-f`.
@@ -248,6 +260,23 @@ mod tests {
         ] {
             assert_eq!(Partition::of_region(region).unwrap(), partition, "{region}");
             assert!(partition.contains(region), "{region}");
+            assert_eq!(
+                arn_partition_of_region(region).unwrap(),
+                partition.arn_name(),
+                "{region}"
+            );
+        }
+        for (region, expected) in [
+            ("us-iso-east-1", "aws-iso"),
+            ("us-isob-east-1", "aws-iso-b"),
+            ("eu-isoe-west-1", "aws-iso-e"),
+            ("us-isof-south-1", "aws-iso-f"),
+        ] {
+            assert_eq!(
+                arn_partition_of_region(region).unwrap(),
+                expected,
+                "{region}"
+            );
         }
         assert!(!Partition::Aws.contains("us-gov-west-1"));
         assert!(!Partition::UsGov.contains("us-isob-east-1"));
