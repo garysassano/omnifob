@@ -69,10 +69,10 @@ fn configured(key: &str, browser: &Browser) -> String {
     }
 }
 
-/// Where a page opened in the system's default browser: "in Firefox (the
-/// default browser)".
+/// Where a page opened in the system's default browser: "in Firefox (default
+/// browser)".
 fn default(kind: BrowserType) -> String {
-    format!("in {} (the default browser)", kind.name())
+    format!("in {} (default browser)", kind.name())
 }
 
 /// Opens an AWS console in the system's default browser, kept apart from
@@ -225,7 +225,7 @@ mod tests {
         );
         assert_eq!(
             default(BrowserType::Firefox),
-            "in Firefox (the default browser)"
+            "in Firefox (default browser)"
         );
     }
 
