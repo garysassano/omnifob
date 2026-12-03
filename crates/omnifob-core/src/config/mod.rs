@@ -134,12 +134,6 @@ enum RawIntegration {
     Gcp(GcpConfig),
     Azure(AzureConfig),
     Cloudflare(CloudflareConfig),
-    /// The types before 0.20.0, refused with what they became; their keys
-    /// are not read.
-    #[cfg_attr(test, schemars(skip))]
-    CloudflareToken(#[allow(dead_code)] serde::de::IgnoredAny),
-    #[cfg_attr(test, schemars(skip))]
-    CloudflareOauth(#[allow(dead_code)] serde::de::IgnoredAny),
     Token(TokenConfig),
     Command(CommandConfig),
     #[serde(rename = "github")]
@@ -199,18 +193,6 @@ impl TryFrom<RawIntegration> for Integration {
                 }
                 c.validate()?;
                 Integration::Cloudflare(c)
-            }
-            RawIntegration::CloudflareToken(_) => {
-                return Err(
-                    "type = \"cloudflare-token\" is now type = \"cloudflare\" with \
-                     sign_in = \"token\""
-                        .to_string(),
-                );
-            }
-            RawIntegration::CloudflareOauth(_) => {
-                return Err("type = \"cloudflare-oauth\" is now type = \"cloudflare\" \
-                     (sign_in = \"oauth\" is the default)"
-                    .to_string());
             }
         })
     }

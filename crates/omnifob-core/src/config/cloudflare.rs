@@ -334,15 +334,6 @@ mod tests {
             error("[integrations.c]\ntype = \"cloudflare\"\nclient_id = \"x\"\ntoken_type = \"account\"\n")
                 .contains("token_type only applies to sign_in = \"token\"")
         );
-        // The types before 0.20.0 say what they became.
-        assert!(
-            error("[integrations.c]\ntype = \"cloudflare-token\"\naccount_id = \"a\"\n")
-                .contains("is now type = \"cloudflare\" with sign_in = \"token\"")
-        );
-        assert!(
-            error("[integrations.c]\ntype = \"cloudflare-oauth\"\nclient_id = \"x\"\n")
-                .contains("is now type = \"cloudflare\" (sign_in = \"oauth\" is the default)")
-        );
     }
 
     #[test]

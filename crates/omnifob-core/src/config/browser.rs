@@ -1321,7 +1321,7 @@ mod tests {
             let text = format!("[browsers.work]\n{body}\n{integration}");
             assert_eq!(error(&text), format!("browser 'work': {message}"), "{body}");
         }
-        // A browser without a type, as before 0.12, says what is missing.
+        // A browser without a type says what is missing.
         let old = format!("[browsers.work]\ncommand = [\"firefox\", \"{{url}}\"]\n{integration}");
         assert!(format!("{:#}", Config::parse(&old).unwrap_err()).contains("missing field `type`"));
         assert!(
