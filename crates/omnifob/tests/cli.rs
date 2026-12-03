@@ -1525,6 +1525,15 @@ async fn config_check_validates_offline_and_sync_dry_run_previews_changes() {
     let (stdout, _) = fob.ok(&["config", "check"]);
     assert!(stdout.contains("ok   "), "{stdout}");
     assert!(stdout.contains("2 integrations"), "{stdout}");
+    // The config has no `#:schema` line, so the text output suggests one;
+    // the JSON stays as it was.
+    assert!(
+        stdout.contains(&format!(
+            "hint no `#:schema` line: add `{}`",
+            omnifob_core::config::SCHEMA_LINE
+        )),
+        "{stdout}"
+    );
     let (stdout, _) = fob.ok(&["config", "check", "--json"]);
     let body: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(body["ok"], true, "{body}");

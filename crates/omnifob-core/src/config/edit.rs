@@ -272,9 +272,34 @@ fn keep_layout(old: &toml_edit::Item, new: &mut toml_edit::Item) {
 }
 
 /// The first line of a config file `fob add` creates: editors and taplo
-/// then complete and check its keys.
-pub const SCHEMA_LINE: &str =
-    "#:schema https://raw.githubusercontent.com/garysassano/omnifob/main/schema/config.schema.json";
+/// then complete and check its keys against the schema of this release, so
+/// they agree with the fob that reads the file.
+pub const SCHEMA_LINE: &str = concat!(
+    "#:schema https://raw.githubusercontent.com/garysassano/omnifob/v",
+    env!("CARGO_PKG_VERSION"),
+    "/schema/config.schema.json"
+);
+
+/// A note for `fob config check` about the config's `#:schema` line, when it
+/// has none or names another release's schema; `None` when it is as
+/// [`SCHEMA_LINE`] would write it, or names a schema of its own.
+pub fn schema_line_hint(text: &str) -> Option<String> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("#:schema"));
+    match line {
+        None => Some(format!(
+            "no `#:schema` line: add `{SCHEMA_LINE}` at the top for completion and checks in \
+             editors and taplo"
+        )),
+        Some(line) if line != SCHEMA_LINE && line.contains("/omnifob/") => Some(format!(
+            "the `#:schema` line names another release's schema than this fob's; for keys that \
+             match it, use `{SCHEMA_LINE}`"
+        )),
+        Some(_) => None,
+    }
+}
 
 /// A value `fob add` writes for a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -668,6 +693,29 @@ color = "red"
         assert!(
             err.contains("nothing was written") && err.contains("not an AWS Region name"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn the_schema_line_names_this_release() {
+        assert!(SCHEMA_LINE.contains(&format!("/omnifob/v{}/", env!("CARGO_PKG_VERSION"))));
+        let body = "[integrations.a]\ntype = \"gcp\"\n";
+        assert_eq!(schema_line_hint(&format!("{SCHEMA_LINE}\n{body}")), None);
+        assert!(
+            schema_line_hint(body)
+                .unwrap()
+                .starts_with("no `#:schema` line")
+        );
+        let main = "#:schema https://raw.githubusercontent.com/garysassano/omnifob/main/schema/config.schema.json";
+        assert!(
+            schema_line_hint(&format!("{main}\n{body}"))
+                .unwrap()
+                .contains("another release's schema")
+        );
+        // A schema of the user's own is left alone.
+        assert_eq!(
+            schema_line_hint(&format!("#:schema ./mine.json\n{body}")),
+            None
         );
     }
 }

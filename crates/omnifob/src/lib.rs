@@ -440,6 +440,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         "integrations"
                     };
                     println!("ok   {} ({count} {noun})", config_file.display());
+                    if let Some(hint) = std::fs::read_to_string(&config_file)
+                        .ok()
+                        .and_then(|text| omnifob_core::config::schema_line_hint(&text))
+                    {
+                        println!("hint {hint}");
+                    }
                 }
                 Ok(ExitCode::SUCCESS)
             }
