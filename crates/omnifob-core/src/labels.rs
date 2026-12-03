@@ -119,24 +119,28 @@ fn words(text: &str) -> Vec<String> {
     words
 }
 
-/// The environment a profile's id names, when it names exactly one: words
-/// such as `prod`, `prd`, `staging`, `uat` or `dev` in any segment.
+/// The environment a profile's id names: words such as `prod`, `prd`,
+/// `staging`, `uat` or `dev` in any segment. When it names several, `prod`
+/// wins if it is one of them (an account such as `shop-sandbox-prd` is a
+/// production account, and calling it anything else would be the unsafe
+/// mistake); otherwise there is no guess rather than a wrong one.
 fn guess_env(id: &str) -> Option<&'static str> {
     let mut found: Option<&'static str> = None;
+    let mut several = false;
     for word in words(id) {
         let env = match word.as_str() {
-            "prod" | "prd" | "production" => "prod",
+            "prod" | "prd" | "production" => return Some("prod"),
             "staging" | "stage" | "stg" | "preprod" => "staging",
             "test" | "tst" | "qa" | "uat" => "test",
             "dev" | "development" | "sandbox" => "dev",
             _ => continue,
         };
         match found {
-            Some(other) if other != env => return None,
+            Some(other) if other != env => several = true,
             _ => found = Some(env),
         }
     }
-    found
+    if several { None } else { found }
 }
 
 /// The access a role's or template's name suggests, the highest when it
@@ -226,8 +230,16 @@ mod tests {
         assert_eq!(guess_env("mine/test/AdministratorAccess"), Some("test"));
         assert_eq!(guess_env("acme/StagingEu/Deploy"), Some("staging"));
         assert_eq!(guess_env("cf/personal/workers"), None);
-        // Two environments: no guess rather than a wrong one.
-        assert_eq!(guess_env("acme/dev-to-prod/Admin"), None);
+        // Several environments, one of them prod: prod, from any segment
+        // and in any order, so a role's words never lower a prod account.
+        assert_eq!(guess_env("acme/dev-to-prod/Admin"), Some("prod"));
+        assert_eq!(guess_env("acme/shop-sandbox-prd/Admin"), Some("prod"));
+        assert_eq!(guess_env("acme/shop-test-prd/Admin"), Some("prod"));
+        assert_eq!(guess_env("acme/prod-app/dev-operator"), Some("prod"));
+        assert_eq!(guess_env("acme/dev-test-prd/Admin"), Some("prod"));
+        // Several without prod: no guess rather than a wrong one.
+        assert_eq!(guess_env("acme/sandbox-test/Admin"), None);
+        assert_eq!(guess_env("acme/dev/StagingDeploy"), None);
         // Words, not substrings.
         assert_eq!(guess_env("acme/product/Admin"), None);
     }

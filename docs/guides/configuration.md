@@ -440,7 +440,7 @@ account = "prod"                # optional: profile id okta/prod/okta-aws-cli
 
 ## Environments and access levels
 
-`fob list` shows each profile's environment and access level, in red for production, so you and your agents can tell a production admin role from a development read-only one. fob guesses them from the words of the id (`prd`, `staging`, `uat`, `dev`; `AdministratorAccess`, `PowerUserAccess`, `ReadOnly`, `Contributor`, `Reader`, and `root` when no other word says otherwise) and reads a Cloudflare template's permissions; a `?` marks a guess. `[[labels]]` states them, the first entry that matches and sets a label winning (`*` matches within one segment of the id):
+`fob list` shows each profile's environment and access level, in red for production, so you and your agents can tell a production admin role from a development read-only one. fob guesses them from the words of the id (`prd`, `staging`, `uat`, `dev`; `AdministratorAccess`, `PowerUserAccess`, `ReadOnly`, `Contributor`, `Reader`, and `root` when no other word says otherwise) and reads a Cloudflare template's permissions; a `?` marks a guess. An id with several environment words is guessed `prod` when one of them says so (`shop-sandbox-prd`), and gets no guess otherwise. `[[labels]]` states them, the first entry that matches and sets a label winning (`*` matches within one segment of the id):
 
 ```toml
 [[labels]]
