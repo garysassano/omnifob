@@ -10,7 +10,7 @@ use crate::Profile;
 
 mod system;
 
-pub use system::{DefaultConsole, default_console};
+pub use system::{DefaultConsole, default_browser, default_console};
 
 /// A browser, or one profile of a browser, that integrations open their
 /// sign-ins and consoles in, so that each integration's sessions stay where

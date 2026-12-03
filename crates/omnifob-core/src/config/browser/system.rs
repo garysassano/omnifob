@@ -48,6 +48,25 @@ pub fn default_console() -> DefaultConsole {
     console_for(kind, || has_granted_containers(kind))
 }
 
+/// The browser the system's opener shows a web page in, when fob can tell,
+/// so that `fob login` and `fob console` can say where a page opened. On
+/// Linux, a `$BROWSER` naming a browser decides instead of the desktop's
+/// default. On WSL, `xdg-open` (1.2 and later), `wslview` and fob's own
+/// PowerShell fallback all hand the page to Windows, unless a Linux desktop
+/// runs (`$XDG_CURRENT_DESKTOP`), whose own default then applies.
+pub fn default_browser() -> Option<BrowserType> {
+    if crate::platform::is_wsl() {
+        if std::env::var_os("XDG_CURRENT_DESKTOP").is_some_and(|d| !d.is_empty()) {
+            return None;
+        }
+    } else if cfg!(target_os = "linux")
+        && std::env::var("BROWSER").is_ok_and(|b| chooses_browser(&b))
+    {
+        return None;
+    }
+    detect()
+}
+
 /// Whether `$BROWSER` (a `:`-separated list of commands) chooses a browser,
 /// rather than naming an opener that asks the system for its default, as
 /// `BROWSER=xdg-open` or `wslview` does.

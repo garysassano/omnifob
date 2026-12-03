@@ -3,46 +3,96 @@
 use std::process::{Command, Stdio};
 
 use anyhow::Context;
-use omnifob_core::config::{DefaultConsole, check_web_url, default_console};
+use omnifob_core::config::{
+    Browser, BrowserType, DefaultConsole, check_web_url, default_browser, default_console,
+};
 use omnifob_core::{Config, Profile};
 
 /// Opens `url` in the browser that integration `name` names in `[browsers]`,
-/// or in the system's default browser.
-pub(crate) fn open(config: &Config, name: &str, url: &str) -> anyhow::Result<()> {
+/// or in the system's default browser. Returns where it opened, for the
+/// line that says so (see [`configured`] and [`default`]), or `None` when
+/// fob cannot tell which browser the system's opener picked.
+pub(crate) fn open(config: &Config, name: &str, url: &str) -> anyhow::Result<Option<String>> {
     check_web_url(url)?;
-    match config.browser_for(name)? {
-        Some(browser) => run(browser.command_for(url)?),
-        None => open_default(url),
+    match configured_browser(config, name)? {
+        Some((key, browser)) => {
+            run(browser.command_for(url)?)?;
+            Ok(Some(configured(key, browser)))
+        }
+        None => {
+            open_default(url)?;
+            Ok(default_browser().map(default))
+        }
     }
 }
 
 /// Opens `url`, the console of `profile`, in its integration's browser,
 /// isolated from other profiles' consoles as that browser's `isolate` says,
-/// or in the system's default browser, isolated where fob can.
-pub(crate) fn open_console(config: &Config, profile: &Profile, url: &str) -> anyhow::Result<()> {
+/// or in the system's default browser, isolated where fob can. Returns
+/// where it opened, as [`open`] does.
+pub(crate) fn open_console(
+    config: &Config,
+    profile: &Profile,
+    url: &str,
+) -> anyhow::Result<Option<String>> {
     check_web_url(url)?;
     if !omnifob_core::providers::console_signs_in(config, profile) {
         return open(config, &profile.integration, url);
     }
-    match config.browser_for(&profile.integration)? {
-        Some(browser) => run(browser.console_command_for(url, profile)?),
+    match configured_browser(config, &profile.integration)? {
+        Some((key, browser)) => {
+            run(browser.console_command_for(url, profile)?)?;
+            Ok(Some(configured(key, browser)))
+        }
         None => open_default_console(profile, url),
     }
 }
 
+/// The browser integration `name` names, with its key in `[browsers]`.
+fn configured_browser<'a>(
+    config: &'a Config,
+    name: &str,
+) -> anyhow::Result<Option<(&'a str, &'a Browser)>> {
+    let Some(browser) = config.browser_for(name)? else {
+        return Ok(None);
+    };
+    let key = config.integration(name)?.browser().unwrap_or_default();
+    Ok(Some((key, browser)))
+}
+
+/// Where a page opened in browser `key` from `[browsers]`: "in Google Chrome
+/// (browser 'work')", or "with browser 'work'" for a `command` one.
+fn configured(key: &str, browser: &Browser) -> String {
+    match browser.kind {
+        BrowserType::Command => format!("with browser '{key}'"),
+        kind => format!("in {} (browser '{key}')", kind.name()),
+    }
+}
+
+/// Where a page opened in the system's default browser: "in Firefox, the
+/// default browser".
+fn default(kind: BrowserType) -> String {
+    format!("in {}, the default browser", kind.name())
+}
+
 /// Opens an AWS console in the system's default browser, kept apart from
 /// other profiles' consoles when fob recognises the browser and can, and
-/// through the opener otherwise, with a hint when one would help.
-fn open_default_console(profile: &Profile, url: &str) -> anyhow::Result<()> {
+/// through the opener otherwise, with a hint when one would help. Returns
+/// where it opened, as [`open`] does.
+fn open_default_console(profile: &Profile, url: &str) -> anyhow::Result<Option<String>> {
     match default_console() {
         DefaultConsole::Apart(browser) => match browser.console_command_for(url, profile) {
-            Ok(command) => return run(command),
+            Ok(command) => {
+                run(command)?;
+                return Ok(Some(default(browser.kind)));
+            }
             Err(e) => tracing::debug!("{e:#}; opening the console through the opener"),
         },
         DefaultConsole::Shared { hint: Some(hint) } => eprintln!("fob: {hint}"),
         DefaultConsole::Shared { hint: None } => {}
     }
-    open_default(url)
+    open_default(url)?;
+    Ok(default_browser().map(default))
 }
 
 /// Opens `url` in the system's default browser without waiting for it. On
@@ -158,6 +208,25 @@ mod tests {
         ] {
             assert_eq!(decoded_url(url), url);
         }
+    }
+
+    #[test]
+    fn says_which_browser_a_page_opened_in() {
+        let browser = |kind: &str| -> Browser {
+            serde_json::from_value(serde_json::json!({ "type": kind })).unwrap()
+        };
+        assert_eq!(
+            configured("work", &browser("chrome")),
+            "in Google Chrome (browser 'work')"
+        );
+        assert_eq!(
+            configured("flatpak", &browser("command")),
+            "with browser 'flatpak'"
+        );
+        assert_eq!(
+            default(BrowserType::Firefox),
+            "in Firefox, the default browser"
+        );
     }
 
     #[test]
