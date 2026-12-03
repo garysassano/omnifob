@@ -580,9 +580,13 @@ impl App {
         let mut opened = false;
         match mode {
             LinkMode::Open => match crate::browser::open(&self.config, name, url) {
-                Ok(()) => {
+                Ok(place) => {
                     opened = true;
-                    eprintln!("     {}", hint(&format!("opened {short}")));
+                    let line = match place {
+                        Some(place) => format!("opened {short} {place}"),
+                        None => format!("opened {short}"),
+                    };
+                    eprintln!("     {}", hint(&line));
                     // Agents and scripts read the URL from the output.
                     if !interactive() {
                         eprintln!("     {url}");

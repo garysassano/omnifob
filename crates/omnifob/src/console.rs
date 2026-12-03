@@ -61,9 +61,14 @@ impl App {
                 );
             }
             Action::Open => {
-                crate::browser::open_console(&self.config, &profile, &url)
+                let place = crate::browser::open_console(&self.config, &profile, &url)
                     .context("opening the browser; use --print or --copy to get the URL")?;
-                eprintln!("fob: opened the console for {}", profile.id);
+                match place {
+                    Some(place) => {
+                        eprintln!("fob: opened the console for {} {place}", profile.id);
+                    }
+                    None => eprintln!("fob: opened the console for {}", profile.id),
+                }
             }
         }
         // Only once the URL reached the user: a browser that did not start
