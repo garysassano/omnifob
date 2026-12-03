@@ -24,18 +24,14 @@ pub struct AwsSsoConfig {
     /// "omnifob-agent" when `[agent] mark = true`.
     #[serde(default)]
     pub session_name: Option<String>,
-    /// Roles reached by assuming them from one of this portal's roles
-    /// (`role_arn` + `source_profile` in `~/.aws/config`), keyed by a label
-    /// that becomes the middle of the profile id.
-    #[serde(default)]
-    pub chained: BTreeMap<String, ChainedRole>,
-    /// Roles chained the same way in every account where Identity Center
-    /// gives a permission set: one rule stands for a `chained` table per
-    /// account, and covers accounts added later. Keyed by a label of the
-    /// rule's own, which is also the role name when `role_name` is left out;
-    /// profile ids take the account's segment and the role name.
+    /// Roles assumed from one of this portal's Identity Center roles
+    /// (`role_arn` + `source_profile` in `~/.aws/config`): one rule adds a
+    /// chained profile per matching account, named
+    /// `<integration>/<account>/<role_name>` (or `<account_id>` for accounts
+    /// outside Identity Center). Keyed by a label of the rule's own, which is
+    /// also the role name when `role_name` is left out.
     #[serde(default, deserialize_with = "rules_named_by_label")]
-    pub chained_rules: BTreeMap<String, ChainedRule>,
+    pub chained: BTreeMap<String, ChainedRule>,
     /// Roles in another AWS partition, reached with a web identity token
     /// that one of this portal's roles requests, keyed by a label that
     /// becomes the middle of the profile id.
@@ -66,21 +62,9 @@ impl AwsSsoConfig {
         if let Some(name) = &self.session_name {
             check_session_name(name)?;
         }
-        for (label, role) in &self.chained {
-            if let Some(region) = &role.region {
-                check_region(&format!("chained.{label}.region"), region)?;
-            }
-            role.validate(&self.sso_region)
-                .map_err(|e| format!("chained.{label}: {e}"))?;
-        }
-        for (label, rule) in &self.chained_rules {
-            if self.chained.contains_key(label) {
-                return Err(format!(
-                    "chained.{label} and chained_rules.{label} share a label; rename one of them"
-                ));
-            }
+        for (label, rule) in &self.chained {
             rule.validate(&self.sso_region)
-                .map_err(|e| format!("chained_rules.{label}: {e}"))?;
+                .map_err(|e| format!("chained.{label}: {e}"))?;
         }
         for (label, role) in &self.cross_partition {
             role.validate(label, self)
@@ -90,20 +74,16 @@ impl AwsSsoConfig {
         check_console_duration("console_duration", self.console_duration)
     }
 
-    /// Fails when two configured roles, chained or cross-partition, would get
-    /// the same profile id, which the config alone shows: labels become
-    /// lowercase in ids, so `Prod` and `prod` collide. Collisions with
-    /// Identity Center roles appear only at discovery.
+    /// Fails when two cross-partition roles would get the same profile id,
+    /// which the config alone shows: labels become lowercase in ids, so `Gov`
+    /// and `gov` collide. Collisions with Identity Center and chained roles
+    /// appear at discovery.
     fn check_profile_ids(&self) -> Result<(), String> {
-        let chained = self
-            .chained
-            .iter()
-            .map(|(label, role)| ("chained", label, role.role_name()));
         let cross = self
             .cross_partition
             .iter()
             .map(|(label, role)| ("cross_partition", label, role.role_name()));
-        check_unique_ids(chained.chain(cross))
+        check_unique_ids(cross)
     }
 
     /// The Region a cross-partition role's token is requested in, when the
@@ -117,23 +97,20 @@ impl AwsSsoConfig {
         Partition::of_region(&self.sso_region)
     }
 
-    /// The chained role a profile labelled `label` assumes: its `chained`
-    /// table, else its `chained_rules` rule applied to `account_id`, the
-    /// account the profile was synced for. `None` when neither table has the
-    /// label.
-    pub fn chained_role(
-        &self,
-        label: &str,
-        account_id: &str,
-    ) -> Option<std::borrow::Cow<'_, ChainedRole>> {
-        if let Some(role) = self.chained.get(label) {
-            return Some(std::borrow::Cow::Borrowed(role));
-        }
-        let rule = self.chained_rules.get(label)?;
-        let partition = self.partition().ok()?;
-        Some(std::borrow::Cow::Owned(
-            rule.role_for(account_id, partition),
-        ))
+    /// The ARN partition name of the portal (`aws`, `aws-us-gov`, `aws-iso`,
+    /// ...), including isolated partitions that [`Self::partition`] does not
+    /// model for console sign-in.
+    pub fn arn_partition(&self) -> anyhow::Result<String> {
+        crate::providers::aws::partition::arn_partition_of_region(&self.sso_region)
+    }
+
+    /// The chained role a profile labelled `label` assumes for `account_id`,
+    /// the account the profile was synced for. `None` when no `chained` entry
+    /// has `label`.
+    pub fn chained_role(&self, label: &str, account_id: &str) -> Option<ChainedRole> {
+        let rule = self.chained.get(label)?;
+        let partition = self.arn_partition().ok()?;
+        Some(rule.role_for(account_id, &partition))
     }
 }
 
@@ -216,10 +193,10 @@ fn check_console_duration(key: &str, duration: Option<SignedDuration>) -> Result
     }
 }
 
-/// A role assumed with the credentials of an Identity Center role.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
+/// A concrete role assumed with the credentials of an Identity Center role,
+/// resolved from a [`ChainedRule`] for one target account (or produced by
+/// `fob discover aws` / `fob import aws` before folding into rules).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainedRole {
     /// Account of the Identity Center role to start from.
     pub via_account_id: String,
@@ -228,29 +205,18 @@ pub struct ChainedRole {
     pub role_arn: String,
     /// `RoleSessionName`; defaults to "omnifob", or "omnifob-agent" for
     /// sessions a coding agent starts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_name: Option<String>,
     /// `SourceIdentity` set on the assumed session, for trust policies that
     /// require `sts:SetSourceIdentity`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_identity: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_id: Option<String>,
     /// Region exported for this role; defaults to the integration's.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
     /// MFA device the role's trust policy requires (`mfa_serial` in
     /// `~/.aws/config`); a code is asked for each new session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mfa_serial: Option<String>,
     /// Session length, 15 minutes to 1 hour (AWS caps role-chaining sessions
     /// at one hour); defaults to one hour.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "opt_duration"
-    )]
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub duration: Option<SignedDuration>,
 }
 
@@ -304,12 +270,12 @@ impl ChainedRole {
     }
 }
 
-/// One role name chained from a permission set in every account that has
-/// it (`[integrations.<name>.chained_rules.<label>]`): discovery adds a
-/// chained profile for each account where Identity Center lists `via_role`,
-/// assuming `arn:<partition>:iam::<account>:role<path><role_name>` there.
-/// Profiles are named like the account's Identity Center roles, with
-/// `role_name` as the leaf.
+/// A role assumed from a permission set (`[integrations.<name>.chained.<label>]`):
+/// discovery adds a chained profile for each matching account, assuming
+/// `arn:<partition>:iam::<account>:role<path><role_name>` there. Profiles are
+/// named `<integration>/<account>/<role_name>` (next to that account's
+/// Identity Center roles, or using the 12-digit account ID for accounts outside
+/// Identity Center).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -379,8 +345,8 @@ impl ChainedRule {
             && !self.exclude_accounts.iter().any(|a| a == account_id)
     }
 
-    /// The chained role the rule gives `account_id` in `partition`.
-    pub fn role_for(&self, account_id: &str, partition: Partition) -> ChainedRole {
+    /// The chained role the rule gives `account_id` in `arn_partition`.
+    pub fn role_for(&self, account_id: &str, arn_partition: &str) -> ChainedRole {
         let path = self.path.as_deref().unwrap_or("/");
         ChainedRole {
             via_account_id: self
@@ -389,8 +355,7 @@ impl ChainedRule {
                 .unwrap_or_else(|| account_id.to_string()),
             via_role: self.via_role.clone(),
             role_arn: format!(
-                "arn:{}:iam::{account_id}:role{path}{}",
-                partition.arn_name(),
+                "arn:{arn_partition}:iam::{account_id}:role{path}{}",
                 self.role_name
             ),
             session_name: self.session_name.clone(),
@@ -402,17 +367,11 @@ impl ChainedRule {
         }
     }
 
-    /// The checks a rule gets when the config loads, for a portal in
-    /// `portal_region`: its own keys, then those of the chained role it
-    /// would give an account, so a rule fails where a `chained` table with
-    /// the same keys would.
+    /// The checks a chained rule gets when the config loads, for a portal in
+    /// `portal_region`.
     pub(crate) fn validate(&self, portal_region: &str) -> Result<(), String> {
-        let partition = Partition::of_region(portal_region).map_err(|_| {
-            format!(
-                "the portal's sso_region {portal_region} is in a partition omnifob does not model, \
-                 so it cannot write the roles' ARNs; use `chained` tables instead"
-            )
-        })?;
+        let partition = crate::providers::aws::partition::arn_partition_of_region(portal_region)
+            .map_err(|e| format!("sso_region: {e}"))?;
         if self.role_name.is_empty()
             || self.role_name.len() > 64
             || !self
@@ -440,18 +399,19 @@ impl ChainedRule {
         }
         if let Some(region) = &self.region {
             check_region("region", region)?;
-            if let Ok(of_region) = Partition::of_region(region)
-                && of_region != partition
-            {
+            let of_region = crate::providers::aws::partition::arn_partition_of_region(region)
+                .map_err(|e| format!("region: {e}"))?;
+            if of_region != partition {
                 return Err(format!(
                     "region {region} is in the {of_region} partition, but the portal and the \
                      roles are in {partition}"
                 ));
             }
         }
-        // What is left to check (session name, duration) names no ARN, so
-        // the placeholder account never shows in an error.
-        self.role_for("000000000000", partition)
+        // What is left to check (via_role, external_id, mfa_serial, session
+        // name, source_identity, duration) names no ARN, so the placeholder
+        // account never shows in an error.
+        self.role_for("000000000000", &partition)
             .validate(portal_region)
     }
 }
@@ -1101,8 +1061,8 @@ where
     Ok(name)
 }
 
-/// Reads `chained_rules`, giving a rule without `role_name` its label as the
-/// role name, so `[...chained_rules.admin-root]` alone names `admin-root`.
+/// Reads `chained`, giving a rule without `role_name` its label as the
+/// role name, so `[...chained.admin-root]` alone names `admin-root`.
 fn rules_named_by_label<'de, D>(deserializer: D) -> Result<BTreeMap<String, ChainedRule>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1164,7 +1124,7 @@ mod tests {
         );
         // Chained roles cannot take it: role chaining refuses SessionDuration.
         let chained = sso(
-            "[integrations.a.chained.c]\nvia_account_id = \"111111111111\"\nvia_role = \"Admin\"\nrole_arn = \"arn:aws:iam::222222222222:role/R\"\nconsole_duration = \"1h\"",
+            "[integrations.a.chained.c]\nvia_role = \"Admin\"\nrole_name = \"R\"\nconsole_duration = \"1h\"",
         );
         assert!(chained.is_err());
     }
@@ -1421,36 +1381,22 @@ mod tests {
 
     #[test]
     fn cross_partition_labels_and_ids_are_checked() {
-        let parse = |label: &str, chained_label: &str| {
+        let parse = |label: &str| {
             Config::parse(&format!(
                 "[integrations.acme]\ntype = \"aws-sso\"\nstart_url = \"https://acme.awsapps.com/start\"\n\
                  sso_region = \"us-east-1\"\n\
-                 [integrations.acme.chained.\"{chained_label}\"]\nvia_account_id = \"111111111111\"\nvia_role = \"A\"\n\
-                 role_arn = \"arn:aws:iam::333333333333:role/Audit\"\n\
                  [integrations.acme.cross_partition.\"{label}\"]\n{GOV_ROLE}\n"
             ))
         };
-        assert!(parse("gov-audit", "audit").is_ok());
+        assert!(parse("gov-audit").is_ok());
         for bad in ["gov audit", "gov/audit", ""] {
-            let error = format!("{:#}", parse(bad, "audit").unwrap_err());
+            let error = format!("{:#}", parse(bad).unwrap_err());
             assert!(
                 error.contains("may contain only") || error.contains("empty"),
                 "{bad}: {error}"
             );
         }
-        // A chained role with the same id is refused, case aside, since
-        // labels become lowercase in ids.
-        for chained in ["gov-audit", "Gov-Audit"] {
-            let error = format!("{:#}", parse("gov-audit", chained).unwrap_err());
-            assert!(
-                error.contains(&format!(
-                    "chained.{chained} and cross_partition.gov-audit would both be the profile \
-                     <integration>/gov-audit/Audit"
-                )),
-                "{error}"
-            );
-        }
-        // So are two cross-partition labels that differ only in case.
+        // Two cross-partition labels that differ only in case would share an id.
         let error = format!(
             "{:#}",
             Config::parse(&format!(
@@ -1475,7 +1421,7 @@ mod tests {
         let parse = |region: &str, rule: &str| {
             Config::parse(&format!(
                 "[integrations.acme]\ntype = \"aws-sso\"\nstart_url = \"https://acme.awsapps.com/start\"\n\
-                 sso_region = \"{region}\"\n[integrations.acme.chained_rules.root]\n{rule}\n"
+                 sso_region = \"{region}\"\n[integrations.acme.chained.root]\n{rule}\n"
             ))
             .map(|_| ())
             .map_err(|e| format!("{e:#}"))
@@ -1491,22 +1437,24 @@ mod tests {
             )
             .is_ok()
         );
+        // Isolated partitions work too, producing aws-iso* ARNs.
+        assert!(parse("us-isob-east-1", ok).is_ok());
         for (rule, expected) in [
             (
                 "via_role = \"pe\"\nrole_name = \"ops/root\"".to_string(),
-                "chained_rules.root: role_name 'ops/root' (the rule's label when role_name is left out) must be an IAM role name",
+                "chained.root: role_name 'ops/root' (the rule's label when role_name is left out) must be an IAM role name",
             ),
             (
                 format!("{ok}\npath = \"ops\""),
-                "chained_rules.root: path 'ops' must start and end with '/'",
+                "chained.root: path 'ops' must start and end with '/'",
             ),
             (
                 format!("{ok}\nexclude_accounts = [\"123\"]"),
-                "chained_rules.root: exclude_accounts '123' must be a 12-digit AWS account ID",
+                "chained.root: exclude_accounts '123' must be a 12-digit AWS account ID",
             ),
             (
                 format!("{ok}\naccounts = [\"123\"]"),
-                "chained_rules.root: accounts '123' must be a 12-digit AWS account ID",
+                "chained.root: accounts '123' must be a 12-digit AWS account ID",
             ),
             (
                 format!("{ok}\npath = \"/{}/\"", "a".repeat(511)),
@@ -1514,46 +1462,31 @@ mod tests {
             ),
             (
                 format!("{ok}\npath = \"/ops team/\""),
-                "chained_rules.root: path '/ops team/' must be printable ASCII",
+                "chained.root: path '/ops team/' must be printable ASCII",
             ),
             (format!("{ok}\npath = \"/ops//\""), "empty segments"),
             (
                 format!("{ok}\nregion = \"us-gov-west-1\""),
-                "chained_rules.root: region us-gov-west-1 is in the aws-us-gov partition, but the portal and the roles are in aws",
+                "chained.root: region us-gov-west-1 is in the aws-us-gov partition, but the portal and the roles are in aws",
             ),
             (
                 format!("{ok}\nduration = \"2h\""),
-                "chained_rules.root: duration must be between 15m and 1h",
+                "chained.root: duration must be between 15m and 1h",
             ),
             (
                 "via_role = \" \"\nrole_name = \"root\"".to_string(),
-                "chained_rules.root: via_role must name",
+                "chained.root: via_role must name",
             ),
         ] {
             let error = parse("eu-west-1", &rule).unwrap_err();
             assert!(error.contains(expected), "{rule}: {error}");
         }
 
-        // A label in both tables would make a profile's role ambiguous.
-        let error = Config::parse(
-            "[integrations.acme]\ntype = \"aws-sso\"\nstart_url = \"https://acme.awsapps.com/start\"\n\
-             sso_region = \"eu-west-1\"\n[integrations.acme.chained.root]\nvia_account_id = \"111111111111\"\n\
-             via_role = \"pe\"\nrole_arn = \"arn:aws:iam::111111111111:role/root\"\n\
-             [integrations.acme.chained_rules.root]\nvia_role = \"pe\"\nrole_name = \"root\"\n",
-        )
-        .map(|_| ())
-        .map_err(|e| format!("{e:#}"))
-        .unwrap_err();
-        assert!(
-            error.contains("chained.root and chained_rules.root share a label"),
-            "{error}"
-        );
-
         // Without role_name, the label names the role, and is checked as one.
         let portal = "[integrations.acme]\ntype = \"aws-sso\"\nstart_url = \"https://acme.awsapps.com/start\"\n\
                       sso_region = \"eu-west-1\"\n";
         let Integration::AwsSso(config) = Config::parse(&format!(
-            "{portal}[integrations.acme.chained_rules.admin-root]\nvia_role = \"pe\"\n"
+            "{portal}[integrations.acme.chained.admin-root]\nvia_role = \"pe\"\n"
         ))
         .unwrap()
         .integrations
@@ -1561,9 +1494,9 @@ mod tests {
         .unwrap() else {
             unreachable!()
         };
-        assert_eq!(config.chained_rules["admin-root"].role_name, "admin-root");
+        assert_eq!(config.chained["admin-root"].role_name, "admin-root");
         let error = Config::parse(&format!(
-            "{portal}[integrations.acme.chained_rules.\"ops root\"]\nvia_role = \"pe\"\n"
+            "{portal}[integrations.acme.chained.\"ops root\"]\nvia_role = \"pe\"\n"
         ))
         .map(|_| ())
         .map_err(|e| format!("{e:#}"))
@@ -1574,7 +1507,7 @@ mod tests {
         );
         // An explicit blank role_name is refused rather than silently taking the label.
         let error = Config::parse(&format!(
-            "{portal}[integrations.acme.chained_rules.admin-root]\nvia_role = \"pe\"\nrole_name = \"\"\n"
+            "{portal}[integrations.acme.chained.admin-root]\nvia_role = \"pe\"\nrole_name = \"\"\n"
         ))
         .map(|_| ())
         .map_err(|e| format!("{e:#}"))
@@ -1586,7 +1519,7 @@ mod tests {
     fn a_chained_rule_gives_each_account_its_role() {
         let Integration::AwsSso(config) = Config::parse(
             "[integrations.acme]\ntype = \"aws-sso\"\nstart_url = \"https://ac.awsapps.com/start\"\n\
-             sso_region = \"us-gov-west-1\"\n[integrations.acme.chained_rules.root]\nvia_role = \"pe\"\n\
+             sso_region = \"us-gov-west-1\"\n[integrations.acme.chained.root]\nvia_role = \"pe\"\n\
              role_name = \"root\"\npath = \"/ops/\"\nexclude_accounts = [\"333333333333\"]\n",
         )
         .unwrap()
@@ -1604,36 +1537,46 @@ mod tests {
             (role.via_account_id.as_str(), role.via_role.as_str()),
             ("222222222222", "pe")
         );
-        assert!(config.chained_rules["root"].applies_to("222222222222"));
-        assert!(!config.chained_rules["root"].applies_to("333333333333"));
+        assert!(config.chained["root"].applies_to("222222222222"));
+        assert!(!config.chained["root"].applies_to("333333333333"));
         assert!(config.chained_role("other", "222222222222").is_none());
+
+        // Isolated partitions resolve their ARN partition too.
+        let Integration::AwsSso(iso) = Config::parse(
+            "[integrations.iso]\ntype = \"aws-sso\"\nstart_url = \"https://ac.awsapps.com/start\"\n\
+             sso_region = \"us-isob-east-1\"\n[integrations.iso.chained.root]\nvia_role = \"pe\"\n",
+        )
+        .unwrap()
+        .integrations
+        .remove("iso")
+        .unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(
+            iso.chained_role("root", "222222222222").unwrap().role_arn,
+            "arn:aws-iso-b:iam::222222222222:role/root"
+        );
     }
 
     #[test]
-    fn chained_roles_stay_in_the_portal_partition() {
-        let parse = |portal_region: &str, role_arn: &str| {
-            Config::parse(&format!(
-                "[integrations.acme]\ntype = \"aws-sso\"\nstart_url = \"https://acme.awsapps.com/start\"\n\
-                 sso_region = \"{portal_region}\"\n\
-                 [integrations.acme.chained.audit]\nvia_account_id = \"111111111111\"\nvia_role = \"A\"\n\
-                 role_arn = \"{role_arn}\"\n"
-            ))
-            .map(|_| ())
-            .map_err(|e| format!("{e:#}"))
-        };
-        assert!(parse("eu-west-1", "arn:aws:iam::222222222222:role/path/Audit").is_ok());
+    fn chained_role_arn_checks_stay_in_the_portal_partition() {
         assert!(
-            parse(
-                "us-gov-west-1",
-                "arn:aws-us-gov:iam::222222222222:role/Audit"
+            check_chained_role_arn("arn:aws:iam::222222222222:role/path/Audit", "eu-west-1")
+                .is_ok()
+        );
+        assert!(
+            check_chained_role_arn(
+                "arn:aws-us-gov:iam::222222222222:role/Audit",
+                "us-gov-west-1"
             )
             .is_ok()
         );
-        let error = parse("eu-west-1", "arn:aws-us-gov:iam::222222222222:role/Audit").unwrap_err();
+        let error =
+            check_chained_role_arn("arn:aws-us-gov:iam::222222222222:role/Audit", "eu-west-1")
+                .unwrap_err();
         assert!(
             error.contains(
-                "chained.audit: role_arn is in the aws-us-gov partition, but the portal and its \
-                 roles are in aws"
+                "role_arn is in the aws-us-gov partition, but the portal and its roles are in aws"
             ) && error.contains("under `cross_partition` instead"),
             "{error}"
         );
@@ -1642,23 +1585,21 @@ mod tests {
             "arn:aws:iam::222222222222:user/Audit",
             "arn:aws:iam::2222:role/Audit",
         ] {
-            let error = parse("eu-west-1", bad).unwrap_err();
+            let error = check_chained_role_arn(bad, "eu-west-1").unwrap_err();
             assert!(
-                error.contains("chained.audit: role_arn") && error.contains("not an IAM role ARN"),
+                error.contains("role_arn") && error.contains("not an IAM role ARN"),
                 "{bad}: {error}"
             );
         }
         assert!(
-            parse("eu-west-1", "arn:aws-mars:iam::222222222222:role/Audit")
+            check_chained_role_arn("arn:aws-mars:iam::222222222222:role/Audit", "eu-west-1")
                 .unwrap_err()
                 .contains("aws-mars")
         );
-        // An isolated portal, which `Partition` does not model, gets the
-        // shape check only.
         assert!(
-            parse(
-                "us-isob-east-1",
-                "arn:aws-iso-b:iam::222222222222:role/Audit"
+            check_chained_role_arn(
+                "arn:aws-iso-b:iam::222222222222:role/Audit",
+                "us-isob-east-1"
             )
             .is_ok()
         );
@@ -1702,10 +1643,10 @@ mod tests {
                 sso(&format!("sso_region = \"eu-west-1\"\nregion = \"{bad}\"")),
             ),
             (
-                "chained.c.region",
+                "chained.c: region",
                 sso(&format!(
-                    "sso_region = \"eu-west-1\"\n[integrations.a.chained.c]\nvia_account_id = \"111111111111\"\nvia_role = \"A\"\n\
-                     role_arn = \"arn:aws:iam::222222222222:role/R\"\nregion = \"{bad}\""
+                    "sso_region = \"eu-west-1\"\n[integrations.a.chained.c]\nvia_role = \"A\"\n\
+                     role_name = \"R\"\nregion = \"{bad}\""
                 )),
             ),
             (
@@ -1739,7 +1680,7 @@ mod tests {
     }
 
     const SSO: &str = "[integrations.a]\ntype = \"aws-sso\"\nstart_url = \"https://a.awsapps.com/start\"\nsso_region = \"eu-west-1\"\n";
-    const CHAINED: &str = "via_account_id = \"111111111111\"\nvia_role = \"Admin\"\nrole_arn = \"arn:aws:iam::222222222222:role/R\"\n";
+    const CHAINED: &str = "via_account_id = \"111111111111\"\nvia_role = \"Admin\"\nrole_name = \"R\"\naccounts = [\"222222222222\"]\n";
 
     #[test]
     fn aws_sso_keys_are_checked() {
@@ -1798,17 +1739,6 @@ mod tests {
             start_url("a.awsapps.com/start")
                 .unwrap_err()
                 .contains("start_url 'a.awsapps.com/start' is not a URL")
-        );
-
-        // Two chained labels that differ only in case would share an id.
-        let error = error(with(&format!(
-            "[integrations.a.chained.Prod]\n{CHAINED}[integrations.a.chained.prod]\n{CHAINED}"
-        )));
-        assert!(
-            error.contains(
-                "chained.Prod and chained.prod would both be the profile <integration>/prod/R"
-            ),
-            "{error}"
         );
     }
 
@@ -1891,9 +1821,10 @@ mod tests {
             [integrations.a.chained.ops]
             via_account_id = "111111111111"
             via_role = "PowerUser"
-            role_arn = "arn:aws:iam::222222222222:role/Ops"
+            role_name = "Ops"
+            accounts = ["222222222222"]
             source_identity = "alice.example"
-            [integrations.a.chained_rules.root]
+            [integrations.a.chained.root]
             via_role = "PowerUser"
             role_name = "Root"
             source_identity = "alice"

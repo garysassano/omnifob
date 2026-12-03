@@ -59,35 +59,24 @@ The keys match `~/.aws/config`: `sso_region` is the Region IAM Identity Center r
 
 ### Chained roles
 
-Roles assumed from an Identity Center role, as `role_arn` + `source_profile` do in `~/.aws/config`. AWS limits these sessions to one hour.
-
-```toml
-# Profile id: acme/prod-deploy/Deploy.
-[integrations.acme.chained.prod-deploy]
-via_account_id = "111111111111"
-via_role = "AdministratorAccess"
-role_arn = "arn:aws:iam::222222222222:role/Deploy"
-session_name = "me"          # optional, like role_session_name
-source_identity = "me"       # optional: STS SourceIdentity (requires sts:SetSourceIdentity)
-external_id = "..."          # optional
-region = "us-east-1"         # optional, defaults to the integration's
-mfa_serial = "arn:aws:iam::111111111111:mfa/me"  # optional: asks for a code per session
-duration = "30m"             # optional, 15m to 1h
-```
-
-When the same role name is chained from one permission set in every account that has it, write one rule instead of a `chained` table per account; accounts added later are covered too:
+Roles assumed from an Identity Center role, as `role_arn` + `source_profile` do in `~/.aws/config`. AWS limits these sessions to one hour. Each rule adds a profile `acme/<account>/<role_name>` next to that account's Identity Center roles (or `acme/<account_id>/<role_name>` for a spoke account outside Identity Center), and accounts added later are covered too unless narrowed with `accounts` or `exclude_accounts`:
 
 ```toml
 # Profile id: acme/<account>/admin-root, next to that account's Identity Center roles.
-[integrations.acme.chained_rules.root]
-via_account_id = "111111111111"  # optional: hub account for cross-account hub-and-spoke rules
+[integrations.acme.chained.root]
 via_role = "PowerUserAccess"     # the permission set to start from
 role_name = "admin-root"         # optional, the table's name by default (here "root"):
-                                 # assumed as arn:aws:iam::<account>:role/admin-root
+                                 # assumed as arn:<partition>:iam::<account>:role/admin-root
 path = "/ops/"                   # optional IAM path, "/" by default
-accounts = ["111111111111"]      # optional: only these accounts
+via_account_id = "111111111111"  # optional: hub account for cross-account hub-and-spoke rules
+accounts = ["111111111111"]      # optional: only these accounts (use for a single-account role)
 exclude_accounts = []            # optional: leave these out
-# session_name, source_identity, external_id, region, mfa_serial and duration as for chained roles
+session_name = "me"              # optional, like role_session_name
+source_identity = "me"           # optional: STS SourceIdentity (requires sts:SetSourceIdentity)
+external_id = "..."              # optional
+region = "us-east-1"             # optional, defaults to the integration's
+mfa_serial = "arn:aws:iam::111111111111:mfa/me"  # optional: asks for a code per session
+duration = "30m"                 # optional, 15m to 1h
 ```
 
 ### Finding roles to chain
@@ -95,7 +84,7 @@ exclude_accounts = []            # optional: leave these out
 Roles that no file names and Identity Center does not list, such as an administrator role each account's power-user role may assume, can be found: `fob discover aws <integration> [--via <permission set>]`.
 
 - It lists each account's IAM roles with that permission set's credentials, keeps those, in its account or another account of the integration, whose trust policy lets the account or the permission set's role assume them, and asks the IAM policy simulator whether the permission set may.
-- It prints what is not configured yet, a role found in several accounts as one `chained_rules` rule, and `--write` appends it; `--json` prints what was found, skipped and left out instead.
+- It prints what is not configured yet as `chained` rules (grouping roles shared across accounts), and `--write` appends them; `--json` prints what was found, skipped and left out instead.
 - CDK bootstrap roles, which the CDK CLI assumes for itself, are left out unless `--all` is given.
 - It also searches an `aws-iam` integration's IAM user and an `aws-login` integration's console identity, in their own account, and writes what it finds as `roles` tables.
 - It needs `iam:ListRoles` and `iam:SimulatePrincipalPolicy`. When the simulator is refused, as it is for `ReadOnlyAccess` and `SecurityAudit`, it reads the source's own policies instead and marks the result as an estimate; when those cannot be read either, `--trust-only` lists the roles whose trust policy lets the source in, unchecked and never written.

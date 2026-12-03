@@ -97,12 +97,14 @@ sso_region = "eu-west-1"
 [integrations.acme.chained.deploy]
 via_account_id = "111111111111"
 via_role = "Admin"
-role_arn = "arn:aws:iam::222222222222:role/Deploy"
+role_name = "Deploy"
+accounts = ["222222222222"]
 
 [integrations.acme.chained.guarded]
 via_account_id = "111111111111"
 via_role = "Admin"
-role_arn = "arn:aws:iam::222222222222:role/Guarded"
+role_name = "Guarded"
+accounts = ["222222222222"]
 mfa_serial = "arn:aws:iam::111111111111:mfa/me"
 "#,
         )

@@ -29,12 +29,8 @@ pub struct AwsPortal {
     /// How many profiles in the file use this portal.
     pub profiles: usize,
     /// Roles assumed from this portal's roles (`role_arn` + `source_profile`),
-    /// keyed by a label made from the profile name.
-    pub chained: BTreeMap<String, crate::config::ChainedRole>,
-    /// Chained roles folded into rules: the same role name assumed from the
-    /// same permission set in that permission set's own account, in two or
-    /// more accounts.
-    pub chained_rules: BTreeMap<String, crate::config::ChainedRule>,
+    /// folded into rule-shaped `chained` entries.
+    pub chained: BTreeMap<String, crate::config::ChainedRule>,
 }
 
 /// A profile with an IAM user's access key that other profiles assume roles
@@ -526,7 +522,7 @@ pub fn aws_import(text: &str) -> AwsImport {
                 })
                 .max_by_key(|(region, count)| (*count, std::cmp::Reverse(region.clone())))
                 .map(|(region, _)| region);
-            let (chained, chained_rules) = fold_chained(f.chained);
+            let chained = fold_chained(f.chained);
             AwsPortal {
                 name,
                 start_url,
@@ -534,7 +530,6 @@ pub fn aws_import(text: &str) -> AwsImport {
                 default_region,
                 profiles: f.profiles,
                 chained,
-                chained_rules,
             }
         })
         .collect();
@@ -679,23 +674,12 @@ fn toml_key(s: &str) -> String {
     toml_edit::Key::new(s).display_repr().into_owned()
 }
 
-/// How many accounts must assume the same role from the same permission
-/// set before `fob import aws` writes a rule for them instead of tables.
-const FOLD_MIN: usize = 2;
-
-/// Splits imported chained roles into the ones kept as tables and rules for
-/// the rest: roles grouped by permission set, role name and path and every
-/// other key become one rule per group of `FOLD_MIN` or more, limited with
-/// `accounts` to the accounts the file names. Roles assumed in the
-/// permission set's own account give a rule per account; roles assumed in
-/// other accounts from one hub account give a hub-and-spoke rule with
-/// `via_account_id`. Removing `accounts` then covers every account.
+/// Folds concrete chained roles into `chained` rules: roles sharing the same
+/// permission set, source hub (or same-account), role name, IAM path and every
+/// other key become one rule limited with `accounts`.
 pub fn fold_chained(
     chained: BTreeMap<String, crate::config::ChainedRole>,
-) -> (
-    BTreeMap<String, crate::config::ChainedRole>,
-    BTreeMap<String, crate::config::ChainedRule>,
-) {
+) -> BTreeMap<String, crate::config::ChainedRule> {
     type Key = (
         Option<String>,
         String,
@@ -709,7 +693,7 @@ pub fn fold_chained(
         Option<jiff::SignedDuration>,
     );
     let mut groups: BTreeMap<Key, Vec<String>> = BTreeMap::new();
-    for (label, role) in &chained {
+    for role in chained.values() {
         let Some((account, path, name)) = same_account_role(role) else {
             continue;
         };
@@ -726,14 +710,10 @@ pub fn fold_chained(
             role.mfa_serial.clone(),
             role.duration,
         );
-        groups.entry(key).or_default().push(label.clone());
+        groups.entry(key).or_default().push(account);
     }
-    let mut chained = chained;
     let mut rules = BTreeMap::new();
-    for (key, labels) in groups {
-        if labels.len() < FOLD_MIN {
-            continue;
-        }
+    for (key, mut accounts) in groups {
         let (
             via_account_id,
             via_role,
@@ -746,17 +726,12 @@ pub fn fold_chained(
             mfa_serial,
             duration,
         ) = key;
-        let mut accounts: Vec<String> = labels
-            .iter()
-            .filter_map(|l| chained.remove(l))
-            .map(|r| r.account_id().to_string())
-            .collect();
         accounts.sort();
         accounts.dedup();
         let base = crate::profile::slug(&role_name);
         let mut label = base.clone();
         let mut n = 1;
-        while rules.contains_key(&label) || chained.contains_key(&label) {
+        while rules.contains_key(&label) {
             n += 1;
             label = format!("{base}-{n}");
         }
@@ -778,7 +753,7 @@ pub fn fold_chained(
             },
         );
     }
-    (chained, rules)
+    rules
 }
 
 /// The account, IAM path and name of a chained role's `role_arn`
@@ -806,7 +781,6 @@ pub fn aws_portal_toml(portal: &AwsPortal) -> String {
         out.push_str(&format!("region = {}\n", toml_str(region)));
     }
     out.push_str(&chained_toml(&portal.name, &portal.chained));
-    out.push_str(&chained_rules_toml(&portal.name, &portal.chained_rules));
     out
 }
 
@@ -859,26 +833,9 @@ pub fn iam_roles_toml(
     out
 }
 
-/// `[integrations.<name>.chained."<label>"]` tables.
-pub fn chained_toml(
-    integration: &str,
-    chained: &BTreeMap<String, crate::config::ChainedRole>,
-) -> String {
-    let mut out = String::new();
-    for (label, role) in chained {
-        let table = toml::to_string(role).expect("a chained role serializes");
-        out.push_str(&format!(
-            "\n[integrations.{}.chained.{}]\n{table}",
-            toml_key(integration),
-            toml_str(label)
-        ));
-    }
-    out
-}
-
-/// `[integrations.<name>.chained_rules."<label>"]` tables, leaving out a
+/// `[integrations.<name>.chained."<label>"]` tables, leaving out a
 /// `role_name` that the label already gives.
-pub fn chained_rules_toml(
+pub fn chained_toml(
     integration: &str,
     rules: &BTreeMap<String, crate::config::ChainedRule>,
 ) -> String {
@@ -890,7 +847,7 @@ pub fn chained_rules_toml(
         }
         let table = toml::to_string(&rule).expect("a chained rule serializes");
         out.push_str(&format!(
-            "\n[integrations.{}.chained_rules.{}]\n{table}",
+            "\n[integrations.{}.chained.{}]\n{table}",
             toml_key(integration),
             toml_str(label)
         ));
@@ -1179,27 +1136,30 @@ credential_process = /usr/bin/creds
     fn imports_chained_roles() {
         let import = aws_import(CONFIG);
         let mine = portal(&import, "d-111");
-        let deploy = &mine.chained["me-test-deploy"];
-        assert_eq!(deploy.via_account_id, "111111111111");
+        let deploy = &mine.chained["deploy"];
+        assert_eq!(deploy.via_account_id.as_deref(), Some("111111111111"));
         assert_eq!(deploy.via_role, "Admin");
         assert_eq!(deploy.session_name.as_deref(), Some("me"));
         assert_eq!(deploy.region.as_deref(), Some("us-east-1"));
-        assert_eq!(deploy.role_name(), "Deploy");
+        assert_eq!(deploy.role_name, "Deploy");
+        assert_eq!(deploy.accounts, ["222222222222"]);
         assert_eq!(mine.chained.len(), 2, "{:?}", mine.chained.keys());
-        let mfa = &mine.chained["needs-mfa"];
+        let mfa = &mine.chained["admin"];
         assert_eq!(
             mfa.mfa_serial.as_deref(),
             Some("arn:aws:iam::111111111111:mfa/me")
         );
         assert_eq!(mfa.duration, Some(jiff::SignedDuration::from_mins(30)));
+        assert_eq!(mfa.accounts, ["444444444444"]);
 
         let client = portal(&import, "client");
-        let prd = &client.chained["client-prd-deploy"];
+        let prd = &client.chained["deploy"];
         assert_eq!(
-            (prd.via_account_id.as_str(), prd.via_role.as_str()),
-            ("999999999999", "Ops")
+            (prd.via_account_id.as_deref(), prd.via_role.as_str()),
+            (Some("999999999999"), "Ops")
         );
         assert_eq!(prd.external_id.as_deref(), Some("xyz"));
+        assert_eq!(prd.accounts, ["333333333333"]);
     }
 
     #[test]
@@ -1241,7 +1201,10 @@ credential_process = /usr/bin/creds
         let skipped = skipped(&import);
         assert!(skipped["gov"].contains("`cross_partition`"), "{skipped:?}");
         assert!(skipped["typo"].contains("12 digits"), "{skipped:?}");
-        assert_eq!(import.portals[0].chained.keys().collect::<Vec<_>>(), ["ok"]);
+        assert_eq!(
+            import.portals[0].chained.keys().collect::<Vec<_>>(),
+            ["audit"]
+        );
     }
 
     #[test]
@@ -1374,10 +1337,7 @@ credential_process = /usr/bin/creds
         let crate::Integration::AwsSso(client) = &config.integrations["client"] else {
             panic!()
         };
-        assert_eq!(
-            client.chained["client-prd-deploy"].external_id.as_deref(),
-            Some("xyz")
-        );
+        assert_eq!(client.chained["deploy"].external_id.as_deref(), Some("xyz"));
         let crate::Integration::AwsIam(user) = &config.integrations["plain-keys"] else {
             panic!()
         };
@@ -1418,7 +1378,7 @@ credential_process = /usr/bin/creds
         let crate::Integration::AwsSso(sso) = &config.integrations["acme.prod"] else {
             panic!()
         };
-        assert_eq!(sso.chained["p.deploy"].via_role, "Admin");
+        assert_eq!(sso.chained["deploy"].via_role, "Admin");
 
         // Appending roles to an integration whose name is quoted in the config.
         let existing = "[integrations.\"acme.prod\"]\ntype = \"aws-sso\"\nstart_url = \"https://acme.awsapps.com/start\"\nsso_region = \"eu-west-1\"\n\n[integrations.\"john.doe\"]\ntype = \"aws-iam\"\n";
@@ -1748,7 +1708,7 @@ credential_process = /usr/bin/creds
                  [profile {name}-root]\nsource_profile = {name}-pe\nrole_arn = arn:aws:iam::{account}:role/ops/root\n"
             ));
         }
-        // Another account's role, and one whose session name differs, stay tables.
+        // Another account's role, and one whose session name differs, stay separate rules.
         text.push_str(
             "[profile cross]\nsource_profile = dev-pe\nrole_arn = arn:aws:iam::222222222222:role/ops/root\n\
              [profile ops-named]\nsource_profile = ops-pe\nrole_arn = arn:aws:iam::333333333333:role/Deploy\n\
@@ -1758,41 +1718,44 @@ credential_process = /usr/bin/creds
         let portal = &import.portals[0];
         assert_eq!(
             portal.chained.keys().collect::<Vec<_>>(),
-            ["cross", "ops-named"]
+            ["deploy", "root", "root-2"]
         );
-        let rule = &portal.chained_rules["root"];
+        let rule = &portal.chained["root"];
         assert_eq!(
             (
+                rule.via_account_id.as_deref(),
                 rule.via_role.as_str(),
                 rule.role_name.as_str(),
                 rule.path.as_deref()
             ),
-            ("pe", "root", Some("/ops/"))
+            (None, "pe", "root", Some("/ops/"))
         );
         assert_eq!(
             rule.accounts,
             ["111111111111", "222222222222", "333333333333"]
         );
+        let cross = &portal.chained["root-2"];
+        assert_eq!(cross.via_account_id.as_deref(), Some("111111111111"));
+        assert_eq!(cross.accounts, ["222222222222"]);
         let toml = aws_portal_toml(portal);
         assert!(
-            toml.contains("[integrations.acme.chained_rules.\"root\"]"),
+            toml.contains("[integrations.acme.chained.\"root\"]"),
             "{toml}"
         );
-        // The label already names the role, so the table leaves it out.
-        assert!(!toml.contains("role_name"), "{toml}");
+        // The `root` table's label already names the role, so it leaves out role_name.
+        let root_section = toml
+            .split("[integrations.acme.chained.\"root\"]\n")
+            .nth(1)
+            .unwrap()
+            .split("\n[")
+            .next()
+            .unwrap();
+        assert!(!root_section.contains("role_name"), "{root_section}");
         let config = crate::Config::parse(&toml).unwrap();
         let crate::Integration::AwsSso(sso) = &config.integrations["acme"] else {
             unreachable!()
         };
-        assert_eq!(sso.chained_rules["root"], *rule);
-
-        // One account alone keeps its table.
-        let (chained, rules) = fold_chained(BTreeMap::from([(
-            "one".to_string(),
-            portal.chained["ops-named"].clone(),
-        )]));
-        assert!(rules.is_empty());
-        assert_eq!(chained.len(), 1);
+        assert_eq!(sso.chained["root"], *rule);
 
         // Two cross-account roles from one hub account fold into a hub-and-spoke rule.
         let hub_import = aws_import(
@@ -1802,8 +1765,7 @@ credential_process = /usr/bin/creds
              [profile spoke-b]\nsource_profile = mgmt\nrole_arn = arn:aws:iam::333333333333:role/OrgAdmin\n",
         );
         let hub_portal = &hub_import.portals[0];
-        assert!(hub_portal.chained.is_empty());
-        let hub_rule = &hub_portal.chained_rules["orgadmin"];
+        let hub_rule = &hub_portal.chained["orgadmin"];
         assert_eq!(hub_rule.via_account_id.as_deref(), Some("111111111111"));
         assert_eq!(hub_rule.via_role, "Admin");
         assert_eq!(hub_rule.role_name, "OrgAdmin");
@@ -1815,22 +1777,16 @@ credential_process = /usr/bin/creds
         let import = aws_import(
             "[profile p]\nsso_start_url = https://acme.awsapps.com/start\nsso_region = us-east-1\n\
              sso_account_id = 111111111111\nsso_role_name = Admin\n\
-             [profile Prod]\nrole_arn = arn:aws:iam::222222222222:role/DeployA\nsource_profile = p\n\
-             [profile prod]\nrole_arn = arn:aws:iam::333333333333:role/DeployB\nsource_profile = p\n\
+             [profile Prod]\nrole_arn = arn:aws:iam::222222222222:role/Deploy\nsource_profile = p\nexternal_id = a\n\
+             [profile prod]\nrole_arn = arn:aws:iam::333333333333:role/Deploy\nsource_profile = p\nexternal_id = b\n\
              [profile keys]\nregion = eu-west-1\n\
              [profile Ops]\nrole_arn = arn:aws:iam::444444444444:role/Ops\nsource_profile = keys\n\
              [profile ops]\nrole_arn = arn:aws:iam::555555555555:role/Ops\nsource_profile = keys\n",
         );
         let chained = &import.portals[0].chained;
-        assert_eq!(chained.keys().collect::<Vec<_>>(), ["prod", "prod-2"]);
-        assert_eq!(
-            chained["prod"].role_arn,
-            "arn:aws:iam::222222222222:role/DeployA"
-        );
-        assert_eq!(
-            chained["prod-2"].role_arn,
-            "arn:aws:iam::333333333333:role/DeployB"
-        );
+        assert_eq!(chained.keys().collect::<Vec<_>>(), ["deploy", "deploy-2"]);
+        assert_eq!(chained["deploy"].accounts, ["222222222222"]);
+        assert_eq!(chained["deploy-2"].accounts, ["333333333333"]);
         let roles = &import.iam_users[0].roles;
         assert_eq!(roles.keys().collect::<Vec<_>>(), ["ops", "ops-2"]);
         let toml = format!(

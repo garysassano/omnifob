@@ -26,7 +26,7 @@ fob list                  # acme/prod/AdministratorAccess, acme/dev/ReadOnly, ..
 What it reads:
 
 - **IAM Identity Center portals**: standard `sso_*` keys, `sso-session` sections and granted's `granted_sso_*` keys. One integration per portal, however many profiles used it, since fob discovers every account and role itself.
-- **Chained roles** (`role_arn` + `source_profile`), with session name, external ID, region, `mfa_serial` and `duration_seconds`. A role that several accounts assume from their own permission set becomes one `chained_rules` rule.
+- **Chained roles** (`role_arn` + `source_profile`), with session name, external ID, region, `mfa_serial` and `duration_seconds`, folded into `chained` rules (grouping accounts that share the same role and settings).
 - **IAM user access keys** (aws-vault, or `~/.aws/credentials`): roles assumed from such a profile become an `aws-iam` integration with those roles. The key itself is never read, so run `fob login <name>` to store it in fob's keychain; afterwards `aws-vault remove <profile>` or deleting it from `~/.aws/credentials` leaves one copy.
 - **`aws login` profiles** (`login_session`) become an `aws-login` integration; `fob login <name>` signs in again, since the AWS CLI's cached tokens are not read.
 

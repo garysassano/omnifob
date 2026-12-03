@@ -581,7 +581,7 @@ async fn discovery_lists_every_account_and_role() {
 
     // A rule's profiles sit next to their account's roles.
     let mut ruled = config();
-    ruled.chained_rules.insert(
+    ruled.chained.insert(
         "root".into(),
         toml::from_str("via_role = \"ReadOnly\"\nrole_name = \"root\"").unwrap(),
     );
@@ -847,7 +847,8 @@ async fn chained_roles_send_the_mfa_code_and_duration() {
         [integrations.chain.chained.prod]
         via_account_id = "111111111111"
         via_role = "Admin"
-        role_arn = "arn:aws:iam::222222222222:role/Deploy"
+        role_name = "Deploy"
+        accounts = ["222222222222"]
         mfa_serial = "arn:aws:iam::111111111111:mfa/me"
         duration = "30m"
         "#
@@ -913,11 +914,13 @@ async fn an_agent_s_role_sessions_are_named_for_it_only_when_opted_in() {
         [integrations.chain.chained.prod]
         via_account_id = "111111111111"
         via_role = "Admin"
-        role_arn = "arn:aws:iam::222222222222:role/Deploy"
+        role_name = "Deploy"
+        accounts = ["222222222222"]
         [integrations.chain.chained.named]
         via_account_id = "111111111111"
         via_role = "Admin"
-        role_arn = "arn:aws:iam::222222222222:role/Named"
+        role_name = "Named"
+        accounts = ["222222222222"]
         session_name = "me"
         "#
     );
@@ -1018,7 +1021,7 @@ async fn a_chained_rule_assumes_the_role_in_its_profile_account() {
         type = "aws-sso"
         start_url = "{START_URL}"
         sso_region = "eu-west-1"
-        [integrations.rule.chained_rules.root]
+        [integrations.rule.chained.root]
         via_role = "pe"
         role_name = "root"
         path = "/ops/"
@@ -1068,7 +1071,8 @@ async fn credentials_carry_the_account_id() {
         [integrations.acct.chained.prod]
         via_account_id = "111111111111"
         via_role = "Admin"
-        role_arn = "arn:aws:iam::222222222222:role/Deploy"
+        role_name = "Deploy"
+        accounts = ["222222222222"]
         "#
     ))
     .unwrap();
