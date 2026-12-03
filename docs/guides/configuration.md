@@ -82,7 +82,8 @@ When the same role name is chained from one permission set in every account that
 [integrations.acme.chained_rules.root]
 via_account_id = "111111111111"  # optional: hub account for cross-account hub-and-spoke rules
 via_role = "PowerUserAccess"     # the permission set to start from
-role_name = "admin-root"         # assumed as arn:aws:iam::<account>:role/admin-root
+role_name = "admin-root"         # optional, the table's name by default (here "root"):
+                                 # assumed as arn:aws:iam::<account>:role/admin-root
 path = "/ops/"                   # optional IAM path, "/" by default
 accounts = ["111111111111"]      # optional: only these accounts
 exclude_accounts = []            # optional: leave these out

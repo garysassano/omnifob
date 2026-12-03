@@ -36,8 +36,9 @@ pub struct AwsSsoConfig {
     /// Roles chained the same way in every account where Identity Center
     /// gives a permission set: one rule stands for a `chained` table per
     /// account, and covers accounts added later. Keyed by a label of the
-    /// rule's own; profile ids take the account's segment and the role name.
-    #[serde(default)]
+    /// rule's own, which is also the role name when `role_name` is left out;
+    /// profile ids take the account's segment and the role name.
+    #[serde(default, deserialize_with = "rules_named_by_label")]
     pub chained_rules: BTreeMap<String, ChainedRule>,
     /// Roles in another AWS partition, reached with a web identity token
     /// that one of this portal's roles requests, keyed by a label that
@@ -335,7 +336,9 @@ pub struct ChainedRule {
     /// rule applies in every account where Identity Center gives it (or from
     /// `via_account_id` when set).
     pub via_role: String,
-    /// Name of the IAM role to assume in each of those accounts.
+    /// Name of the IAM role to assume in each of those accounts; the rule's
+    /// label (its table name) when left out.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub role_name: String,
     /// The role's IAM path, starting and ending with `/`; `/` unless set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -424,8 +427,8 @@ impl ChainedRule {
                 .all(|c| c.is_ascii_alphanumeric() || "+=,.@_-".contains(c))
         {
             return Err(format!(
-                "role_name '{}' must be an IAM role name: 1 to 64 letters, digits and +=,.@_- \
-                 (put a path in `path`)",
+                "role_name '{}' (the rule's label when role_name is left out) must be an IAM \
+                 role name: 1 to 64 letters, digits and +=,.@_- (put a path in `path`)",
                 self.role_name
             ));
         }
@@ -1086,6 +1089,21 @@ fn default_sso_scopes() -> Vec<String> {
     vec!["sso:account:access".to_string()]
 }
 
+/// Reads `chained_rules`, giving a rule without `role_name` its label as the
+/// role name, so `[...chained_rules.admin-root]` alone names `admin-root`.
+fn rules_named_by_label<'de, D>(deserializer: D) -> Result<BTreeMap<String, ChainedRule>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let mut rules = BTreeMap::<String, ChainedRule>::deserialize(deserializer)?;
+    for (label, rule) in &mut rules {
+        if rule.role_name.is_empty() {
+            rule.role_name.clone_from(label);
+        }
+    }
+    Ok(rules)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1464,7 +1482,7 @@ mod tests {
         for (rule, expected) in [
             (
                 "via_role = \"pe\"\nrole_name = \"ops/root\"".to_string(),
-                "chained_rules.root: role_name 'ops/root' must be an IAM role name",
+                "chained_rules.root: role_name 'ops/root' (the rule's label when role_name is left out) must be an IAM role name",
             ),
             (
                 format!("{ok}\npath = \"ops\""),
@@ -1516,6 +1534,30 @@ mod tests {
         .unwrap_err();
         assert!(
             error.contains("chained.root and chained_rules.root share a label"),
+            "{error}"
+        );
+
+        // Without role_name, the label names the role, and is checked as one.
+        let portal = "[integrations.acme]\ntype = \"aws-sso\"\nstart_url = \"https://acme.awsapps.com/start\"\n\
+                      sso_region = \"eu-west-1\"\n";
+        let Integration::AwsSso(config) = Config::parse(&format!(
+            "{portal}[integrations.acme.chained_rules.admin-root]\nvia_role = \"pe\"\n"
+        ))
+        .unwrap()
+        .integrations
+        .remove("acme")
+        .unwrap() else {
+            unreachable!()
+        };
+        assert_eq!(config.chained_rules["admin-root"].role_name, "admin-root");
+        let error = Config::parse(&format!(
+            "{portal}[integrations.acme.chained_rules.\"ops root\"]\nvia_role = \"pe\"\n"
+        ))
+        .map(|_| ())
+        .map_err(|e| format!("{e:#}"))
+        .unwrap_err();
+        assert!(
+            error.contains("role_name 'ops root' (the rule's label when role_name is left out)"),
             "{error}"
         );
     }

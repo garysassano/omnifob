@@ -901,14 +901,19 @@ pub fn chained_toml(
     out
 }
 
-/// `[integrations.<name>.chained_rules."<label>"]` tables.
+/// `[integrations.<name>.chained_rules."<label>"]` tables, leaving out a
+/// `role_name` that the label already gives.
 pub fn chained_rules_toml(
     integration: &str,
     rules: &BTreeMap<String, crate::config::ChainedRule>,
 ) -> String {
     let mut out = String::new();
     for (label, rule) in rules {
-        let table = toml::to_string(rule).expect("a chained rule serializes");
+        let mut rule = rule.clone();
+        if rule.role_name == *label {
+            rule.role_name.clear();
+        }
+        let table = toml::to_string(&rule).expect("a chained rule serializes");
         out.push_str(&format!(
             "\n[integrations.{}.chained_rules.{}]\n{table}",
             toml_key(integration),
@@ -1832,6 +1837,8 @@ credential_process = /usr/bin/creds
             toml.contains("[integrations.acme.chained_rules.\"root\"]"),
             "{toml}"
         );
+        // The label already names the role, so the table leaves it out.
+        assert!(!toml.contains("role_name"), "{toml}");
         let config = crate::Config::parse(&toml).unwrap();
         let crate::Integration::AwsSso(sso) = &config.integrations["acme"] else {
             unreachable!()
