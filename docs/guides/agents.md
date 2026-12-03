@@ -52,6 +52,15 @@ When a sign-in lapses, the agent can ask you to run `fob login <integration>`, o
 
 AWS sessions whose length the provider sets (Identity Center roles, console sign-ins) are shortened instead with STS `GetScopedCredentials`, a copy of the session that ends sooner and keeps its identity, logged in CloudTrail as `fob exec` (or `fob exec (agent)` with `mark = true`); the role needs `sts:GetScopedCredentials`, and fob fails rather than hand out the full session when it is refused. `[agent] aws_policy`, `[agent] aws_policy_file`, and per-profile `[[agent.aws_policies]]` (first match wins) attach an IAM scope-down policy (up to 2,048 bytes compacted) to the same `GetScopedCredentials` call, covering both environment variables and `fob exec --server`. People (and agents wanting an extra narrowing layer) can also pass `fob exec --scope-policy <path>`, which layers on top of any `[agent]` policy. Google accounts' and Azure tokens keep the provider's lifetime.
 
+What AWS documents about scoped credentials, and so about `max_ttl` and scope-down policies on these sessions:
+
+- **The permission is never implied.** `sts:GetScopedCredentials` must be allowed by the role's policies (`AdministratorAccess` allows it; a custom permission set may not), and an SCP may deny it above a lifetime with the `sts:DurationSeconds` condition key, so a `max_ttl` above an organisation's cap fails too. Try it once with `fob exec --scope-policy <file allowing everything> <profile> -- aws sts get-caller-identity` before relying on it.
+- **A scope-down does not follow into another role.** Scoped credentials that may call `sts:AssumeRole` can assume a role whose session has none of the scope-down, so an agent given a profile can still reach the roles that profile may assume, including ones `[agent] profiles` keeps from it. Deny `sts:AssumeRole*` in the policy for such profiles, as AWS's own deny-list example does.
+- **Some services refuse scoped credentials:** Amazon MemoryDB, AWS Quick, Amazon CloudSearch, Neptune before engine 1.2.0.0 and older OpenSearch Service software releases. Agents' calls to them fail while `max_ttl` or a policy applies.
+- **Cached KMS data keys:** services that cache data keys without the session's context may still decrypt data the session read recently, even when the policy removes the KMS permissions.
+- **Layers:** a session takes at most three scope-down policies, fewer when the session token grows too large (`PackedPolicyTooLarge`). fob adds at most two (the `[agent]` policy and `--scope-policy`); a `command` integration whose program already returns scoped credentials leaves less room.
+- **Revoking:** scoped credentials share their session's issue time, so revoking the role's active sessions revokes them too, and they cannot be revoked on their own; `fob revoke` only forgets them.
+
 ## Error codes
 
 When fob fails under an agent, the last line of stderr is `fob-error: ` and JSON with a `code`, the `message` and the values the code needs, so the agent acts on the code rather than the wording; people see only the message, and `OMNIFOB_ERROR_FORMAT=json` adds the line for scripts:

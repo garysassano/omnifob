@@ -192,6 +192,13 @@ pub(crate) async fn scoped_credentials(
         .map_err(|e| {
             let detail = aws_sdk_sts::error::DisplayErrorContext(&e).to_string();
             match sts_code(e.code()) {
+                Some("AccessDenied") if duration_seconds.is_some() => anyhow!(
+                    "scoping the credentials needs sts:GetScopedCredentials, which the role may \
+                     not call, or an SCP may cap the lifetime asked for (`sts:DurationSeconds`; \
+                     {} s here); allow it or ask for less, or remove the scope policy / \
+                     `[agent] max_ttl` ({detail})",
+                    duration_seconds.unwrap_or_default()
+                ),
                 Some("AccessDenied") => anyhow!(
                     "scoping the credentials needs sts:GetScopedCredentials, which the role may \
                      not call; allow it, or remove the scope policy / `[agent] max_ttl` ({detail})"
