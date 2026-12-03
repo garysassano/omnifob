@@ -778,7 +778,12 @@ async fn excluded_profiles_are_kept_from_agents_and_a_way_around_is_named() {
     let server = MockServer::start().await;
     let fob = Fob::new("exclude").with_server(&server);
     let base = format!(
-        "{}[integrations.acme.chained_rules.root]\nvia_role = \"Admin\"\n\n[agent]\nexclude_profiles = [\"acme/*/root\"]\n",
+        "{}[integrations.acme.chained_rules.root]\nvia_role = \"Admin\"\n\n\
+         [integrations.acme.cross_partition.gov-audit]\n\
+         via_account_id = \"111111111111\"\nvia_role = \"Admin\"\n\
+         role_arn = \"arn:aws-us-gov:iam::222222222222:role/GovAudit\"\n\
+         audience = \"omnifob\"\nregion = \"us-gov-west-1\"\n\n\
+         [agent]\nexclude_profiles = [\"acme/*/root\", \"acme/gov-audit/*\"]\n",
         portal_config("acme")
     );
     fob.write_config(&base);
@@ -786,7 +791,8 @@ async fn excluded_profiles_are_kept_from_agents_and_a_way_around_is_named() {
     mount_portal(&server, &[("111111111111", "Dev")]).await;
     fob.ok(&["sync"]);
 
-    // Agents see the kept profile marked, and are refused it.
+    // Agents see the kept profiles marked, are refused them, and are not
+    // told which open profile can walk around the exclusion.
     let output = fob.run_as_agent(&["list", "--json"]);
     assert!(output.status.success());
     let body: Value = serde_json::from_str(&texts(&output).0).unwrap();
@@ -800,29 +806,40 @@ async fn excluded_profiles_are_kept_from_agents_and_a_way_around_is_named() {
             .clone()
     };
     assert_eq!(open("acme/dev/root"), json!(false), "{body}");
+    assert_eq!(open("acme/gov-audit/GovAudit"), json!(false), "{body}");
     assert_eq!(open("acme/dev/Admin"), json!(true), "{body}");
+    let agent_warnings = body["warnings"].to_string();
+    assert!(!agent_warnings.contains("may assume"), "{agent_warnings}");
+    assert!(!agent_warnings.contains("may reach"), "{agent_warnings}");
     let error = error_line(&fob.run_as_agent(&["exec", "acme/dev/root", "--", "true"]));
     assert_eq!(error["code"], "not_open_to_agents", "{error}");
 
-    // The role it is assumed from is open to agents without a scope-down
-    // policy, so the warning names the way around the exclusion.
+    // For people, `fob list` names the open source profile and the STS action
+    // to deny for each kind of excluded role.
+    let (stdout, _) = fob.ok(&["list", "--json"]);
+    let body: Value = serde_json::from_str(&stdout).unwrap();
     let warnings = body["warnings"].to_string();
     assert!(
-        warnings.contains("acme/dev/Admin is open to agents and may assume acme/dev/root"),
+        warnings.contains("acme/dev/Admin is open to agents and may assume acme/dev/root")
+            && warnings.contains("sts:AssumeRole*"),
+        "{warnings}"
+    );
+    assert!(
+        warnings.contains("acme/dev/Admin is open to agents and may reach acme/gov-audit/GovAudit")
+            && warnings.contains("sts:GetWebIdentityToken"),
         "{warnings}"
     );
 
-    // A scope-down policy for the source answers it.
+    // A scope-down policy for the source answers both warnings.
     fob.write_config(&format!(
         "{base}[[agent.aws_policies]]\nprofiles = [\"acme/*/Admin\"]\n\
-         policy = '{{\"Version\":\"2012-10-17\",\"Statement\":[{{\"Effect\":\"Allow\",\"NotAction\":\"sts:AssumeRole*\",\"Resource\":\"*\"}}]}}'\n"
+         policy = '{{\"Version\":\"2012-10-17\",\"Statement\":[{{\"Effect\":\"Allow\",\"NotAction\":[\"sts:AssumeRole*\",\"sts:GetWebIdentityToken\"],\"Resource\":\"*\"}}]}}'\n"
     ));
     let (stdout, _) = fob.ok(&["list", "--json"]);
     let body: Value = serde_json::from_str(&stdout).unwrap();
-    assert!(
-        !body["warnings"].to_string().contains("may assume"),
-        "{body}"
-    );
+    let warnings = body["warnings"].to_string();
+    assert!(!warnings.contains("may assume"), "{warnings}");
+    assert!(!warnings.contains("may reach"), "{warnings}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

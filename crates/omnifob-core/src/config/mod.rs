@@ -962,6 +962,37 @@ mod tests {
                 "oneOf": [known, command],
             }),
         );
+        // `ChainedRule::role_name` uses a sentinel default internally to tell
+        // an omitted key from an explicit blank string; the schema has none.
+        definitions["ChainedRule"]["properties"]["role_name"]
+            .as_object_mut()
+            .unwrap()
+            .remove("default");
+        // Every integration's `browser` accepts either a built-in browser type
+        // (for editor completion) or any custom name defined in `[browsers]`.
+        definitions.insert(
+            "BrowserName".into(),
+            json!({
+                "anyOf": [
+                    { "enum": BrowserType::KNOWN, "type": "string" },
+                    { "type": "string" },
+                ],
+            }),
+        );
+        for variant in definitions["Integration"]["oneOf"].as_array_mut().unwrap() {
+            if let Some(prop) = variant["properties"]
+                .as_object_mut()
+                .and_then(|p| p.get_mut("browser"))
+            {
+                let description = prop.get("description").cloned();
+                let mut obj = serde_json::Map::new();
+                if let Some(desc) = description {
+                    obj.insert("description".into(), desc);
+                }
+                obj.insert("$ref".into(), json!("#/definitions/BrowserName"));
+                *prop = Value::Object(obj);
+            }
+        }
     }
 
     /// Draft 07 ignores every keyword next to `$ref`, descriptions too, so a

@@ -287,6 +287,34 @@
         }
       ]
     },
+    "BrowserName": {
+      "anyOf": [
+        {
+          "enum": [
+            "chrome",
+            "edge",
+            "brave",
+            "vivaldi",
+            "chromium",
+            "helium",
+            "thorium",
+            "opera",
+            "arc",
+            "firefox",
+            "zen",
+            "librewolf",
+            "waterfox",
+            "floorp",
+            "safari",
+            "orion"
+          ],
+          "type": "string"
+        },
+        {
+          "type": "string"
+        }
+      ]
+    },
     "ChainedRole": {
       "additionalProperties": false,
       "description": "A role assumed with the credentials of an Identity Center role.",
@@ -732,8 +760,12 @@
           "additionalProperties": false,
           "properties": {
             "browser": {
-              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
-              "type": "string"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/BrowserName"
+                }
+              ],
+              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's."
             },
             "chained": {
               "additionalProperties": {
@@ -810,8 +842,12 @@
               "type": "string"
             },
             "browser": {
-              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
-              "type": "string"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/BrowserName"
+                }
+              ],
+              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's."
             },
             "mfa_serial": {
               "description": "The user's MFA device; sessions then carry MFA, which roles requiring\nit accept.",
@@ -856,8 +892,12 @@
               "type": "string"
             },
             "browser": {
-              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
-              "type": "string"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/BrowserName"
+                }
+              ],
+              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's."
             },
             "login_region": {
               "description": "The Region signed in through; the refresh token works only there. It\nis also exported as `AWS_REGION` unless `region` is set.",
@@ -895,8 +935,12 @@
           "description": "A Google account (`type = \"gcp\"`), signed in the way `gcloud auth login`\nsigns in. Profiles are the account itself in each project, and service\naccounts it may impersonate.",
           "properties": {
             "browser": {
-              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
-              "type": "string"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/BrowserName"
+                }
+              ],
+              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's."
             },
             "client_id": {
               "description": "An OAuth client of your own (a Desktop app client) instead of the one\ngcloud ships. Both or neither.",
@@ -938,8 +982,12 @@
           "description": "A Microsoft Entra ID account (`type = \"azure\"`), signed in the way\n`az login` signs in. Profiles are the account in each subscription.",
           "properties": {
             "browser": {
-              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
-              "type": "string"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/BrowserName"
+                }
+              ],
+              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's."
             },
             "cloud": {
               "allOf": [
@@ -998,8 +1046,12 @@
               "type": "array"
             },
             "browser": {
-              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
-              "type": "string"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/BrowserName"
+                }
+              ],
+              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's."
             },
             "client_id": {
               "description": "`sign_in = \"oauth\"`: the OAuth client to sign in with.",
@@ -1071,8 +1123,12 @@
               "type": "array"
             },
             "browser": {
-              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
-              "type": "string"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/BrowserName"
+                }
+              ],
+              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's."
             },
             "ips": {
               "default": [],
@@ -1131,8 +1187,12 @@
               "type": "string"
             },
             "browser": {
-              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
-              "type": "string"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/BrowserName"
+                }
+              ],
+              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's."
             },
             "console": {
               "type": "string"
@@ -1225,8 +1285,12 @@
               "type": "string"
             },
             "browser": {
-              "description": "The browser in `[browsers]` that this integration's consoles open in;\nby default the system's.",
-              "type": "string"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/BrowserName"
+                }
+              ],
+              "description": "The browser in `[browsers]` that this integration's consoles open in;\nby default the system's."
             },
             "command": {
               "description": "The program and its arguments, run without a shell. The program is a\nname looked up on `PATH`, an absolute path or one under `~/`.\n`{ttl_seconds}` in an argument becomes the lifetime asked for, which\nneeds `ttl`.",
@@ -1280,8 +1344,12 @@
           "description": "One GitHub account, whose token gh, git and other tools get.",
           "properties": {
             "browser": {
-              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
-              "type": "string"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/BrowserName"
+                }
+              ],
+              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's."
             },
             "client_id": {
               "description": "The client ID of the OAuth app registered on this account, for\n`oauth_app = \"own\"`; setting it alone means `own`.",
@@ -1320,8 +1388,12 @@
           "description": "One GitHub account, whose token gh, git and other tools get.",
           "properties": {
             "browser": {
-              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
-              "type": "string"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/BrowserName"
+                }
+              ],
+              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's."
             },
             "owner": {
               "description": "The account or organisation a fine-grained token is for; by default\nyour own account.",
@@ -1361,8 +1433,12 @@
           "description": "One GitHub account, whose token gh, git and other tools get.",
           "properties": {
             "browser": {
-              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's.",
-              "type": "string"
+              "allOf": [
+                {
+                  "$ref": "#/definitions/BrowserName"
+                }
+              ],
+              "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's."
             },
             "sign_in": {
               "const": "app",
