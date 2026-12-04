@@ -5,6 +5,8 @@ Status: 🆕 not looked at yet, 👀 watching, ⬜ wanted, ✅ done, ➖ does no
 
 | Date | Item | Status | Changelog | Blog | Notes |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-03 | GitHub Copilot server-to-server authentication is now generally available | 🆕 | [Changelog](https://github.blog/changelog/2026-12-03-github-copilot-server-to-server-authentication-is-now-generally-available/) |  | |
+| 2026-12-02 | Per-model token breakdown in the AI usage REST API | 🆕 | [Changelog](https://github.blog/changelog/2026-12-02-per-model-token-breakdown-in-the-ai-usage-rest-api/) |  | |
 | 2026-11-30 | Deprecating redirect URI fragments for OAuth and GitHub Apps | 🆕 | [Changelog](https://github.blog/changelog/2026-11-30-deprecating-redirect-uri-fragments-for-oauth-and-github-apps/) |  | |
 | 2026-11-20 | GitHub Enterprise Server 3.23 release candidate | ➖ | [Changelog](https://github.blog/changelog/2026-11-20-github-enterprise-server-3-23-release-candidate/) |  | |
 | 2026-11-17 | GitHub Copilot CLI adds Microsoft Entra sign-in as a preview | ➖ | [Changelog](https://github.blog/changelog/2026-11-17-github-copilot-cli-adds-microsoft-entra-sign-in-as-a-preview/) |  | |

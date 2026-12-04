@@ -5,6 +5,7 @@ Status: 🆕 not looked at yet, 👀 watching, ⬜ wanted, ✅ done, ➖ does no
 
 | Date | Item | Status | Changelog | Blog | Notes |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-02 | Stream - Clip videos, get caption files, and customize signed tokens with the Stream binding | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-02-stream-binding-clips-captions-tokens/) |  | |
 | 2026-11-25 | Basin Pipelines, Basin - Pipelines Sink credentials can now be updated | ➖ | [Changelog](https://developers.cloudflare.com/changelog/post/2026-11-25-update-sink-credentials-and-pipelines/) |  | |
 | 2026-11-25 | Billing, Cloudflare CLI, Agents - Activate Cloudflare subscriptions from the CLI and MCP | ➖ | [Changelog](https://developers.cloudflare.com/changelog/post/2026-11-25-activate-pay-as-you-go-cli-mcp/) |  | |
 | 2026-11-24 | Cloudflare Fundamentals - Set up two-factor authentication without a password | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-11-24-2fa-enrollment-email-verification/) |  | |
