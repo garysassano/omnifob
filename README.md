@@ -39,7 +39,7 @@ cargo binstall omnifob                   # prebuilt binary
 cargo install --locked omnifob           # from source
 ```
 
-[Releases](https://github.com/garysassano/omnifob/releases) have binaries for Linux (x86_64 and ARM64, static), macOS (Apple Silicon and Intel) and Windows (x86_64 and ARM64), with build provenance. Each installs two names for the same binary: `fob` for daily use and `omnifob` for scripts.
+[Releases](https://github.com/garysassano/omnifob/releases) have binaries for Linux (x86_64 and ARM64, static), macOS (Apple Silicon and Intel) and Windows (x86_64 and ARM64), with build provenance (check a download with `gh attestation verify <file> --repo garysassano/omnifob`). Each installs two names for the same binary: `fob` for daily use and `omnifob` for scripts.
 
 ## Quick start
 
