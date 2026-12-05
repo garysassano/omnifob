@@ -5,6 +5,7 @@ Status: 🆕 not looked at yet, 👀 watching, ⬜ wanted, ✅ done, ➖ does no
 
 | Date | Item | Status | Changelog | Blog | Notes |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-04 | New GitHub Apps and OAuth apps require expiring user tokens | 🆕 | [Changelog](https://github.blog/changelog/2026-12-04-require-expiring-user-tokens-for-new-github-apps-and-oauth-apps-ga-ga/) |  | |
 | 2026-12-03 | GitHub Copilot server-to-server authentication is now generally available | 🆕 | [Changelog](https://github.blog/changelog/2026-12-03-github-copilot-server-to-server-authentication-is-now-generally-available/) |  | |
 | 2026-12-02 | Per-model token breakdown in the AI usage REST API | 🆕 | [Changelog](https://github.blog/changelog/2026-12-02-per-model-token-breakdown-in-the-ai-usage-rest-api/) |  | |
 | 2026-11-30 | Deprecating redirect URI fragments for OAuth and GitHub Apps | 🆕 | [Changelog](https://github.blog/changelog/2026-11-30-deprecating-redirect-uri-fragments-for-oauth-and-github-apps/) |  | |
