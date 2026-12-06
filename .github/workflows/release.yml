@@ -96,7 +96,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup Rust
-        uses: jdx/mise-action@v4
+        uses: jdx/mise-action@v5
         env:
           MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:

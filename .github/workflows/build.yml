@@ -46,7 +46,7 @@ jobs:
       # No Actions cache in a workflow that builds release binaries.
       - name: Setup tools (musl)
         if: contains(matrix.target, 'musl')
-        uses: jdx/mise-action@v4
+        uses: jdx/mise-action@v5
         env:
           MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:
@@ -59,7 +59,7 @@ jobs:
             "github:rust-cross/cargo-zigbuild" = "0.24.1"
       - name: Setup tools
         if: ${{ !contains(matrix.target, 'musl') }}
-        uses: jdx/mise-action@v4
+        uses: jdx/mise-action@v5
         env:
           MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:
