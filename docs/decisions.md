@@ -755,3 +755,5 @@ The note does not live in the keychain beside the token, marked as ended: that w
 Rust 1.100 stabilised Cargo's own lints, configured in `[lints.cargo]`. The workspace denies `unused_dependencies`, `unused_workspace_dependencies` and `unused_workspace_package_fields`: they warn by default, and `RUSTFLAGS=-D warnings` in CI applies only to rustc, so a warning would pass unseen. `unused_dependencies` does not check `[dev-dependencies]`, which no CI job covers; `cargo shear` does, for an occasional manual sweep.
 
 The same refresh moves to jiff 1, whose `Zoned` became `ZonedDateTime` (`to_zoned` became `to_zoned_datetime`).
+
+After the refresh, a debug build of `fob` overflowed the 1 MiB main-thread stack that Windows reserves, before doing anything: `fob --version` alone needs about 1.25 MiB unoptimised (clap's parser), and the command futures add more. A build script now links the binaries with an 8 MiB stack on Windows, the size Linux and macOS give the main thread, so all three behave alike and release builds keep the same headroom. `main` also boxes the `run` future, so no command's state sits on that stack.

@@ -100,7 +100,9 @@ pub fn main() -> ExitCode {
     // a config that does not load included, as `env` does. Other commands
     // return 3 when sign-in is required (`Code::LoginRequired`), else 1.
     let is_exec = matches!(cli.command, Command::Exec { .. });
-    match runtime.block_on(run(cli)) {
+    // Boxed: `run` holds every command's future, which in a debug build is
+    // large enough to matter on the main thread's stack (see `build.rs`).
+    match runtime.block_on(Box::pin(run(cli))) {
         Ok(code) => {
             #[cfg(windows)]
             if let Some(code) = exec::WHOLE_EXIT_CODE.get() {
