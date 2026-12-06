@@ -43,19 +43,31 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
-      - if: contains(matrix.target, 'musl')
-        uses: mlugg/setup-zig@v2
+      # No Actions cache in a workflow that builds release binaries.
+      - name: Setup tools (musl)
+        if: contains(matrix.target, 'musl')
+        uses: jdx/mise-action@v5
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:
-          version: 0.17.0
-          # No Actions cache in a workflow that builds release binaries.
-          use-cache: false
-      - if: contains(matrix.target, 'musl')
-        uses: taiki-e/install-action@v2
+          cache: false
+          mise_dir: ${{ runner.temp }}/mise
+          mise_toml: |
+            [tools]
+            rust = { version = "stable", profile = "minimal", targets = "${{ matrix.target }}" }
+            zig = "0.17.1"
+            "github:rust-cross/cargo-zigbuild" = "0.24.1"
+      - name: Setup tools
+        if: ${{ !contains(matrix.target, 'musl') }}
+        uses: jdx/mise-action@v5
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:
-          tool: cargo-zigbuild@0.24.1
-          fallback: none
+          cache: false
+          mise_dir: ${{ runner.temp }}/mise
+          mise_toml: |
+            [tools]
+            rust = { version = "stable", profile = "minimal", targets = "${{ matrix.target }}" }
       - name: Build
         shell: bash
         env:

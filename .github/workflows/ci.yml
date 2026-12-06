@@ -37,16 +37,25 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-      - name: Format
-        run: cargo fmt --all --check
-      - name: Clippy
-        run: cargo clippy --locked --all-targets
+      - name: Setup tools
+        uses: jdx/mise-action@v5
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
+        with:
+          mise_dir: ${{ runner.temp }}/mise
+          mise_toml: |
+            [tools]
+            rust = { version = "stable", profile = "minimal", components = "clippy,rustfmt" }
+            mbx = "latest"
+      - name: Cache Cargo with mbx
+        uses: jdx/mr-boxington-action@v1
+      - parallel:
+          - name: Format
+            run: cargo fmt --all --check
+          - name: Clippy
+            run: mbx clippy --locked --all-targets
       - name: Test
-        run: cargo test --locked
+        run: mbx test --locked
 
   # The library's documentation, and both crates as crates.io would get them.
   docs:
@@ -60,16 +69,32 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-      - name: Docs
+      - name: Setup tools
+        uses: jdx/mise-action@v5
         env:
-          RUSTDOCFLAGS: -D warnings
-        run: cargo doc --workspace --no-deps --locked
-      - name: Package
-        run: cargo package --workspace --locked --no-verify
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
+        with:
+          mise_dir: ${{ runner.temp }}/mise
+          add_shims_to_path: false
+          mise_toml: |
+            [tools]
+            rust = { version = "stable", profile = "minimal" }
+            mbx = "latest"
+      - name: Clean generated mise.toml for packaging
+        run: rm -f mise.toml
+      - name: Cache Cargo with mbx
+        uses: jdx/mr-boxington-action@v1
+        with:
+          cache-key-suffix: docs
+      - parallel:
+          - name: Docs
+            env:
+              RUSTDOCFLAGS: -D warnings
+            run: mbx doc --workspace --no-deps --locked
+          - name: Package
+            env:
+              CARGO_TARGET_DIR: ${{ runner.temp }}/package-target
+            run: cargo package --workspace --locked --no-verify
 
   msrv:
     name: MSRV (${{ matrix.os }})
@@ -86,18 +111,31 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install the declared minimum Rust
+      - name: Read MSRV
+        id: msrv
         shell: bash
         run: |
           msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
           test -n "$msrv" || { echo "::error::no rust-version in Cargo.toml"; exit 1; }
-          rustup toolchain install "$msrv" --profile minimal && rustup default "$msrv"
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
+          echo "version=$msrv" >> "$GITHUB_OUTPUT"
+      - name: Setup tools
+        uses: jdx/mise-action@v5
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
+        with:
+          mise_dir: ${{ runner.temp }}/mise
+          mise_toml: |
+            [tools]
+            rust = { version = "${{ steps.msrv.outputs.version }}", profile = "minimal" }
+            mbx = "latest"
+      - name: Cache Cargo with mbx
+        uses: jdx/mr-boxington-action@v1
+        with:
+          cache-key-suffix: msrv
       - name: Check
-        run: cargo check --locked --all-targets
+        run: mbx check --locked --all-targets
 
-  # Markdown and YAML formatting, and the one shell script.
+  # Markdown and YAML formatting, shell scripts, and news tracker tables.
   lint:
     name: Lint
     if: >-
@@ -109,16 +147,22 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: biomejs/setup-biome@v2
+      - name: Setup tools
+        uses: jdx/mise-action@v5
         with:
-          # The version whose schema biome.json names.
-          version: 2.6.9
-      - name: Biome
-        run: biome check .
-      - name: ShellCheck
-        run: shellcheck docs/tools/refresh.sh docs/news/update.sh docs/news/check.sh
-      - name: News tracker tables
-        run: docs/news/check.sh
+          mise_dir: ${{ runner.temp }}/mise
+          mise_toml: |
+            [tools]
+            # The version whose schema biome.json names.
+            biome = "2.6.9"
+            shellcheck = "latest"
+      - parallel:
+          - name: Biome
+            run: biome check .
+          - name: ShellCheck
+            run: shellcheck docs/tools/refresh.sh docs/news/update.sh docs/news/check.sh
+          - name: News tracker tables
+            run: docs/news/check.sh
 
   # Every release target, built and packaged as a tag would build it, so a
   # new target or a release-profile change fails here rather than at release.
@@ -139,13 +183,15 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
-      # A prebuilt binary rather than cargo-deny-action, whose Docker image
-      # builds from a base the actions lockfile cannot pin.
-      - uses: taiki-e/install-action@v2
+      - name: Setup tools
+        uses: jdx/mise-action@v5
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:
-          tool: cargo-deny
-          fallback: none
+          mise_dir: ${{ runner.temp }}/mise
+          mise_toml: |
+            [tools]
+            rust = { version = "stable", profile = "minimal" }
+            cargo-deny = "latest"
       # deny.toml sets all-features for the graph.
       - run: cargo deny --locked check
