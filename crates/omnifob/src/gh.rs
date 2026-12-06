@@ -2,12 +2,13 @@
 //! repository it acts on, with the guards of a hand-written gh wrapper.
 //!
 //! The account comes from, in order: a GitHub profile `fob exec` or
-//! `fob use` named; the owner of a repository the command names (`-R`,
-//! `GH_REPO`, a github.com URL, `gh repo clone owner/repo`, `gh api
-//! repos/owner/...`), matched against each account's login and
-//! organisations; the current repository, through the username git's
-//! `includeIf` sets for it, as git itself chooses. Anything else is refused
-//! with what to do, rather than guessing an account.
+//! `fob use` named; the owner of a repository or account the command names
+//! (`-R`, `GH_REPO`, `--resource`, a github.com URL, `--owner`, `--org`,
+//! `gh repo clone|create|list|...`, `gh api (repos|orgs|users)/owner/...`),
+//! matched against each account's login and organisations; the current
+//! repository, through the username git's `includeIf` sets for it, as git
+//! itself chooses. Anything else is refused with what to do, rather than
+//! guessing an account.
 //!
 //! gh never signs in or prints a token here: `gh auth` passes only for
 //! `status` and help, without `--show-token`, and aliases are expanded
@@ -301,7 +302,7 @@ fn parse_url_spec(spec: &str) -> Option<(String, Option<String>)> {
             if host.eq_ignore_ascii_case("api.github.com") {
                 let mut parts = path.trim_start_matches('/').split('/');
                 let owner = match (parts.next(), parts.next()) {
-                    (Some("repos" | "orgs"), Some(owner)) => {
+                    (Some("repos" | "orgs" | "users"), Some(owner)) => {
                         let owner = owner.split(['?', '#']).next().unwrap_or_default();
                         omnifob_core::config::check_login(owner)
                             .ok()
@@ -370,12 +371,12 @@ fn parse_repo_spec(spec: &str) -> Option<(Option<String>, Option<String>)> {
     }
 }
 
-/// Which GitHub host and (for github.com) repository owner a `gh` command
-/// targets.
+/// Which GitHub host and (for github.com) repository or account owners a `gh`
+/// command targets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TargetHost {
-    /// A github.com command naming an owner or organisation.
-    GitHubOwner(String),
+    /// A github.com command naming one or more owners or organisations.
+    GitHubOwners(Vec<String>),
     /// A github.com command naming no owner.
     GitHub,
     /// A non-github.com GitHub Enterprise host.
@@ -465,6 +466,13 @@ fn takes_value_long(flag: &str) -> bool {
             | "--add-project"
             | "--remove-project"
             | "--merge-method"
+            | "--resource"
+            | "--url"
+            | "--count"
+            | "--subscription"
+            | "--timeout"
+            | "--fork-name"
+            | "--ref"
     )
 }
 
@@ -493,9 +501,42 @@ fn takes_value_short(flag: &str, is_auth: bool) -> bool {
     )
 }
 
-/// Resolves which host and (for github.com) repository owner a `gh` command
-/// targets, inspecting `-R`/`--repo`, `--hostname`, `GH_REPO`, `GH_HOST`,
-/// standalone URL arguments, `gh repo <subcmd> <repo>`, and `gh api` paths.
+/// Normalises raw `--owner` / `--org` / `-o` flag values into distinct valid
+/// GitHub logins (case-insensitively, preserving first-seen order).
+///
+/// `--owner` accepts comma-separated lists (as in `gh search`), so `split_commas`
+/// splits on `,`. If any value is `@me`, returns empty so the current
+/// directory's account is not overridden.
+fn parse_owner_flags(flags: &[(&str, bool)]) -> Vec<String> {
+    let mut owners: Vec<String> = Vec::new();
+    for &(raw, split_commas) in flags {
+        let items: Vec<&str> = if split_commas {
+            raw.split(',').collect()
+        } else {
+            vec![raw]
+        };
+        for item in items {
+            let item = item.trim();
+            if item.is_empty() {
+                continue;
+            }
+            if item.eq_ignore_ascii_case("@me") {
+                return Vec::new();
+            }
+            if omnifob_core::config::check_login(item).is_ok()
+                && !owners.iter().any(|o| o.eq_ignore_ascii_case(item))
+            {
+                owners.push(item.to_string());
+            }
+        }
+    }
+    owners
+}
+
+/// Resolves which host and (for github.com) owners a `gh` command targets,
+/// inspecting `-R`/`--repo`, `--hostname`, `GH_REPO`, `GH_HOST`, `--resource`,
+/// `--owner`/`--org` (and `-o` on commands where it means org or owner),
+/// standalone URL arguments, `gh repo <subcmd>`, and `gh api` paths.
 pub(crate) fn resolve_target(
     args: &[String],
     gh_repo: Option<&str>,
@@ -505,9 +546,16 @@ pub(crate) fn resolve_target(
         .map(str::trim)
         .filter(|h| !h.is_empty() && !is_github_dot_com(h))
         .map(str::to_string);
-    let is_auth = command_index(args).is_some_and(|i| args[i] == "auth");
+    let cmd = command_index(args).map(|i| args[i].as_str());
+    let is_auth = cmd == Some("auth");
+    let short_o_is_org = matches!(
+        cmd,
+        Some("codespace" | "attestation" | "ruleset" | "rs" | "secret" | "status" | "variable")
+    );
     let mut repo_flag: Option<&str> = None;
     let mut host_flag: Option<&str> = None;
+    let mut resource_flag: Option<&str> = None;
+    let mut owner_flags: Vec<(&str, bool)> = Vec::new();
     let mut positional: Vec<&str> = Vec::new();
     let mut i = 0;
     let mut after_double_dash = false;
@@ -560,6 +608,53 @@ pub(crate) fn resolve_target(
             i += 1;
             continue;
         }
+        if arg == "--resource" {
+            if let Some(v) = args.get(i + 1) {
+                resource_flag = Some(v.as_str());
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--resource=") {
+            resource_flag = Some(v);
+            i += 1;
+            continue;
+        }
+        if arg == "--owner" || arg == "--org" {
+            if let Some(v) = args.get(i + 1) {
+                owner_flags.push((v.as_str(), arg == "--owner"));
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--owner=") {
+            owner_flags.push((v, true));
+            i += 1;
+            continue;
+        }
+        if let Some(v) = arg.strip_prefix("--org=") {
+            owner_flags.push((v, false));
+            i += 1;
+            continue;
+        }
+        if short_o_is_org && arg == "-o" {
+            if let Some(v) = args.get(i + 1) {
+                owner_flags.push((v.as_str(), false));
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if short_o_is_org && let Some(v) = arg.strip_prefix("-o").filter(|v| !v.is_empty()) {
+            owner_flags.push((v.strip_prefix('=').unwrap_or(v), false));
+            i += 1;
+            continue;
+        }
         if arg.starts_with("--") {
             if !arg.contains('=') && takes_value_long(arg) {
                 i += 2;
@@ -586,22 +681,32 @@ pub(crate) fn resolve_target(
         return TargetHost::Enterprise(host.to_string());
     }
 
+    let flag_owners = parse_owner_flags(&owner_flags);
+
     // Explicit `-R`/`--repo` takes precedence over `GH_REPO` (even when it
-    // targets a non-github.com host).
+    // targets a non-github.com host). When `--repo` carries only a repository
+    // name without an owner (as in `gh project link --owner OWNER --repo REPO`),
+    // fall through to `--owner` rather than ignoring it.
     if let Some(spec) = repo_flag {
         if let Some((explicit_host, owner)) = parse_repo_spec(spec) {
             if let Some(host) = explicit_host {
                 if !is_github_dot_com(&host) {
                     return TargetHost::Enterprise(host);
                 }
-                return owner.map_or(TargetHost::GitHub, TargetHost::GitHubOwner);
+                return owner.map_or(TargetHost::GitHub, |o| TargetHost::GitHubOwners(vec![o]));
             }
             if let Some(host) = default_enterprise {
                 return TargetHost::Enterprise(host);
             }
-            return owner.map_or(TargetHost::GitHub, TargetHost::GitHubOwner);
+            return owner.map_or(TargetHost::GitHub, |o| TargetHost::GitHubOwners(vec![o]));
         }
-        return default_enterprise.map_or(TargetHost::GitHub, TargetHost::Enterprise);
+        if let Some(host) = default_enterprise {
+            return TargetHost::Enterprise(host);
+        }
+        if !flag_owners.is_empty() {
+            return TargetHost::GitHubOwners(flag_owners);
+        }
+        return TargetHost::GitHub;
     }
 
     if let Some(spec) = gh_repo
@@ -611,22 +716,39 @@ pub(crate) fn resolve_target(
             if !is_github_dot_com(&host) {
                 return TargetHost::Enterprise(host);
             }
-            return owner.map_or(TargetHost::GitHub, TargetHost::GitHubOwner);
+            return owner.map_or(TargetHost::GitHub, |o| TargetHost::GitHubOwners(vec![o]));
         }
         if let Some(host) = default_enterprise {
             return TargetHost::Enterprise(host);
         }
-        return owner.map_or(TargetHost::GitHub, TargetHost::GitHubOwner);
+        return owner.map_or(TargetHost::GitHub, |o| TargetHost::GitHubOwners(vec![o]));
     }
 
-    // Standalone URLs or SCP SSH URLs in positional arguments.
+    // Explicit `--resource` URL (e.g., `gh event listen --resource <url>`).
+    if let Some(spec) = resource_flag
+        && let Some((host, owner)) = parse_url_spec(spec)
+    {
+        if !is_github_dot_com(&host) {
+            return TargetHost::Enterprise(host);
+        }
+        if let Some(owner) = owner {
+            return TargetHost::GitHubOwners(vec![owner]);
+        }
+    }
+
+    // Standalone URLs or SCP SSH URLs in positional arguments. When an
+    // explicit `--org`/`--owner` is also passed (e.g., `gh repo fork <url>
+    // --org my-org`), prefer the destination org/owner on github.com.
     for arg in &positional {
         if let Some((host, owner)) = parse_url_spec(arg) {
             if !is_github_dot_com(&host) {
                 return TargetHost::Enterprise(host);
             }
+            if !flag_owners.is_empty() {
+                return TargetHost::GitHubOwners(flag_owners);
+            }
             if let Some(owner) = owner {
-                return TargetHost::GitHubOwner(owner);
+                return TargetHost::GitHubOwners(vec![owner]);
             }
         }
     }
@@ -635,25 +757,37 @@ pub(crate) fn resolve_target(
         return TargetHost::Enterprise(host);
     }
 
+    if !flag_owners.is_empty() {
+        return TargetHost::GitHubOwners(flag_owners);
+    }
+
     match positional.as_slice() {
         [
             "repo",
-            "clone" | "view" | "fork" | "edit" | "delete" | "archive" | "unarchive" | "sync",
+            "create" | "new" | "clone" | "view" | "fork" | "edit" | "delete" | "archive"
+            | "unarchive" | "sync",
             repo,
             ..,
         ] => match parse_repo_spec(repo) {
             Some((Some(host), _)) if !is_github_dot_com(&host) => TargetHost::Enterprise(host),
-            Some((_, Some(owner))) => TargetHost::GitHubOwner(owner),
+            Some((_, Some(owner))) => TargetHost::GitHubOwners(vec![owner]),
             _ => TargetHost::GitHub,
         },
+        ["repo", "list" | "ls", owner, ..] => {
+            if omnifob_core::config::check_login(owner).is_ok() {
+                TargetHost::GitHubOwners(vec![(*owner).to_string()])
+            } else {
+                TargetHost::GitHub
+            }
+        }
         ["api", path, ..] => {
             let path = path.trim_start_matches('/');
             let mut parts = path.split('/');
             match (parts.next(), parts.next()) {
-                (Some("repos" | "orgs"), Some(owner)) => {
+                (Some("repos" | "orgs" | "users"), Some(owner)) => {
                     let owner = owner.split(['?', '#']).next().unwrap_or_default();
                     if omnifob_core::config::check_login(owner).is_ok() {
-                        TargetHost::GitHubOwner(owner.to_string())
+                        TargetHost::GitHubOwners(vec![owner.to_string()])
                     } else {
                         TargetHost::GitHub
                     }
@@ -665,13 +799,21 @@ pub(crate) fn resolve_target(
     }
 }
 
-/// The owner of the repository or organisation a gh command names, if it
-/// names one on github.com.
+/// The single owner a gh command names on github.com, if it names exactly one.
 #[cfg(test)]
 pub(crate) fn named_owner(args: &[String], gh_repo: Option<&str>) -> Option<String> {
     match resolve_target(args, gh_repo, None) {
-        TargetHost::GitHubOwner(owner) => Some(owner),
-        TargetHost::GitHub | TargetHost::Enterprise(_) => None,
+        TargetHost::GitHubOwners(mut owners) if owners.len() == 1 => owners.pop(),
+        TargetHost::GitHubOwners(_) | TargetHost::GitHub | TargetHost::Enterprise(_) => None,
+    }
+}
+
+/// All owners a gh command names on github.com.
+#[cfg(test)]
+pub(crate) fn named_owners(args: &[String], gh_repo: Option<&str>) -> Vec<String> {
+    match resolve_target(args, gh_repo, None) {
+        TargetHost::GitHubOwners(owners) => owners,
+        TargetHost::GitHub | TargetHost::Enterprise(_) => Vec::new(),
     }
 }
 
@@ -708,8 +850,9 @@ pub(crate) struct FailedAccount {
 }
 
 /// Picks the account for a gh command: the explicit profile, else the one
-/// account that owns or belongs to `owner`, else the current repository's.
-/// Several accounts for `owner` are narrowed to the current repository's.
+/// account that owns or belongs to any named owner in `owners`, else the
+/// current repository's. Several accounts matching `owners` are narrowed to
+/// the current repository's.
 ///
 /// Accounts whose sign-in failed to load are skipped when another account
 /// handles the command, and fail with cause and fix only when the failed
@@ -718,7 +861,7 @@ pub(crate) fn pick(
     accounts: &[Account],
     failed: &[FailedAccount],
     explicit: Option<&str>,
-    owner: Option<&str>,
+    owners: &[String],
     here: impl FnOnce() -> Here,
 ) -> anyhow::Result<String> {
     if let Some(id) = explicit {
@@ -734,23 +877,33 @@ pub(crate) fn pick(
             );
         }
     }
-    let owning: Vec<&Account> = owner
-        .map(|o| accounts.iter().filter(|a| a.owns(o)).collect())
-        .unwrap_or_default();
+    let owning: Vec<&Account> = if owners.is_empty() {
+        Vec::new()
+    } else {
+        accounts
+            .iter()
+            .filter(|a| owners.iter().any(|o| a.owns(o)))
+            .collect()
+    };
     if let [one] = owning.as_slice() {
         return Ok(one.profile.clone());
     }
-    if owning.is_empty()
-        && let Some(owner) = owner
-    {
-        let failed_owning: Vec<&FailedAccount> =
-            failed.iter().filter(|f| f.account.owns(owner)).collect();
+    if owning.is_empty() && !owners.is_empty() {
+        let failed_owning: Vec<&FailedAccount> = failed
+            .iter()
+            .filter(|f| owners.iter().any(|o| f.account.owns(o)))
+            .collect();
         if !failed_owning.is_empty() {
             let details: Vec<String> = failed_owning
                 .iter()
                 .map(|f| {
+                    let matched = owners
+                        .iter()
+                        .find(|o| f.account.owns(o))
+                        .map(String::as_str)
+                        .unwrap_or_default();
                     format!(
-                        "could not read the sign-in of '{}' (for {owner}): {}; unlock the keychain or run `fob login {}`",
+                        "could not read the sign-in of '{}' (for {matched}): {}; unlock the keychain or run `fob login {}`",
                         f.integration, f.error, f.integration
                     )
                 })
@@ -768,7 +921,7 @@ pub(crate) fn pick(
         let ids: Vec<&str> = owning.iter().map(|a| a.profile.as_str()).collect();
         bail!(
             "several of your GitHub accounts belong to {}: {}; run gh in a repository of the one to use, or name it with `fob exec <profile> -- gh ...`",
-            owner.unwrap_or_default(),
+            owners.join(", "),
             ids.join(", ")
         );
     }
@@ -1157,7 +1310,7 @@ impl App {
             std::env::var("GH_REPO").ok().as_deref(),
             std::env::var("GH_HOST").ok().as_deref(),
         );
-        let owner = match target {
+        let owners = match target {
             TargetHost::Enterprise(host) => {
                 tracing::debug!("gh targets GitHub Enterprise host {host}; passing through");
                 let mut cmd = Command::new(&gh);
@@ -1166,8 +1319,8 @@ impl App {
                 cmd.env(SHIM_DEPTH_VAR, &next_depth);
                 return crate::exec::run_replacing(cmd, &gh.display().to_string());
             }
-            TargetHost::GitHubOwner(owner) => Some(owner),
-            TargetHost::GitHub => None,
+            TargetHost::GitHubOwners(owners) => owners,
+            TargetHost::GitHub => Vec::new(),
         };
         if TOKEN_VARS[..2]
             .iter()
@@ -1192,7 +1345,7 @@ impl App {
             &accounts,
             &failed,
             explicit.as_deref(),
-            owner.as_deref(),
+            &owners,
             || match self.account_here() {
                 Ok((here, more)) => {
                     for u in more {
@@ -1478,10 +1631,16 @@ quoted: \"pr list --search \\\"is:open\\\"\"
         for none in [
             "pr list",
             "api user",
+            "api users",
             "repo list",
+            "repo list -L 50",
+            "repo create my-repo --public",
             "pr list -R ghe.example.com/acme/web",
             "pr view 12",
-            "repo create acme/web",
+            "project list --owner @me",
+            "search repos --owner @me --owner acme",
+            "repo read-file README.md -o acme",
+            "search repos -- --owner acme",
         ] {
             assert_eq!(owner(none), None, "{none}");
         }
@@ -1520,7 +1679,130 @@ quoted: \"pr list --search \\\"is:open\\\"\"
                 None,
                 Some("ghe.example.com")
             ),
-            TargetHost::GitHubOwner("acme".to_string())
+            TargetHost::GitHubOwners(vec!["acme".to_string()])
+        );
+    }
+
+    #[test]
+    fn owner_only_commands_and_resource_urls_give_the_owner() {
+        let owner = |text: &str| named_owner(&args(text), None);
+        // `gh api users/OWNER/...` and `https://api.github.com/users/OWNER/...`
+        for cmd in [
+            "api users/acme/repos",
+            "api /users/acme",
+            "api users/acme?per_page=100",
+            "api https://api.github.com/users/acme/repos",
+            "api https://api.github.com/users/acme?foo=1",
+        ] {
+            assert_eq!(owner(cmd).as_deref(), Some("acme"), "{cmd}");
+        }
+        // `gh repo list OWNER` (and `ls`) and `gh repo create OWNER/REPO` (and `new`)
+        for cmd in [
+            "repo list acme",
+            "repo ls acme --limit 100",
+            "repo list -L 50 acme",
+            "repo list --visibility public acme",
+            "repo create acme/web --public",
+            "repo new acme/web --private",
+            "repo create --template other/tpl acme/web --public",
+        ] {
+            assert_eq!(owner(cmd).as_deref(), Some("acme"), "{cmd}");
+        }
+        // `--owner` / `--org` and `-o` where it means org or owner
+        for cmd in [
+            "search repos --owner acme",
+            "search repos --owner=acme --visibility=public",
+            "search issues --owner acme bug",
+            "search prs --owner=acme",
+            "search code --owner acme foo",
+            "search commits --owner acme fix",
+            "project list --owner acme",
+            "project view 1 --owner=acme",
+            "project item-add 1 --owner acme --url https://github.com/other/repo/issues/5",
+            "project link 1 --owner acme --repo my_repo",
+            "secret list --org acme",
+            "secret set TOKEN --org=acme",
+            "secret list -o acme",
+            "secret list -oacme",
+            "variable list --org acme",
+            "variable get VAR -o acme",
+            "ruleset list --org acme",
+            "rs ls -o acme",
+            "attestation verify foo.tar.gz --owner acme",
+            "attestation download foo.tar.gz -o acme",
+            "codespace list -o acme",
+            "status -o acme",
+            "repo fork upstream/project --org acme",
+            "repo fork https://github.com/upstream/project --org acme",
+        ] {
+            assert_eq!(owner(cmd).as_deref(), Some("acme"), "{cmd}");
+        }
+        // `--resource` URLs (both space-separated and `=`)
+        for cmd in [
+            "event listen --resource https://github.com/acme/web/pull/12 --event com.github.pull_request.state.changed.v1",
+            "event listen --resource=https://github.com/acme/web/pull/12 --timeout 5m",
+            "event subscription create --resource=https://github.com/acme/web/pull/12",
+            "event listen --resource=https://api.github.com/repos/acme/web/pulls/12",
+        ] {
+            assert_eq!(owner(cmd).as_deref(), Some("acme"), "{cmd}");
+        }
+        // Multiple `--owner` values (repeated and comma-separated), deduplicated case-insensitively.
+        assert_eq!(
+            named_owner(&args("search repos --owner acme --owner ACME"), None).as_deref(),
+            Some("acme")
+        );
+        assert_eq!(
+            named_owners(&args("search repos --owner acme --owner beta"), None),
+            vec!["acme", "beta"]
+        );
+        assert_eq!(
+            named_owners(&args("search repos --owner=acme,beta"), None),
+            vec!["acme", "beta"]
+        );
+        // Non-github.com hosts still resolve as Enterprise.
+        assert_eq!(
+            resolve_target(
+                &args("repo create ghe.example.com/acme/web --public"),
+                None,
+                None
+            ),
+            TargetHost::Enterprise("ghe.example.com".to_string())
+        );
+        assert_eq!(
+            resolve_target(
+                &args("event listen --resource=https://ghe.example.com/acme/web/pull/1"),
+                None,
+                None
+            ),
+            TargetHost::Enterprise("ghe.example.com".to_string())
+        );
+        assert_eq!(
+            resolve_target(
+                &args("search repos --owner acme"),
+                None,
+                Some("ghe.example.com")
+            ),
+            TargetHost::Enterprise("ghe.example.com".to_string())
+        );
+        assert_eq!(
+            resolve_target(&args("api users/acme/repos"), None, Some("ghe.example.com")),
+            TargetHost::Enterprise("ghe.example.com".to_string())
+        );
+        assert_eq!(
+            resolve_target(
+                &args("secret list --org acme --hostname ghe.example.com"),
+                None,
+                None
+            ),
+            TargetHost::Enterprise("ghe.example.com".to_string())
+        );
+        assert_eq!(
+            resolve_target(
+                &args("event listen --resource=https://github.com/acme/web/pull/1"),
+                None,
+                Some("ghe.example.com")
+            ),
+            TargetHost::GitHubOwners(vec!["acme".to_string()])
         );
     }
 
@@ -1532,6 +1814,10 @@ quoted: \"pr list --search \\\"is:open\\\"\"
         }
     }
 
+    fn owners(names: &[&str]) -> Vec<String> {
+        names.iter().map(|n| (*n).to_string()).collect()
+    }
+
     #[test]
     fn the_account_follows_the_repository_not_the_directory() {
         let accounts = [
@@ -1541,23 +1827,24 @@ quoted: \"pr list --search \\\"is:open\\\"\"
                 "jdoe-silver",
                 &["silver", "oss-club"],
             ),
+            account("third/dys/github", "dys", &["dys-org"]),
         ];
         let here_me = || Here::Account("me/octocat/github".into());
         // -R silver/x from a repository of the other account: silver's.
         assert_eq!(
-            pick(&accounts, &[], None, Some("silver"), here_me).unwrap(),
+            pick(&accounts, &[], None, &owners(&["silver"]), here_me).unwrap(),
             "silver/jdoe-silver/github"
         );
         assert_eq!(
-            pick(&accounts, &[], None, Some("OctoCat"), here_me).unwrap(),
+            pick(&accounts, &[], None, &owners(&["OctoCat"]), here_me).unwrap(),
             "me/octocat/github"
         );
         // An owner both belong to: the current repository's, if it is one.
         assert_eq!(
-            pick(&accounts, &[], None, Some("oss-club"), here_me).unwrap(),
+            pick(&accounts, &[], None, &owners(&["oss-club"]), here_me).unwrap(),
             "me/octocat/github"
         );
-        let error = pick(&accounts, &[], None, Some("oss-club"), || {
+        let error = pick(&accounts, &[], None, &owners(&["oss-club"]), || {
             Here::None("outside".into())
         })
         .unwrap_err()
@@ -1566,16 +1853,66 @@ quoted: \"pr list --search \\\"is:open\\\"\"
             error.contains("several of your GitHub accounts belong to oss-club"),
             "{error}"
         );
+        // Multiple owners belonging to the same account route to that account.
+        assert_eq!(
+            pick(
+                &accounts,
+                &[],
+                None,
+                &owners(&["jdoe-silver", "silver"]),
+                here_me
+            )
+            .unwrap(),
+            "silver/jdoe-silver/github"
+        );
+        // One owned login plus an unrelated upstream login routes to the owning account.
+        assert_eq!(
+            pick(
+                &accounts,
+                &[],
+                None,
+                &owners(&["silver", "rust-lang"]),
+                here_me
+            )
+            .unwrap(),
+            "silver/jdoe-silver/github"
+        );
+        // Multiple owners belonging to different accounts narrow to `here` if it is one,
+        // and refuse from a third account or outside a repository.
+        assert_eq!(
+            pick(
+                &accounts,
+                &[],
+                None,
+                &owners(&["octocat", "silver"]),
+                here_me
+            )
+            .unwrap(),
+            "me/octocat/github"
+        );
+        let error = pick(
+            &accounts,
+            &[],
+            None,
+            &owners(&["octocat", "silver"]),
+            || Here::Account("third/dys/github".into()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("several of your GitHub accounts belong to octocat, silver"),
+            "{error}"
+        );
         // An owner none belongs to (upstream), or none named: the repository's.
         assert_eq!(
-            pick(&accounts, &[], None, Some("rust-lang"), here_me).unwrap(),
+            pick(&accounts, &[], None, &owners(&["rust-lang"]), here_me).unwrap(),
             "me/octocat/github"
         );
         assert_eq!(
-            pick(&accounts, &[], None, None, here_me).unwrap(),
+            pick(&accounts, &[], None, &[], here_me).unwrap(),
             "me/octocat/github"
         );
-        let error = pick(&accounts, &[], None, None, || {
+        let error = pick(&accounts, &[], None, &[], || {
             Here::None("run gh in a repository".into())
         })
         .unwrap_err()
@@ -1583,7 +1920,7 @@ quoted: \"pr list --search \\\"is:open\\\"\"
         assert_eq!(error, "run gh in a repository");
         // An owner fob knows still wins even when the current directory has no fob account.
         assert_eq!(
-            pick(&accounts, &[], None, Some("silver"), || {
+            pick(&accounts, &[], None, &owners(&["silver"]), || {
                 Here::None("not configured".into())
             })
             .unwrap(),
@@ -1595,7 +1932,7 @@ quoted: \"pr list --search \\\"is:open\\\"\"
                 &accounts,
                 &[],
                 Some("silver/jdoe-silver/github"),
-                Some("octocat"),
+                &owners(&["octocat"]),
                 || unreachable!()
             )
             .unwrap(),
@@ -1603,7 +1940,7 @@ quoted: \"pr list --search \\\"is:open\\\"\"
         );
         // One that is not a GitHub account is ignored.
         assert_eq!(
-            pick(&accounts, &[], Some("aws/dev/Admin"), None, here_me).unwrap(),
+            pick(&accounts, &[], Some("aws/dev/Admin"), &[], here_me).unwrap(),
             "me/octocat/github"
         );
 
@@ -1615,10 +1952,10 @@ quoted: \"pr list --search \\\"is:open\\\"\"
             error: "keychain locked".into(),
         }];
         assert_eq!(
-            pick(&accounts, &failed, None, Some("silver"), here_me).unwrap(),
+            pick(&accounts, &failed, None, &owners(&["silver"]), here_me).unwrap(),
             "silver/jdoe-silver/github"
         );
-        let err = pick(&accounts, &failed, None, Some("work-org"), here_me)
+        let err = pick(&accounts, &failed, None, &owners(&["work-org"]), here_me)
             .unwrap_err()
             .to_string();
         assert!(err.contains("broken"), "{err}");
@@ -1628,7 +1965,7 @@ quoted: \"pr list --search \\\"is:open\\\"\"
             &accounts,
             &failed,
             Some("broken/work-user/github"),
-            None,
+            &[],
             here_me,
         )
         .unwrap_err()
