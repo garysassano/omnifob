@@ -17,8 +17,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
-  MISE_DATA_DIR: ${{ runner.temp }}/mise
-  MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
 
 jobs:
   check:
@@ -41,7 +39,10 @@ jobs:
           persist-credentials: false
       - name: Setup tools
         uses: jdx/mise-action@v4
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:
+          mise_dir: ${{ runner.temp }}/mise
           mise_toml: |
             [tools]
             rust = { version = "stable", profile = "minimal", components = "clippy,rustfmt" }
@@ -70,7 +71,10 @@ jobs:
           persist-credentials: false
       - name: Setup tools
         uses: jdx/mise-action@v4
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:
+          mise_dir: ${{ runner.temp }}/mise
           add_shims_to_path: false
           mise_toml: |
             [tools]
@@ -116,7 +120,10 @@ jobs:
           echo "version=$msrv" >> "$GITHUB_OUTPUT"
       - name: Setup tools
         uses: jdx/mise-action@v4
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:
+          mise_dir: ${{ runner.temp }}/mise
           mise_toml: |
             [tools]
             rust = { version = "${{ steps.msrv.outputs.version }}", profile = "minimal" }
@@ -143,6 +150,7 @@ jobs:
       - name: Setup tools
         uses: jdx/mise-action@v4
         with:
+          mise_dir: ${{ runner.temp }}/mise
           mise_toml: |
             [tools]
             # The version whose schema biome.json names.
@@ -177,7 +185,10 @@ jobs:
           persist-credentials: false
       - name: Setup tools
         uses: jdx/mise-action@v4
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:
+          mise_dir: ${{ runner.temp }}/mise
           mise_toml: |
             [tools]
             rust = { version = "stable", profile = "minimal" }

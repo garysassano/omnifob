@@ -23,8 +23,6 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  MISE_DATA_DIR: ${{ runner.temp }}/mise
-  MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
 
 jobs:
   build:
@@ -49,8 +47,11 @@ jobs:
       - name: Setup tools (musl)
         if: contains(matrix.target, 'musl')
         uses: jdx/mise-action@v4
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:
           cache: false
+          mise_dir: ${{ runner.temp }}/mise
           mise_toml: |
             [tools]
             rust = { version = "stable", profile = "minimal", targets = "${{ matrix.target }}" }
@@ -59,8 +60,11 @@ jobs:
       - name: Setup tools
         if: ${{ !contains(matrix.target, 'musl') }}
         uses: jdx/mise-action@v4
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:
           cache: false
+          mise_dir: ${{ runner.temp }}/mise
           mise_toml: |
             [tools]
             rust = { version = "stable", profile = "minimal", targets = "${{ matrix.target }}" }

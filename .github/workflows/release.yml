@@ -91,17 +91,17 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    env:
-      MISE_DATA_DIR: ${{ runner.temp }}/mise
-      MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Setup Rust
         uses: jdx/mise-action@v4
+        env:
+          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
         with:
           cache: false
+          mise_dir: ${{ runner.temp }}/mise
           add_shims_to_path: false
           mise_toml: |
             [tools]
