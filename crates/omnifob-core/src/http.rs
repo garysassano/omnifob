@@ -109,7 +109,8 @@ mod tests {
             .checked_add(jiff::SignedDuration::from_secs(5))
             .unwrap();
         let formatted =
-            jiff::fmt::rfc2822::to_string(&future.to_zoned(jiff::tz::TimeZone::UTC)).unwrap();
+            jiff::fmt::rfc2822::to_string(&future.to_zoned_datetime(jiff::tz::TimeZone::UTC))
+                .unwrap();
         h.insert(RETRY_AFTER, HeaderValue::from_str(&formatted).unwrap());
         let parsed = retry_after_delay(&h).unwrap();
         assert!(parsed <= Duration::from_secs(5), "{parsed:?}");

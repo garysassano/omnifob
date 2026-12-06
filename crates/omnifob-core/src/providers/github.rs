@@ -694,7 +694,7 @@ fn parse_expiration(value: &str) -> Option<jiff::Timestamp> {
         return civil
             .parse::<jiff::civil::DateTime>()
             .ok()?
-            .to_zoned(jiff::tz::TimeZone::UTC)
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
             .ok()
             .map(|z| z.timestamp());
     }

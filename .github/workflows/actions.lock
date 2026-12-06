@@ -23,6 +23,7 @@ workflows:
         - 'actions/attest-build-provenance@v4'
         - 'actions/checkout@v7'
         - 'actions/download-artifact@v8'
+        - 'rust-lang/crates-io-auth-action@v1'
 dependencies:
     'actions/attest-build-provenance@v4':
         ref: 'v4'
@@ -66,6 +67,11 @@ dependencies:
         commit: 'sha1-d1434d08867e3ee9daa34448df10607b98908d29'
         owner_id: 7289241
         repo_id: 812112570
+    'rust-lang/crates-io-auth-action@v1':
+        ref: 'v1'
+        commit: 'sha1-3268eb413133e2960fa4ae0e963ca76380c54cd9'
+        owner_id: 5430905
+        repo_id: 1008931044
     'swatinem/rust-cache@v2':
         ref: 'v2'
         commit: 'sha1-d1527c8f67ef9af357290475d4af4b0fab8f12e0'
