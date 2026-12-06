@@ -387,9 +387,10 @@ pub(crate) enum Command {
     /// Manage the encrypted-file vault (`OMNIFOB_KEYRING=encrypted-file`)
     #[command(subcommand)]
     Vault(VaultCommand),
-    /// Run gh as the GitHub account of the repository it acts on: the owner
-    /// of a repository the command names (-R, GH_REPO, a URL), else the
-    /// account git uses here; `gh auth` only for status and help
+    /// Run gh as the GitHub account of the repository or owner it acts on:
+    /// the owner the command names (-R, GH_REPO, --owner, --org, --resource,
+    /// a URL, `gh repo`, `gh api`), else the account git uses here; `gh auth`
+    /// only for status and help
     #[command(disable_help_flag = true)]
     Gh {
         /// gh's arguments

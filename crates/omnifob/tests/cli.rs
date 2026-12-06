@@ -4966,6 +4966,25 @@ async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
     );
     let (_, stdout, _) = gh(&fob.root, &["api", "repos/acme/web/pulls"]);
     assert!(stdout.starts_with("token=tok-client "), "{stdout}");
+    for routed in [
+        &["api", "users/jdoe-client/repos"][..],
+        &["repo", "list", "acme"][..],
+        &["repo", "create", "acme/new-app", "--private"][..],
+        &["search", "repos", "--owner", "acme"][..],
+        &["secret", "list", "--org=acme"][..],
+        &[
+            "event",
+            "listen",
+            "--resource=https://github.com/acme/web/pull/1",
+        ][..],
+    ] {
+        let (ok, stdout, stderr) = gh(&repo, routed);
+        assert!(ok, "{routed:?}: {stderr}");
+        assert!(
+            stdout.starts_with("token=tok-client "),
+            "{routed:?}: {stdout}"
+        );
+    }
     // Otherwise the repository's account, as git names it.
     let (ok, stdout, stderr) = gh(&repo, &["pr", "list"]);
     assert!(ok, "{stderr}");
