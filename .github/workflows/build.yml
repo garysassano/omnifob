@@ -44,21 +44,7 @@ jobs:
         with:
           persist-credentials: false
       # No Actions cache in a workflow that builds release binaries.
-      - name: Setup tools (musl)
-        if: contains(matrix.target, 'musl')
-        uses: jdx/mise-action@v5
-        env:
-          MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
-        with:
-          cache: false
-          mise_dir: ${{ runner.temp }}/mise
-          mise_toml: |
-            [tools]
-            rust = { version = "stable", profile = "minimal", targets = "${{ matrix.target }}" }
-            zig = "0.17.1"
-            "github:rust-cross/cargo-zigbuild" = "0.24.1"
       - name: Setup tools
-        if: ${{ !contains(matrix.target, 'musl') }}
         uses: jdx/mise-action@v5
         env:
           MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
@@ -68,6 +54,8 @@ jobs:
           mise_toml: |
             [tools]
             rust = { version = "stable", profile = "minimal", targets = "${{ matrix.target }}" }
+            zig = { version = "0.17.1", os = ["linux"] }
+            "github:rust-cross/cargo-zigbuild" = { version = "0.24.1", os = ["linux"] }
       - name: Build
         shell: bash
         env:
