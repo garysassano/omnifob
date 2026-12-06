@@ -123,6 +123,8 @@ Unikraft Cloud has two CLIs. `kraft` (KraftKit) builds unikernels and has a `kra
 ## 2026-11-15: CI runs the OS matrix on the top of a stack, checks the minimum Rust, and runs cargo deny
 
 > Updated on 2026-12-02: weekly Dependabot PRs were removed ([Dependabot alerts without automated PRs](#2026-12-02-dependabot-alerts-without-automated-prs)).
+>
+> Updated on 2026-12-06: `rust-version` follows the latest stable Rust instead of the floor the dependencies set ([The minimum Rust follows the latest stable release](#2026-12-06-the-minimum-rust-follows-the-latest-stable-release)).
 
 The Linux, macOS and Windows jobs (`check`, and `msrv` below) run on every push to `main` and on every pull request that is not part of a stack. In a stack of pull requests they run only on the top PR: its tree contains every layer below it, so a pass there covers the whole stack, and running the matrix on each layer would repeat the same builds once per layer on every rebase. The stack is merged once the top PR passes, and the push to `main` runs the matrix again on what was merged. A job-level `if` is enough because `main` has no required status checks, so a skipped job blocks nothing.
 
@@ -745,3 +747,11 @@ Borrowing tokens from other git credential helpers (`git credential fill` with `
 When a provider refused to renew a session (IAM Identity Center, AWS console sign-in, Cloudflare OAuth, Entra ID, Google, GitHub), the call that found out said why and deleted the stored session. Every later call found nothing stored and said "not signed in to '<integration>'", which a user who signed in that morning reads as wrong: in one agent session the first, precise message was lost to a redirected stderr, and the user was left with the second. fob now notes the reason when it drops a session, in a small file per integration under the state directory (`ended/<integration>.json`: the message and when fob found it, no secret), and the providers' "nothing stored" error repeats that message. A new sign-in, `fob logout` and `fob rename` clear or move the note; without a state directory (a library context that set none) nothing is noted and the plain message stays.
 
 The note does not live in the keychain beside the token, marked as ended: that would keep a spent secret for no reason, and change every provider's stored shape. Its time is when fob found the session ended, which may be long after it did, so `fob status` says "session ended, found 2h ago" rather than giving it as the end. `fob status --json` reports such an integration with the existing `session_expired` code, which agents already act on, and the core's `SignedOutReason` gains `Ended`. The error stays in `providers::ended` rather than in `Error`'s constructors, which stay free of I/O.
+
+## 2026-12-06: The minimum Rust follows the latest stable release
+
+`rust-version` is raised to the latest stable Rust (1.100.1) whenever the dependencies are refreshed, rather than held at the floor the dependencies set (1.94.1 for the AWS SDK crates). omnifob ships prebuilt binaries, so the minimum matters only to `cargo install`, and anyone building from source with a current rustup already has the newest compiler. In return the code can use what each release stabilises, such as the never type in 1.100 and Cargo's lints below.
+
+Rust 1.100 stabilised Cargo's own lints, configured in `[lints.cargo]`. The workspace denies `unused_dependencies`, `unused_workspace_dependencies` and `unused_workspace_package_fields`: they warn by default, and `RUSTFLAGS=-D warnings` in CI applies only to rustc, so a warning would pass unseen. `unused_dependencies` does not check `[dev-dependencies]`, which no CI job covers; `cargo shear` does, for an occasional manual sweep.
+
+The same refresh moves to jiff 1, whose `Zoned` became `ZonedDateTime` (`to_zoned` became `to_zoned_datetime`).
