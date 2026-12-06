@@ -6,7 +6,7 @@
 - [Using fob](guides/usage.md): the commands, how profiles are picked, `fob exec` and `fob use`, and the AWS console.
 - [Migrating from other tools](guides/migrating.md): granted, aws-vault, the AWS CLI, Leapp, saml2aws, gcloud, az, wrangler and token-only CLIs.
 - [Coding agents](guides/agents.md): what changes when an agent runs fob, `[agent]` settings, error codes and the audit log.
-- [Other tools](guides/other-tools.md): `fob creds`, AWS profiles in `~/.aws/config`, fnox, SDK endpoints, Kubernetes and Google executable-sourced credentials.
+- [Other tools](guides/other-tools.md): `fob creds`, AWS profiles in `~/.aws/config`, fnox, SDK endpoints, Kubernetes, Google executable-sourced credentials and Cargo's credential provider.
 - [Browsers](guides/browsers.md): a browser or browser profile per integration, and AWS consoles kept apart.
 - [Where secrets live](guides/secrets.md): keychains, the encrypted file vault, state files and the credential cache.
 - [Cloudflare](guides/cloudflare.md): the bootstrap token, account-owned or user-owned, and the built-in templates.

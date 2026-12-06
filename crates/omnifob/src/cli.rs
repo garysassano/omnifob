@@ -13,6 +13,7 @@ use crate::shell::Shell;
 #[command(
     name = "fob",
     version,
+    arg_required_else_help = true,
     about = "One sign-in for every cloud: short-lived credentials for AWS (Identity Center, IAM users and console sign-in), Google Cloud, Azure and Cloudflare, and stored tokens for the rest",
     after_help = "Config: --config, $OMNIFOB_CONFIG or ~/.config/omnifob/config.toml"
 )]
@@ -21,8 +22,12 @@ pub(crate) struct Cli {
     /// ~/.config/omnifob/config.toml (passed on to the commands fob runs)
     #[arg(long, global = true, value_name = "PATH")]
     pub(crate) config: Option<std::path::PathBuf>,
+    /// Run Cargo's credential provider protocol v1 on stdin and stdout
+    /// (invoked by Cargo itself when configured as a credential provider)
+    #[arg(long, hide = true)]
+    pub(crate) cargo_plugin: bool,
     #[command(subcommand)]
-    pub(crate) command: Command,
+    pub(crate) command: Option<Command>,
 }
 
 #[derive(Subcommand)]

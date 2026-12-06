@@ -7,6 +7,7 @@
 mod add;
 mod agent;
 mod browser;
+mod cargo_credential;
 mod cli;
 mod clipboard;
 mod console;
@@ -82,6 +83,22 @@ pub fn main() -> ExitCode {
     }
 
     let cli = Cli::from_arg_matches(&command().get_matches()).unwrap_or_else(|e| e.exit());
+    if cli.cargo_plugin && cli.command.is_some() {
+        command()
+            .error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--cargo-plugin cannot be used with a subcommand",
+            )
+            .exit();
+    }
+    if !cli.cargo_plugin && cli.command.is_none() {
+        command()
+            .error(
+                clap::error::ErrorKind::MissingSubcommand,
+                "a subcommand is required",
+            )
+            .exit();
+    }
     if let Some(path) = &cli.config {
         // Through the variable, so every reader of the config (and `fob
         // renew`, which fob starts) uses the same file.
@@ -99,7 +116,7 @@ pub fn main() -> ExitCode {
     // `fob exec` fails with 125 whatever went wrong before the command ran,
     // a config that does not load included, as `env` does. Other commands
     // return 3 when sign-in is required (`Code::LoginRequired`), else 1.
-    let is_exec = matches!(cli.command, Command::Exec { .. });
+    let is_exec = matches!(cli.command, Some(Command::Exec { .. }));
     // Boxed: `run` holds every command's future, which in a debug build is
     // large enough to matter on the main thread's stack (see `build.rs`).
     match runtime.block_on(Box::pin(run(cli))) {
@@ -272,6 +289,17 @@ struct App {
 }
 
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+    if cli.cargo_plugin {
+        // Cargo owns stdin and stdout for its JSON protocol; never prompt.
+        let context = omnifob_core::Context::builder_from_env()
+            .agent(agent::context_agent())
+            .build();
+        if context.install().is_err() {
+            tracing::debug!("the library's context was already chosen");
+        }
+        return cargo_credential::run(cli.config.as_deref()).await;
+    }
+    let command = cli.command.expect("checked in main");
     // The library's context for the whole process: the standard files,
     // keychain and endpoints from the environment, one HTTP client for
     // this runtime, and a terminal prompt for MFA codes when someone can
@@ -306,7 +334,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     // Commands that need neither the config nor the profiles, so a broken
     // config.toml or profiles.json does not break every new shell's
     // `fob activate`, or `fob unuse`.
-    match &cli.command {
+    match &command {
         Command::Activate { shell } => {
             print!("{}", shell::activate(*shell, bin_name()));
             return Ok(ExitCode::SUCCESS);
@@ -401,7 +429,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         _ => {}
     }
     // `fob config check` validates offline and formats errors as JSON when asked.
-    if let Command::Config(ConfigCommand::Check { json }) = &cli.command {
+    if let Command::Config(ConfigCommand::Check { json }) = &command {
         let config_file = paths::config_file()?;
         let result: anyhow::Result<Config> = (|| {
             if cli.config.is_some()
@@ -467,7 +495,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     // create it.
     let config_file = paths::config_file()?;
     if cli.config.is_some()
-        && !matches!(cli.command, Command::Import(_) | Command::Add { .. })
+        && !matches!(command, Command::Import(_) | Command::Add { .. })
         && matches!(std::fs::metadata(&config_file), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
     {
         return Err(omnifob_core::Coded::new(
@@ -481,8 +509,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     if config.agent.mark {
         omnifob_core::Context::current().set_agent_mark(true);
     }
-    let cache = load_profiles(&cli.command)?;
-    let command = match &cli.command {
+    let cache = load_profiles(&command)?;
+    let command_name = match &command {
         Command::Exec { .. } => "exec",
         Command::Creds { .. } => "creds",
         Command::Env { .. } => "env",
@@ -494,10 +522,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let mut app = App {
         config,
         cache,
-        command,
+        command: command_name,
     };
 
-    match cli.command {
+    match command {
         Command::Login {
             integration,
             no_browser,
