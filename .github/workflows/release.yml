@@ -91,20 +91,27 @@ jobs:
     permissions:
       contents: read
       id-token: write
+    env:
+      MISE_DATA_DIR: ${{ runner.temp }}/mise
+      MISE_RUSTUP_HOME: ${{ runner.temp }}/mise/rustup
     steps:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Install Rust
-        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - name: Setup Rust
+        uses: jdx/mise-action@v4
+        with:
+          cache: false
+          add_shims_to_path: false
+          mise_toml: |
+            [tools]
+            rust = { version = "stable", profile = "minimal" }
+      - name: Clean generated mise.toml for publishing
+        run: rm -f mise.toml
       - name: Authenticate with crates.io
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
-      - name: Publish omnifob-core
+      - name: Publish workspace
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish -p omnifob-core --locked
-      - name: Publish omnifob
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish -p omnifob --locked
+        run: cargo publish --workspace --locked
