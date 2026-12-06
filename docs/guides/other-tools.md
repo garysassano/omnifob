@@ -8,6 +8,7 @@
 - [SDKs that read no token from the environment](#sdks-that-read-no-token-from-the-environment)
 - [Kubernetes](#kubernetes)
 - [Google executable-sourced credentials](#google-executable-sourced-credentials)
+- [Cargo](#cargo)
 
 ## Credentials for other tools
 
@@ -75,3 +76,26 @@ users:
 ## Google executable-sourced credentials
 
 Google's executable-sourced credentials take a third-party token and exchange it at Google's STS through a workload identity pool; they cannot take an access token. `fob creds <google profile> --format gcp-executable` prints the executable response with your account's Google ID token, and `fob export gcp-adc <profile> --audience <provider>` writes an ADC file that runs it, for a workload identity pool provider that trusts `https://accounts.google.com` (with the OAuth client's ID as an allowed audience); a service account profile adds impersonation of that account. The file holds no token, and the libraries run fob only with `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1`. Without such a pool, `fob exec` is the way to give the libraries your token.
+
+## Cargo
+
+`fob add crates-io --login` stores a crates.io API token in the keychain, so `fob exec crates-io -- cargo publish` exports `CARGO_REGISTRY_TOKEN` without leaving a token in `~/.cargo/credentials.toml`.
+
+To let `cargo publish`, `cargo yank` and `cargo owner` ask fob directly without `fob exec`, configure fob as a Cargo credential provider in `~/.cargo/config.toml` (Cargo invokes `fob --cargo-plugin` using its JSON credential provider protocol v1):
+
+```toml
+[registry]
+global-credential-providers = ["fob", "cargo:token"]
+```
+
+- Later entries in `global-credential-providers` have higher precedence, so `cargo:token` still checks `CARGO_REGISTRY_TOKEN` first (keeping `fob exec <other> -- cargo publish` working) and falls back to `fob` when no token is in the environment or credentials file.
+- With no profile argument, `fob` serves crates.io's index URLs when a single integration exports `CARGO_REGISTRY_TOKEN`, and returns `url-not-supported` for other registries so private registries keep using their own provider (such as an AWS CodeArtifact helper).
+- When several crates.io integrations are configured, or for an alternative registry backed by a `token` or `command` integration in fob, name the profile explicitly (and optionally `--config <path>`):
+
+  ```toml
+  [registries.my-registry]
+  index = "sparse+https://registry.example.com/index/"
+  credential-provider = ["fob", "my-registry/default/token"]
+  ```
+
+- `cargo login` and `cargo logout` return `operation-not-supported`: tokens come only from `fob login`. Under a coding agent, `[agent]` profile rules and `[audit]` logging apply, and explicit profile arguments must be full profile ids.

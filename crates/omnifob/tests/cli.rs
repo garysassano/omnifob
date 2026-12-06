@@ -5530,3 +5530,187 @@ async fn warnings_format_as_fob_warning_and_appear_in_json_output() {
         "{body}"
     );
 }
+
+#[test]
+fn cargo_credential_provider_serves_crates_io_and_custom_registries() {
+    let fob = Fob::new("cargo-plugin");
+    fob.write_config(
+        "[audit]\nenabled = true\n\n\
+         [integrations.crates-io]\ntype = \"token\"\npreset = \"crates-io\"\n\n\
+         [integrations.corp-reg]\ntype = \"token\"\n\
+         [integrations.corp-reg.secrets]\ntoken = [\"CARGO_REGISTRIES_CORP_TOKEN\"]\n",
+    );
+    let login = fob.run_with_stdin(&["login", "crates-io", "--token-stdin"], "cio_secret_1\n");
+    assert!(login.status.success(), "{}", texts(&login).1);
+    let login = fob.run_with_stdin(&["login", "corp-reg", "--token-stdin"], "corp_secret_2\n");
+    assert!(login.status.success(), "{}", texts(&login).1);
+
+    let req = |lines: &[Value]| -> Vec<Value> {
+        let input = lines
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let output = fob.run_with_stdin(&["--cargo-plugin"], &input);
+        let (stdout, stderr) = texts(&output);
+        assert!(output.status.success(), "{stderr}");
+        stdout
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap_or_else(|e| panic!("{l}: {e}")))
+            .collect()
+    };
+
+    // Hello + auto-routed crates.io + url-not-supported for another registry +
+    // explicit profile for custom registry + operation-not-supported for login/logout.
+    let responses = req(&[
+        json!({
+            "v": 1,
+            "kind": "get",
+            "operation": "publish",
+            "registry": { "index-url": "sparse+https://index.crates.io/", "name": "crates-io" },
+            "args": []
+        }),
+        json!({
+            "v": 1,
+            "kind": "get",
+            "operation": "read",
+            "registry": { "index-url": "sparse+https://private.example.com/index/", "name": "corp" },
+            "args": []
+        }),
+        json!({
+            "v": 1,
+            "kind": "get",
+            "operation": "publish",
+            "registry": { "index-url": "sparse+https://private.example.com/index/", "name": "corp" },
+            "args": ["corp-reg/default/token"]
+        }),
+        json!({
+            "v": 1,
+            "kind": "login",
+            "registry": { "index-url": "sparse+https://index.crates.io/", "name": "crates-io" },
+            "args": []
+        }),
+        json!({
+            "v": 1,
+            "kind": "logout",
+            "registry": { "index-url": "sparse+https://index.crates.io/", "name": "crates-io" },
+            "args": []
+        }),
+    ]);
+    assert_eq!(responses.len(), 6, "{responses:?}");
+    assert_eq!(responses[0], json!({ "v": [1] }));
+    assert_eq!(
+        responses[1],
+        json!({
+            "Ok": {
+                "kind": "get",
+                "token": "cio_secret_1",
+                "cache": "session",
+                "operation_independent": true
+            }
+        })
+    );
+    assert_eq!(
+        responses[2],
+        json!({ "Err": { "kind": "url-not-supported" } })
+    );
+    assert_eq!(
+        responses[3],
+        json!({
+            "Ok": {
+                "kind": "get",
+                "token": "corp_secret_2",
+                "cache": "session",
+                "operation_independent": true
+            }
+        })
+    );
+    assert_eq!(
+        responses[4],
+        json!({ "Err": { "kind": "operation-not-supported" } })
+    );
+    assert_eq!(
+        responses[5],
+        json!({ "Err": { "kind": "operation-not-supported" } })
+    );
+
+    // Audit log records cargo-credential deliveries.
+    let audit = std::fs::read_to_string(fob.root.join("state/omnifob/audit.jsonl")).unwrap();
+    assert!(
+        audit.contains("\"command\":\"cargo-credential\"")
+            && audit.contains("\"via\":\"cargo-credential\"")
+            && audit.contains("\"profile\":\"crates-io/default/crates-io\""),
+        "{audit}"
+    );
+
+    // Under a restricted agent, disallowed profiles are refused cleanly.
+    fob.write_config(
+        "[agent]\nprofiles = [\"corp-reg/*/*\"]\n\n\
+         [integrations.crates-io]\ntype = \"token\"\npreset = \"crates-io\"\n",
+    );
+    let output = fob
+        .command(&["--cargo-plugin"])
+        .env("CLAUDECODE", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut child = output;
+        let payload = serde_json::to_string(&json!({
+            "v": 1,
+            "kind": "get",
+            "operation": "publish",
+            "registry": { "index-url": "sparse+https://index.crates.io/", "name": "crates-io" },
+            "args": []
+        }))
+        .unwrap()
+            + "\n";
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let (stdout, stderr) = texts(&out);
+        assert!(out.status.success(), "{stderr}");
+        let lines: Vec<Value> = stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0], json!({ "v": [1] }));
+        assert_eq!(lines[1]["Err"]["kind"], "other");
+        assert!(
+            lines[1]["Err"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("is not open to agents"),
+            "{lines:?}"
+        );
+    }
+
+    // Multiple crates.io integrations without an explicit profile refuse clearly.
+    fob.write_config(
+        "[integrations.crates-a]\ntype = \"token\"\npreset = \"crates-io\"\n\n\
+         [integrations.crates-b]\ntype = \"token\"\npreset = \"crates-io\"\n",
+    );
+    let responses = req(&[json!({
+        "v": 1,
+        "kind": "get",
+        "operation": "publish",
+        "registry": { "index-url": "sparse+https://index.crates.io/", "name": "crates-io" },
+        "args": []
+    })]);
+    assert_eq!(responses[1]["Err"]["kind"], "other");
+    assert!(
+        responses[1]["Err"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("several crates.io profiles"),
+        "{responses:?}"
+    );
+}

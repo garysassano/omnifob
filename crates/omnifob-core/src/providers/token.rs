@@ -382,6 +382,19 @@ pub const PRESETS: &[Preset] = &[
         verify: bearer("https://api.doppler.com/v3/me", "token"),
         console: Some("https://dashboard.doppler.com"),
     },
+    Preset {
+        name: "crates-io",
+        title: "crates.io",
+        // Cargo reads CARGO_REGISTRY_TOKEN when the built-in `cargo:token`
+        // provider is active (the default). No check: crates.io has no GET
+        // endpoint that accepts scoped API tokens and tells a valid token from
+        // an invalid one (`/api/v1/me` requires a browser cookie and returns
+        // 403 for valid API tokens, the same status an invalid token gets).
+        secrets: &[("token", &["CARGO_REGISTRY_TOKEN"])],
+        vars: &[],
+        verify: None,
+        console: Some("https://crates.io/settings/tokens"),
+    },
 ];
 
 pub fn preset(name: &str) -> anyhow::Result<&'static Preset> {
@@ -866,6 +879,23 @@ mod tests {
             }
         );
         assert_eq!(verification(&config("preset = \"fly\"")).unwrap(), None);
+        assert_eq!(
+            verification(&config("preset = \"crates-io\"")).unwrap(),
+            None
+        );
+        assert_eq!(
+            secrets(&config("preset = \"crates-io\"")).unwrap(),
+            [(
+                "token".to_string(),
+                vec!["CARGO_REGISTRY_TOKEN".to_string()]
+            )]
+        );
+        assert_eq!(
+            console_url(&config("preset = \"crates-io\""))
+                .unwrap()
+                .as_deref(),
+            Some("https://crates.io/settings/tokens")
+        );
         // A `secrets` table without the secret the check sends: no check.
         let renamed =
             config("preset = \"hetzner\"\n[integrations.t.secrets]\nkey = [\"HCLOUD_TOKEN\"]");

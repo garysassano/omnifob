@@ -1116,7 +1116,8 @@
                 "railway",
                 "fastly",
                 "turso",
-                "doppler"
+                "doppler",
+                "crates-io"
               ],
               "type": "string"
             },
