@@ -35,9 +35,9 @@ dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
 
-# Cargo's own lints warn by default, and `RUSTFLAGS=-D warnings` in CI does not
-# reach them, so the ones that catch a dead manifest entry are denied here.
-# `unused_dependencies` skips `[dev-dependencies]`.
+# Cargo's own lints warn by default, so deny the ones that catch dead manifest
+# entries here for local builds as well as CI (`unused_dependencies` skips
+# `[dev-dependencies]`).
 [workspace.lints.cargo]
 unused_dependencies = "deny"
 unused_workspace_dependencies = "deny"
