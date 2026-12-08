@@ -5,6 +5,7 @@ Status: 🆕 not looked at yet, 👀 watching, ⬜ wanted, ✅ done, ➖ does no
 
 | Date | Item | Status | AWS News | AWS Blog | Notes |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-07 | AWS IoT Core now supports custom domain names for the AWS IoT credential provider | 🆕 | [News](https://aws.amazon.com/about-aws/whats-new/2026/12/aws-iot-custom-domain-credentials/) |  | |
 | 2026-12-01 | Service-affiliated operating mode is now generally available for AWS Private CA | ➖ | [News](https://aws.amazon.com/about-aws/whats-new/2026/12/private-ca-service-affiliated-mode/) |  | |
 | 2026-12-01 | Amazon EKS announces support for agent and workload identity (Preview) | 👀 | [News](https://aws.amazon.com/about-aws/whats-new/2026/12/eks-supports-iam-for-agents-preview/) |  | Preview; revisit at GA |
 | 2026-12-01 | AWS Identity and Access Management (IAM) announces support for agent and workload identity (preview) | 👀 | [News](https://aws.amazon.com/about-aws/whats-new/2026/12/aws-iam-agent-workload-identity/) |  | Preview; revisit at GA. Identities go only to workloads a service attests (EKS, AgentCore), not local processes; see research.md |
