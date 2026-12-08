@@ -154,9 +154,13 @@ jobs:
             # The version whose schema biome.json names.
             biome = "2.6.9"
             shellcheck = "latest"
+            # Maintained fork: rhysd/actionlint stalled at 1.7.12, without parallel steps.
+            "github:kjanat/actionlint" = "1.17.1"
       - parallel:
           - name: Biome
             run: biome check .
+          - name: actionlint
+            run: actionlint
           - name: ShellCheck
             run: shellcheck docs/tools/refresh.sh docs/news/update.sh docs/news/check.sh
           - name: News tracker tables
