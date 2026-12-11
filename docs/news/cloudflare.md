@@ -5,6 +5,7 @@ Status: 🆕 not looked at yet, 👀 watching, ⬜ wanted, ✅ done, ➖ does no
 
 | Date | Item | Status | Changelog | Blog | Notes |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-10 | Cloudflare Fundamentals - Recover access to your User Profile with domain verification | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-10-self-serve-recovery-domain-verification/) |  | |
 | 2026-12-08 | Cloudflare CLI, API documentation - New Cloudflare API documentation with Cloudflare CLI (cf) commands first | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-08-new-api-docs/) |  | |
 | 2026-12-08 | Workers, Cloudflare CLI - Cloudflare CLI (cf) 1.0 is now generally available | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-08-general-availability/) |  | |
 | 2026-12-04 | Cloudflare Fundamentals - Recover access to your User Profile after losing your 2FA device. | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-03-self-serve-user-recovery/) |  | |
