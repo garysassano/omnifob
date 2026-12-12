@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Filters raw announcements from the provider-news archive using
+# Filters raw announcements from the news-archive repository using
 # docs/news/filters.yaml and merges matching rows into docs/news/<provider>.md.
 # Existing rows keep their Item, Status and Notes; an empty Blog cell is filled
 # if the archive later acquires a matching blog link.
@@ -17,7 +17,7 @@ filters_yaml="$dir/filters.yaml"
 target="${1:?usage: update.sh <all|aws|cloudflare|github> [--archive <dir>] [--explain]}"
 shift
 
-archive="${OMNIFOB_NEWS_ARCHIVE:-$root/../provider-news}"
+archive="${OMNIFOB_NEWS_ARCHIVE:-$root/../news-archive}"
 explain=0
 while [[ $# -gt 0 ]]; do
   case "$1" in

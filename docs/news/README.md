@@ -8,7 +8,7 @@ Every announcement from AWS, Cloudflare and GitHub that could give omnifob a new
 
 ## How they stay current
 
-Raw announcements from each upstream provider are archived daily as plain JSONL in [garysassano/provider-news](https://github.com/garysassano/provider-news).
+Raw announcements from each upstream provider are archived daily as plain JSONL in [garysassano/news-archive](https://github.com/garysassano/news-archive).
 The [news workflow](../../.github/workflows/news.yml) checks out that archive with `fetch-depth: 1`, runs [update.sh](update.sh) using the declarative rules in [filters.yaml](filters.yaml), validates the tables with [check.sh](check.sh), and adds new matches at the top of each table as 🆕.
 
 Because `update.sh` scans the full archive on every run, widening a rule in `filters.yaml` automatically backfills matching historical posts on the next run without hitting upstream endpoints again.
