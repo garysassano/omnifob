@@ -118,12 +118,18 @@ impl App {
 
     /// What is configured and whether each sign-in is stored (offline; use
     /// `fob check` to ask the providers).
-    pub(crate) fn status(&self, json: bool) -> anyhow::Result<()> {
+    pub(crate) fn status(&self, only: Option<&str>, json: bool) -> anyhow::Result<()> {
+        if let Some(name) = only {
+            self.config.integration(name)?;
+        }
         let now = Timestamp::now();
         let active = active_profile();
         let secrets = omnifob_core::store::description()?;
         let mut rows = Vec::new();
         for (name, integration) in &self.config.integrations {
+            if only.is_some_and(|selected| selected != name) {
+                continue;
+            }
             let sign_in = providers::sign_in(name, integration)?;
             let account = match (sign_in, integration) {
                 (SignIn::Token, Integration::Gcp(_)) => gcp::account(name)?,
