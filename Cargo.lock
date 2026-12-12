@@ -1943,6 +1943,7 @@ dependencies = [
  "futures-util",
  "jiff",
  "keyring-core",
+ "linux-keyutils",
  "linux-keyutils-keyring-store",
  "reqwest",
  "schemars",
