@@ -5,6 +5,7 @@ Status: 🆕 not looked at yet, 👀 watching, ⬜ wanted, ✅ done, ➖ does no
 
 | Date | Item | Status | AWS News | AWS Blog | Notes |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-11 | AWS IAM extends the no-cost unused access analyzer to all accounts that disable role manager | 🆕 | [News](https://aws.amazon.com/about-aws/whats-new/2026/12/iam-extends-no-cost-analyzer/) |  | |
 | 2026-12-11 | AWS Sign-In now supports interface VPC endpoints in AWS GovCloud (US) Regions | 🆕 | [News](https://aws.amazon.com/about-aws/whats-new/2026/12/aws-sign-in-vpc-govcloud-us/) |  | |
 | 2026-12-09 | AWS Workload Credentials Provider now supports Region failover for AWS Secrets Manager | 🆕 | [News](https://aws.amazon.com/about-aws/whats-new/2026/12/aws-workload-credentials-provider-failover/) |  | |
 | 2026-12-08 | AWS Security Token Service (AWS STS) now supports additional controls for OpenID Connect (OIDC) federation via the AssumeRoleWithWebIdentity API | 🆕 | [News](https://aws.amazon.com/about-aws/whats-new/2026/12/sts-oidc-federation-controls/) |  | |
