@@ -445,6 +445,7 @@ mod keyutils {
     /// Whether a keyutils key description, as `linux-keyutils-keyring-store`
     /// writes it (`keyring:<user>@<service>`), holds omnifob's cached
     /// credentials other than `keep`.
+    #[cfg(any(target_os = "linux", test))]
     pub fn is_cached_credentials(description: &str, keep: &str) -> bool {
         description
             .strip_prefix("keyring:")
