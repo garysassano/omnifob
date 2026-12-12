@@ -2486,7 +2486,7 @@ async fn an_out_of_date_agent_skill_is_pointed_out() {
     let notes: Vec<&str> = stdout.lines().filter(|l| l.starts_with("Note:")).collect();
     assert_eq!(notes.len(), 1, "{stdout}");
     assert!(notes[0].contains("describes fob 0.0.1"), "{stdout}");
-    assert!(notes[0].contains("npx skills update -g"), "{stdout}");
+    assert!(notes[0].contains("original source"), "{stdout}");
     let (stdout, _) = fob.ok(&["status", "--json"]);
     let value: Value = serde_json::from_str(&stdout).unwrap();
     let current: Vec<bool> = value["skills"]
@@ -2502,6 +2502,8 @@ async fn an_out_of_date_agent_skill_is_pointed_out() {
     let output = fob.run_as_agent(&["list"]);
     let (_, stderr) = texts(&output);
     assert!(stderr.contains("describes fob 0.0.1"), "{stderr}");
+    assert!(stderr.contains("original source"), "{stderr}");
+    assert!(!stderr.contains("npx skills"), "{stderr}");
 }
 
 /// A path given with `--config` has to exist, and `fob exec` fails with 125
