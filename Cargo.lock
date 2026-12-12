@@ -1906,7 +1906,7 @@ dependencies = [
 
 [[package]]
 name = "omnifob"
-version = "0.22.1"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1927,7 +1927,7 @@ dependencies = [
 
 [[package]]
 name = "omnifob-core"
-version = "0.22.1"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",

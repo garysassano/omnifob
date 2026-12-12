@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.22.1"
+version = "0.23.0"
 edition = "2024"
 description = "One sign-in for every cloud, for you and your coding agents: short-lived credentials for AWS, Google Cloud, Azure, Cloudflare, GitHub and token-only providers"
 license = "MIT"
