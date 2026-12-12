@@ -32,10 +32,10 @@ impl Copy {
                 "the omnifob skill in {path} describes fob {v}, newer than this fob {VERSION}; upgrade fob"
             ),
             Some(v) => format!(
-                "the omnifob skill in {path} describes fob {v}, not {VERSION}; update it (`npx skills update -g`)"
+                "the omnifob skill in {path} describes fob {v}, not {VERSION}. Update the skill from its original source."
             ),
             None => format!(
-                "the omnifob skill in {path} describes an older fob than {VERSION}; update it (`npx skills update -g`)"
+                "the omnifob skill in {path} describes an older fob than {VERSION}. Update the skill from its original source."
             ),
         })
     }
@@ -167,7 +167,10 @@ mod tests {
         };
         assert!(copy(Some(VERSION)).problem().is_none());
         let old = copy(Some("0.0.1")).problem().unwrap();
-        assert!(old.contains("npx skills update -g"), "{old}");
+        for message in [&old, &copy(None).problem().unwrap()] {
+            assert!(message.contains("original source"), "{message}");
+            assert!(!message.contains("npx"), "{message}");
+        }
         let new = copy(Some("999.0.0")).problem().unwrap();
         assert!(new.contains("upgrade fob"), "{new}");
         assert!(copy(None).problem().unwrap().contains("older fob"));
