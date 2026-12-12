@@ -1,6 +1,6 @@
 name: News
 
-# Filters the raw provider-news archive through docs/news/filters.yaml and adds
+# Filters the raw news-archive repository through docs/news/filters.yaml and adds
 # newly matched AWS, Cloudflare and GitHub announcements to docs/news/.
 on:
   schedule:
@@ -27,14 +27,14 @@ jobs:
 
       - uses: actions/checkout@v7
         with:
-          repository: garysassano/provider-news
-          path: .provider-news
+          repository: garysassano/news-archive
+          path: .news-archive
           fetch-depth: 1
           persist-credentials: false
 
       - name: Update tracker tables
         run: |
-          docs/news/update.sh all --archive .provider-news | tee "$RUNNER_TEMP/added.tsv"
+          docs/news/update.sh all --archive .news-archive | tee "$RUNNER_TEMP/added.tsv"
           docs/news/check.sh
 
       # Committed through the API rather than pushed, so GitHub signs the
@@ -60,7 +60,7 @@ jobs:
 
           if [[ "$count" -eq 0 ]]; then
             headline="docs$scope: fill provider announcement blog links"
-            printf 'Filled missing blog links from provider-news.\n' >"$RUNNER_TEMP/body.txt"
+            printf 'Filled missing blog links from news-archive.\n' >"$RUNNER_TEMP/body.txt"
           else
             noun="announcements"
             [[ "$count" -eq 1 ]] && noun="announcement"
