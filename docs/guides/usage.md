@@ -34,7 +34,8 @@ fob console prod admin    # opens the AWS console as that role
 fob console prod admin --service ec2 --region eu-west-1 --duration 8h
 fob console prod admin --copy   # copy the sign-in URL instead (over SSH, to your terminal's clipboard)
 fob status                # sign-ins, profile counts, when each was synced, and the active profile
-fob status --json         # the same for scripts and status bars
+fob status acme           # only the stored sign-in for acme, without contacting the provider
+fob status --json         # the same for scripts and status bars, optionally with an integration name
 fob check                 # do the sign-ins work? (exit 3 if login needed, 1 on other failures; -q, --json)
 fob check --integration acme   # only this sign-in
 fob check prod admin      # do this profile's credentials work, and what do they act as?

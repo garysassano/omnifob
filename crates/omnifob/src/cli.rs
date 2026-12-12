@@ -161,6 +161,9 @@ pub(crate) enum Command {
     },
     /// Show integrations and whether you are signed in
     Status {
+        /// Show only this integration's stored sign-in
+        #[arg(add = ArgValueCandidates::new(integration_candidates))]
+        integration: Option<String>,
         /// Print JSON, for scripts and status bars
         #[arg(long)]
         json: bool,

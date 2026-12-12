@@ -2411,6 +2411,30 @@ async fn the_config_flag_names_the_config_file() {
     );
 }
 
+#[test]
+fn status_selects_one_integration_before_reading_secrets() {
+    let fob = Fob::new("status-one");
+    let mut config = portal_config("acme");
+    config.push_str(&portal_config("other").replace("acme.awsapps.com", "other.awsapps.com"));
+    fob.write_config(&config);
+    // Reading the unrelated sign-in would fail.
+    std::fs::create_dir_all(fob.secret("aws-sso/acme/token")).unwrap();
+    let (stdout, _) = fob.ok(&["status", "other"]);
+    assert!(stdout.contains("other  aws-sso  signed out"), "{stdout}");
+    assert!(!stdout.contains("fob login acme"), "{stdout}");
+
+    let (stdout, _) = fob.ok(&["status", "other", "--json"]);
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    let rows = status["integrations"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["name"], "other");
+    assert_eq!(rows[0]["run"], "fob login other");
+
+    let error = error_line(&fob.run_as_agent(&["status", "nope"]));
+    assert_eq!(error["code"], "integration_not_found", "{error}");
+    assert_eq!(error["configured"], json!(["acme", "other"]), "{error}");
+}
+
 /// `fob status` says when the token of a sign-in that renews has expired,
 /// rather than "signed in", and points to `fob check`.
 #[tokio::test(flavor = "multi_thread")]
