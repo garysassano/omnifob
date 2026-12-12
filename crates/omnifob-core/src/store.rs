@@ -218,14 +218,20 @@ pub fn read<T: DeserializeOwned>(key: &str) -> anyhow::Result<Read<T>> {
         Err(KeyringError::NoEntry) => match wsl::read(&cx, key)? {
             // Restore what survived a reboot into the fast store. The value
             // is in hand either way, so a failed restore (the keyring's
-            // quota, `EDQUOT`, filled by many profiles) only costs the next
-            // command another DPAPI call.
+            // quota, `EDQUOT`) only costs the next command another DPAPI
+            // call.
             Some(json) => {
-                if let Err(e) = entry(store, key)?.set_password(&json) {
-                    tracing::warn!(
+                match put(store, key, &json) {
+                    Ok(()) => {}
+                    // `set` warned when it kept the value in DPAPI only.
+                    Err(e) if keyutils::is_full(&e) => tracing::debug!(
+                        "could not restore '{key}' from Windows DPAPI: {}",
+                        keyutils::full_message()
+                    ),
+                    Err(e) => tracing::warn!(
                         "could not restore '{key}' from Windows DPAPI into {}: {e}",
                         store.name
-                    );
+                    ),
                 }
                 json
             }
@@ -298,10 +304,51 @@ fn sign_in_integration(key: &str) -> Option<&str> {
 pub fn set<T: Serialize>(key: &str, value: &T) -> anyhow::Result<()> {
     let cx = Context::current();
     let json = serde_json::to_string(value)?;
-    entry(cx.store()?, key)?
-        .set_password(&json)
-        .with_context(|| format!("writing keychain entry '{key}'"))?;
+    let store = cx.store()?;
+    if let Err(e) = put(store, key, &json) {
+        let full = keyutils::is_full(&e);
+        if !(full && wsl::enabled(&cx) && wsl::persisted(key)) {
+            let e = anyhow::Error::from(e).context(format!("writing keychain entry '{key}'"));
+            return Err(if full {
+                e.context(keyutils::full_message())
+            } else {
+                e
+            });
+        }
+        // On WSL the value is also sealed with DPAPI, which `read` falls
+        // back to; an older value left in keyutils would shadow it.
+        let _ = entry(store, key)?.delete_credential();
+        tracing::warn!(
+            "{}; '{key}' is kept only in Windows DPAPI, which is slower to read",
+            keyutils::full_message()
+        );
+    }
     wsl::write(&cx, key, &json)
+}
+
+/// Writes a value to the store. When keyutils is full (its per-user quota
+/// is small), expired cached credentials make room and the write is tried
+/// again.
+fn put(store: &Selected, key: &str, json: &str) -> keyring_core::Result<()> {
+    let entry = store.store.build(SERVICE, key, None)?;
+    match entry.set_password(json) {
+        Err(e) if keyutils::is_full(&e) && keyutils::evict_cached_credentials(key) > 0 => {
+            // The kernel's key garbage collector returns the quota of
+            // invalidated keys a moment later, not at once.
+            let mut result = entry.set_password(json);
+            for _ in 0..20 {
+                match &result {
+                    Err(e) if keyutils::is_full(e) => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        result = entry.set_password(json);
+                    }
+                    _ => break,
+                }
+            }
+            result
+        }
+        result => result,
+    }
 }
 
 /// Deletes a value; returns whether anything was stored.
@@ -357,6 +404,186 @@ pub fn description() -> anyhow::Result<String> {
     })
 }
 
+/// The kernel keyutils store's per-user quota. The kernel caps the keys
+/// each user may keep, by default at 20,000 bytes (`kernel.keys.maxbytes`)
+/// and 200 keys (`kernel.keys.maxkeys`); each profile's cached credentials
+/// take a couple of kilobytes, so a few dozen profiles fill it, and a full
+/// keyring fails every write with `EDQUOT`.
+mod keyutils {
+    use keyring_core::Error as KeyringError;
+
+    /// Whether a store error is keyutils' quota being exhausted.
+    pub fn is_full(e: &KeyringError) -> bool {
+        #[cfg(target_os = "linux")]
+        if let KeyringError::PlatformFailure(inner) = e {
+            return matches!(
+                inner.downcast_ref::<linux_keyutils::KeyError>(),
+                Some(linux_keyutils::KeyError::QuotaExceeded)
+            );
+        }
+        let _ = e;
+        false
+    }
+
+    /// What to tell the user when keyutils is full.
+    pub fn full_message() -> String {
+        let limit = std::fs::read_to_string("/proc/sys/kernel/keys/maxbytes")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        let limit = match limit {
+            Some(bytes) => format!("{bytes} bytes"),
+            None => "a few kilobytes".to_string(),
+        };
+        format!(
+            "the kernel keyring is full: it keeps {limit} of keys per user \
+             (kernel.keys.maxbytes); raise the limit with \
+             `sudo sysctl -w kernel.keys.maxbytes=200000 kernel.keys.maxkeys=2000`, \
+             or keep secrets in files with OMNIFOB_KEYRING=encrypted-file"
+        )
+    }
+
+    /// Whether a keyutils key description, as `linux-keyutils-keyring-store`
+    /// writes it (`keyring:<user>@<service>`), holds omnifob's cached
+    /// credentials other than `keep`.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn is_cached_credentials(description: &str, keep: &str) -> bool {
+        description
+            .strip_prefix("keyring:")
+            .and_then(|d| d.strip_suffix(super::SERVICE))
+            .and_then(|d| d.strip_suffix('@'))
+            .is_some_and(|key| key.starts_with("credentials/") && key != keep)
+    }
+
+    /// Invalidates omnifob's expired cached credentials, except `keep`, in
+    /// the session keyring and the keyrings linked to it (the persistent
+    /// keyring); returns how many went. Credentials still valid stay: fetching
+    /// them again could ask for an MFA code or mint another Cloudflare token.
+    #[cfg(target_os = "linux")]
+    pub fn evict_cached_credentials(keep: &str) -> usize {
+        use linux_keyutils::{KeyRing, KeyRingIdentifier, KeyType, LinkNode};
+
+        fn walk(ring: KeyRing, depth: usize, keep: &str, evicted: &mut usize) {
+            let mut max = 64;
+            let links = loop {
+                match ring.get_links(max) {
+                    Ok(links) => break links,
+                    Err(linux_keyutils::KeyError::BufferTooSmall) if max < 65536 => max *= 4,
+                    Err(_) => return,
+                }
+            };
+            for node in links.iter() {
+                match node {
+                    LinkNode::KeyRing(inner) if depth < 2 => walk(*inner, depth + 1, keep, evicted),
+                    LinkNode::Key(key) => {
+                        let Ok(meta) = key.metadata() else { continue };
+                        if meta.get_type() == KeyType::User
+                            && is_cached_credentials(meta.get_description(), keep)
+                            && key.read_to_vec().is_ok_and(|payload| is_expired(&payload))
+                            && key.invalidate().is_ok()
+                        {
+                            *evicted += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let Ok(session) = KeyRing::from_special_id(KeyRingIdentifier::Session, false) else {
+            return 0;
+        };
+        let mut evicted = 0;
+        walk(session, 0, keep, &mut evicted);
+        if evicted > 0 {
+            tracing::info!(
+                "the kernel keyring was full; dropped {evicted} expired cached credentials to make room"
+            );
+        }
+        evicted
+    }
+
+    /// Whether a cached credentials entry is of no further use: expired, or
+    /// in a shape this release cannot read.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn is_expired(payload: &[u8]) -> bool {
+        serde_json::from_slice::<crate::credentials::Credentials>(payload)
+            .map_or(true, |c| !c.is_fresh(jiff::Timestamp::now()))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn evict_cached_credentials(_keep: &str) -> usize {
+        0
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_other_cached_credentials_are_evicted() {
+            let keep = "credentials/acme/dev/ReadOnly";
+            assert!(is_cached_credentials(
+                "keyring:credentials/acme/prod/Admin@omnifob",
+                keep
+            ));
+            assert!(!is_cached_credentials(
+                &format!("keyring:{keep}@omnifob"),
+                keep
+            ));
+            assert!(!is_cached_credentials(
+                "keyring:aws-sso/acme/token@omnifob",
+                keep
+            ));
+            assert!(!is_cached_credentials(
+                "keyring:credentials/acme/prod/Admin@other-app",
+                keep
+            ));
+            assert!(!is_cached_credentials("credentials/acme/prod/Admin", keep));
+        }
+
+        #[test]
+        fn only_expired_or_unreadable_credentials_are_expired() {
+            use crate::credentials::Credentials;
+            let at = |offset: i64| {
+                let c = Credentials {
+                    expires_at: Some(
+                        jiff::Timestamp::now()
+                            .checked_add(jiff::SignedDuration::from_secs(offset))
+                            .unwrap(),
+                    ),
+                    ..Credentials::default()
+                };
+                serde_json::to_vec(&c).unwrap()
+            };
+            assert!(is_expired(&at(-60)));
+            assert!(!is_expired(&at(3600)));
+            assert!(!is_expired(
+                &serde_json::to_vec(&Credentials::default()).unwrap()
+            ));
+            assert!(is_expired(b"not json"));
+            assert!(!is_expired(
+                br#"{"env":{"PAD":"x"},"expires_at":"2099-01-01T00:00:00Z"}"#
+            ));
+            assert!(is_expired(
+                br#"{"env":{"PAD":"x"},"expires_at":"2020-01-01T00:00:00Z"}"#
+            ));
+        }
+
+        #[test]
+        fn other_store_errors_are_not_a_full_keyring() {
+            assert!(!is_full(&KeyringError::NoEntry));
+            assert!(!is_full(&KeyringError::PlatformFailure("other".into())));
+        }
+
+        #[test]
+        #[cfg(target_os = "linux")]
+        fn exhausted_quota_is_a_full_keyring() {
+            let e = KeyringError::PlatformFailure(linux_keyutils::KeyError::QuotaExceeded.into());
+            assert!(is_full(&e));
+        }
+    }
+}
+
 /// Persistence for WSL, where the kernel keyring forgets everything on
 /// reboot. Values are encrypted with Windows DPAPI for the current Windows
 /// user, through `powershell.exe`, and written to files. Only long-lived
@@ -394,7 +621,7 @@ mod wsl {
         Ok(cx.state_dir()?.join("vault"))
     }
 
-    fn persisted(key: &str) -> bool {
+    pub fn persisted(key: &str) -> bool {
         !key.starts_with("credentials/")
     }
 
