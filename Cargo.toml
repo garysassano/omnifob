@@ -5,11 +5,11 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.22.0"
 edition = "2024"
-description = "One sign-in for every cloud: short-lived credentials for AWS, Google Cloud, Azure, Cloudflare and more"
+description = "One sign-in for every cloud, for you and your coding agents: short-lived credentials for AWS, Google Cloud, Azure, Cloudflare, GitHub and token-only providers"
 license = "MIT"
 repository = "https://github.com/garysassano/omnifob"
 readme = "README.md"
-keywords = ["aws", "sso", "credentials", "keychain", "cli"]
+keywords = ["credentials", "cloud", "aws", "github", "sso"]
 rust-version = "1.100.1"
 
 # Versions both crates use, kept in one place; each crate adds its features.
