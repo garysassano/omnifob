@@ -327,8 +327,8 @@ pub fn set<T: Serialize>(key: &str, value: &T) -> anyhow::Result<()> {
 }
 
 /// Writes a value to the store. When keyutils is full (its per-user quota
-/// is small), cached credentials make room, since they are cheap to fetch
-/// again, and the write is tried once more.
+/// is small), expired cached credentials make room and the write is tried
+/// again.
 fn put(store: &Selected, key: &str, json: &str) -> keyring_core::Result<()> {
     let entry = store.store.build(SERVICE, key, None)?;
     match entry.set_password(json) {
@@ -454,9 +454,10 @@ mod keyutils {
             .is_some_and(|key| key.starts_with("credentials/") && key != keep)
     }
 
-    /// Invalidates omnifob's cached credentials, except `keep`, in the
-    /// session keyring and the keyrings linked to it (the persistent
-    /// keyring); returns how many went. They are fetched again on next use.
+    /// Invalidates omnifob's expired cached credentials, except `keep`, in
+    /// the session keyring and the keyrings linked to it (the persistent
+    /// keyring); returns how many went. Credentials still valid stay: fetching
+    /// them again could ask for an MFA code or mint another Cloudflare token.
     #[cfg(target_os = "linux")]
     pub fn evict_cached_credentials(keep: &str) -> usize {
         use linux_keyutils::{KeyRing, KeyRingIdentifier, KeyType, LinkNode};
@@ -477,6 +478,7 @@ mod keyutils {
                         let Ok(meta) = key.metadata() else { continue };
                         if meta.get_type() == KeyType::User
                             && is_cached_credentials(meta.get_description(), keep)
+                            && key.read_to_vec().is_ok_and(|payload| is_expired(&payload))
                             && key.invalidate().is_ok()
                         {
                             *evicted += 1;
@@ -494,10 +496,18 @@ mod keyutils {
         walk(session, 0, keep, &mut evicted);
         if evicted > 0 {
             tracing::info!(
-                "the kernel keyring was full; dropped {evicted} cached credentials to make room"
+                "the kernel keyring was full; dropped {evicted} expired cached credentials to make room"
             );
         }
         evicted
+    }
+
+    /// Whether a cached credentials entry is of no further use: expired, or
+    /// in a shape this release cannot read.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn is_expired(payload: &[u8]) -> bool {
+        serde_json::from_slice::<crate::credentials::Credentials>(payload)
+            .map_or(true, |c| !c.is_fresh(jiff::Timestamp::now()))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -529,6 +539,34 @@ mod keyutils {
                 keep
             ));
             assert!(!is_cached_credentials("credentials/acme/prod/Admin", keep));
+        }
+
+        #[test]
+        fn only_expired_or_unreadable_credentials_are_expired() {
+            use crate::credentials::Credentials;
+            let at = |offset: i64| {
+                let c = Credentials {
+                    expires_at: Some(
+                        jiff::Timestamp::now()
+                            .checked_add(jiff::SignedDuration::from_secs(offset))
+                            .unwrap(),
+                    ),
+                    ..Credentials::default()
+                };
+                serde_json::to_vec(&c).unwrap()
+            };
+            assert!(is_expired(&at(-60)));
+            assert!(!is_expired(&at(3600)));
+            assert!(!is_expired(
+                &serde_json::to_vec(&Credentials::default()).unwrap()
+            ));
+            assert!(is_expired(b"not json"));
+            assert!(!is_expired(
+                br#"{"env":{"PAD":"x"},"expires_at":"2099-01-01T00:00:00Z"}"#
+            ));
+            assert!(is_expired(
+                br#"{"env":{"PAD":"x"},"expires_at":"2020-01-01T00:00:00Z"}"#
+            ));
         }
 
         #[test]
