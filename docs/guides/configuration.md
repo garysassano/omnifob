@@ -233,6 +233,7 @@ username = "jdoe-client"
 sign_in = "token"              # a pasted personal access token instead
 # token = "fine-grained"       # optional: a fine-grained token instead of a classic one
 # owner = "acme"               # with token = "fine-grained": the organisation it is for
+# extra_scopes = ["user"]      # optional: more OAuth scopes, here for star Lists
 ```
 
 The ways to sign in:
@@ -246,6 +247,8 @@ The ways to sign in:
 | `sign_in = "token"`, `token = "fine-grained"` | fine-grained token you create and paste                       | create it on GitHub                 | does not apply; its policy for fine-grained tokens does | one owner's chosen repositories                           | when you choose |
 
 Every OAuth app gets the same token: fob asks for the scopes gh asks for (`repo`, `read:org`, `gist`) and `workflow`, whichever app it signs in through. `read:org` is what Git Credential Manager's own sign-in leaves out, so gh commands that read organisation data (team reviewers, some `gh pr` fields, organisation projects) work with fob's token through any of them.
+
+`extra_scopes` adds OAuth scopes to those four, for work that needs more: `user` to manage star Lists, `project` for `gh project`, `delete_repo` for `gh repo delete`. With an OAuth sign-in, the device flow asks for them, and `fob login` does not keep a stored sign-in that lacks one, so adding a scope and running `fob login <name>` signs in again. With a classic token, they come ticked on the page `fob login` opens. A fine-grained token has permissions instead, so the key is refused with `token = "fine-grained"`, as is a name that is not one of GitHub's OAuth scopes. A scope that another granted scope includes counts as granted: `user` covers `read:user`, `repo` covers `public_repo`.
 
 ### The OAuth app (`sign_in = "oauth"`, the default)
 
@@ -274,7 +277,7 @@ Click Register application, copy its Client ID with the button next to it, and p
 
 ### A pasted token (`sign_in = "token"`)
 
-`fob login <name>` opens GitHub's page for a new classic personal access token with `repo`, `read:org`, `gist` and `workflow` ticked and a note naming the integration and account. Pick its Expiration there ("No expiration" is offered; GitHub still revokes a token unused for a year), generate it, and paste it; `--from-clipboard` and `--token-stdin` take it without asking. For an organisation that signs in through SAML single sign-on (Okta, Entra ID), authorize the token for it once on GitHub (Settings > Personal access tokens > the token > Configure SSO), or its repositories answer 403.
+`fob login <name>` opens GitHub's page for a new classic personal access token with `repo`, `read:org`, `gist`, `workflow` and any `extra_scopes` ticked and a note naming the integration and account. Pick its Expiration there ("No expiration" is offered; GitHub still revokes a token unused for a year), generate it, and paste it; `--from-clipboard` and `--token-stdin` take it without asking. For an organisation that signs in through SAML single sign-on (Okta, Entra ID), authorize the token for it once on GitHub (Settings > Personal access tokens > the token > Configure SSO), or its repositories answer 403.
 
 With `token = "fine-grained"`, the page is a fine-grained token's instead, filled in: named after the integration, for `owner` (your own account by default), expiring in 30 days, with the permissions gh and git need day to day (`contents`, `pull_requests` and `issues` to write; `metadata`, `actions`, `checks` and `statuses` to read). Choose its repositories there and change anything else you like (tick `workflows` to edit workflow files). A fine-grained token covers one owner and cannot contribute to other people's repositories ([#123](https://github.com/garysassano/omnifob/issues/123)), so it suits a client account that works in one organisation.
 

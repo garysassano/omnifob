@@ -305,11 +305,17 @@ async fn git_gets_the_account_it_names() {
 /// github.com's device flow, answering `device/code` with a one-second
 /// interval and the token request first with "pending", then `token`.
 async fn device_flow(server: &MockServer, token: &str) {
+    device_flow_asking(server, token, "repo+read%3Aorg+gist+workflow").await;
+}
+
+/// [`device_flow`] for a sign-in that asks for `scope`, form-encoded.
+async fn device_flow_asking(server: &MockServer, token: &str, scope: &str) {
     use wiremock::matchers::body_string_contains;
     Mock::given(method("POST"))
         .and(path("/login/device/code"))
-        .and(body_string_contains("client_id=app-1"))
-        .and(body_string_contains("scope=repo+read%3Aorg+gist+workflow"))
+        .and(wiremock::matchers::body_string(format!(
+            "client_id=app-1&scope={scope}"
+        )))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
             "device_code": "dev-1",
             "user_code": "ABCD-1234",
@@ -457,6 +463,59 @@ async fn the_device_flow_runs_in_two_steps() {
     assert_eq!(account.login, "octocat");
     assert!(!github::has_pending_login("gh").unwrap());
     assert!(github::is_signed_in("gh").unwrap());
+}
+
+/// `extra_scopes` joins the scopes the device flow asks for, and a stored
+/// sign-in without one of them is not kept, so `fob login` signs in again;
+/// a scope another granted scope includes counts as granted.
+#[tokio::test]
+async fn extra_scopes_are_asked_for_and_a_sign_in_without_them_is_not_kept() {
+    let (_scratch, server) = setup_web().await;
+    let app = "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\noauth_app = \"own\"\nclient_id = \"app-1\"\n";
+    device_flow(&server, "gho-1").await;
+    user(
+        &server,
+        "gho-1",
+        "octocat",
+        Some("gist, read:org, repo, workflow"),
+    )
+    .await;
+    let plain = github(&config(app), "gh");
+    github::device_login("gh", &plain, |_| {}).await.unwrap();
+    assert!(github::session_matches("gh", &plain).unwrap());
+
+    let with_user = github(&config(&format!("{app}extra_scopes = [\"user\"]\n")), "gh");
+    assert!(!github::session_matches("gh", &with_user).unwrap());
+
+    server.reset().await;
+    device_flow_asking(&server, "gho-2", "repo+read%3Aorg+gist+workflow+user").await;
+    user(
+        &server,
+        "gho-2",
+        "octocat",
+        Some("gist, read:org, repo, user, workflow"),
+    )
+    .await;
+    let account = github::device_login("gh", &with_user, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        account.scopes.as_deref(),
+        Some(&["gist", "read:org", "repo", "user", "workflow"].map(String::from)[..])
+    );
+    assert!(github::session_matches("gh", &with_user).unwrap());
+    let implied = github(
+        &config(&format!(
+            "{app}extra_scopes = [\"user:email\", \"public_repo\"]\n"
+        )),
+        "gh",
+    );
+    assert!(github::session_matches("gh", &implied).unwrap());
+    let project = github(
+        &config(&format!("{app}extra_scopes = [\"project\"]\n")),
+        "gh",
+    );
+    assert!(!github::session_matches("gh", &project).unwrap());
 }
 
 fn config_with_app(id: &str) -> GitHubConfig {

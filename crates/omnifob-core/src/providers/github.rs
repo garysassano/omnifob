@@ -15,16 +15,29 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
-    Config, GitHubConfig, GitHubOauthApp, GitHubSignIn, GitHubTokenKind, Integration,
+    Config, GitHubConfig, GitHubOauthApp, GitHubSignIn, GitHubTokenKind, Integration, scope_granted,
 };
 use crate::{Credentials, Error, Profile, Result, Target, store};
 
 const API: &str = "https://api.github.com";
 const WEB: &str = "https://github.com";
 
-/// What the device flow asks for: gh's minimum (`repo`, `read:org`,
-/// `gist`) and `workflow`, which pushing a change to a workflow file needs.
-const SCOPES: &str = "repo read:org gist workflow";
+/// What every token asks for: gh's minimum (`repo`, `read:org`, `gist`)
+/// and `workflow`, which pushing a change to a workflow file needs. An
+/// integration's `extra_scopes` come after them.
+const SCOPES: &[&str] = &["repo", "read:org", "gist", "workflow"];
+
+/// The scopes `config`'s token asks for: [`SCOPES`], then its
+/// `extra_scopes` that are not among them.
+fn scopes(config: &GitHubConfig) -> Vec<&str> {
+    let mut scopes = SCOPES.to_vec();
+    for extra in &config.extra_scopes {
+        if !scopes.contains(&extra.as_str()) {
+            scopes.push(extra);
+        }
+    }
+    scopes
+}
 
 /// The hosts whose git credentials are a github.com account's: gists are
 /// git repositories too.
@@ -34,12 +47,9 @@ const GIT_HOSTS: &[&str] = &["github.com", "gist.github.com"];
 /// other tools read `GITHUB_TOKEN`.
 const TOKEN_VARS: &[&str] = &["GH_TOKEN", "GITHUB_TOKEN"];
 
-/// GitHub's page for a new classic personal access token, with the scopes
-/// gh asks for at sign-in (`repo`, `read:org`, `gist`) and `workflow`, which
-/// pushing a change to a workflow file needs, already ticked; the note is
-/// added per integration.
-const NEW_CLASSIC_TOKEN_URL: &str =
-    "https://github.com/settings/tokens/new?scopes=repo,read:org,gist,workflow";
+/// GitHub's page for a new classic personal access token; the scopes to
+/// tick and the note are added per integration.
+const NEW_CLASSIC_TOKEN_URL: &str = "https://github.com/settings/tokens/new";
 
 /// The repository permissions a fine-grained token gets for what gh and
 /// git do day to day: push and pull, pull requests, issues, and reading
@@ -69,7 +79,8 @@ pub fn new_token_url(integration: &str, config: &GitHubConfig) -> String {
     if config.token_kind() == GitHubTokenKind::Classic {
         let note = format!("omnifob {integration} ({})", config.username);
         return format!(
-            "{NEW_CLASSIC_TOKEN_URL}&description={}",
+            "{NEW_CLASSIC_TOKEN_URL}?scopes={}&description={}",
+            scopes(config).join(","),
             percent_encode(&note)
         );
     }
@@ -231,7 +242,10 @@ pub struct DeviceStart {
 }
 
 /// Asks GitHub for a device code for `client_id`.
-async fn start_device(client_id: &str) -> anyhow::Result<(PendingDevice, DeviceStart)> {
+async fn start_device(
+    client_id: &str,
+    config: &GitHubConfig,
+) -> anyhow::Result<(PendingDevice, DeviceStart)> {
     #[derive(Deserialize)]
     struct DeviceCode {
         device_code: String,
@@ -244,7 +258,10 @@ async fn start_device(client_id: &str) -> anyhow::Result<(PendingDevice, DeviceS
     let response = crate::http::client()
         .post(format!("{}/login/device/code", web_base()))
         .header("Accept", "application/json")
-        .form(&[("client_id", client_id), ("scope", SCOPES)])
+        .form(&[
+            ("client_id", client_id),
+            ("scope", &scopes(config).join(" ")),
+        ])
         .send()
         .await
         .map_err(|e| anyhow::anyhow!("could not reach GitHub: {}", e.without_url()))?;
@@ -470,7 +487,7 @@ pub async fn device_login(
     prompt: impl FnOnce(&DeviceStart),
 ) -> anyhow::Result<Account> {
     let client_id = require_client_id(integration, config)?;
-    let (pending, start) = start_device(client_id).await?;
+    let (pending, start) = start_device(client_id, config).await?;
     prompt(&start);
     let (token, expires_at, refresh) = poll_device(&pending).await?;
     keep_token(integration, config, &token, expires_at, refresh).await
@@ -483,7 +500,7 @@ pub async fn start_device_login(
     config: &GitHubConfig,
 ) -> anyhow::Result<DeviceStart> {
     let client_id = require_client_id(integration, config)?;
-    let (pending, start) = start_device(client_id).await?;
+    let (pending, start) = start_device(client_id, config).await?;
     store::set(&pending_key(integration), &pending)?;
     Ok(start)
 }
@@ -873,7 +890,8 @@ pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::provider
 }
 
 /// Whether the stored sign-in matches `config`: same account, same `sign_in`
-/// method, same `client_id` for OAuth, and still usable.
+/// method, same `client_id` for OAuth, every scope in `extra_scopes`, and
+/// still usable.
 pub fn session_matches(integration: &str, config: &GitHubConfig) -> anyhow::Result<bool> {
     let Some(stored) = store::get::<Stored>(&token_key(integration))? else {
         return Ok(false);
@@ -885,6 +903,15 @@ pub fn session_matches(integration: &str, config: &GitHubConfig) -> anyhow::Resu
         return Ok(false);
     }
     if config.sign_in == GitHubSignIn::Oauth && stored.client_id.as_deref() != client_id(config) {
+        return Ok(false);
+    }
+    // A scope added to `extra_scopes` since the sign-in needs a new one.
+    if let Some(granted) = &stored.scopes
+        && !config
+            .extra_scopes
+            .iter()
+            .all(|wanted| scope_granted(granted, wanted))
+    {
         return Ok(false);
     }
     Ok(true)
@@ -1395,13 +1422,19 @@ mod tests {
         }
         assert!(!url.contains("workflows"), "{url}");
         assert!(!new_token_url("client", &config(fine)).contains("target_name"));
-        let classic =
-            format!("{NEW_CLASSIC_TOKEN_URL}&description=omnifob%20client%20%28jdoe-client%29");
+        let classic = "https://github.com/settings/tokens/new?scopes=repo,read:org,gist,workflow&description=omnifob%20client%20%28jdoe-client%29";
         assert_eq!(
             new_token_url("client", &config("sign_in = \"token\"")),
             classic
         );
         assert_eq!(new_token_url("client", &config("")), classic);
+        assert_eq!(
+            new_token_url(
+                "client",
+                &config("sign_in = \"token\"\nextra_scopes = [\"user\", \"gist\", \"project\"]")
+            ),
+            "https://github.com/settings/tokens/new?scopes=repo,read:org,gist,workflow,user,project&description=omnifob%20client%20%28jdoe-client%29"
+        );
         let long = new_token_url(&"x".repeat(60), &config(fine));
         assert!(
             long.contains(&format!("name=omnifob%20{}&", "x".repeat(32))),
