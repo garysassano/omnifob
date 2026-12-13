@@ -14,8 +14,7 @@ workflows:
         - 'actions/checkout@v7'
         - 'jdx/mise-action@v5'
         - 'jdx/mr-boxington-action@v1'
-    '.github/workflows/news.yml':
-        - 'actions/checkout@v7'
+    '.github/workflows/news.yml': []
     '.github/workflows/pr-title.yml': []
     '.github/workflows/release.yml':
         - 'actions/attest-build-provenance@v4'

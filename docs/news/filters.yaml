@@ -1,24 +1,25 @@
 # Declarative announcement filters for omnifob.
 #
 # Each provider matches a raw archive post when:
-#   (any tag in tags_include OR title matches title_include OR text matches body_include)
+#   (any tag in tags OR title matches title OR text matches body)
 #   AND NOT (title matches title_exclude)
 #
-# Patterns are case-insensitive Oniguruma regexes (compiled by jq).
+# The keys are described in garysassano/news-archive inbox/README.md.
 # Recall is preferred over precision: triage marks irrelevant rows as ➖.
 
 aws:
-  source: aws-whats-new
+  sources:
+    - aws-whats-new
   link_label: News
   blog_host_pattern: "^https?://aws\\.amazon\\.com/blogs/"
-  tags_include:
+  tags:
     - aws-iam
     - aws-identity-and-access-management
     - aws-iam-identity-center
     - aws-single-sign-on
     - aws-security-token-service
     - aws-sign-in
-  title_include:
+  title:
     # IAM Identity Center / SSO / STS / IAM / Sign-In core
     - "Identity Center"
     - "Single Sign-On"
@@ -63,7 +64,7 @@ aws:
     - "credentials? (provider|endpoint|chain)"
     - "GetScopedCredentials"
     - "scoped credentials"
-  body_include:
+  body:
     # High-precision API names and CLI credential mechanisms
     - "\\baws login\\b"
     - "aws sso login"
@@ -91,14 +92,15 @@ aws:
     - "non-root"
 
 cloudflare:
-  source: cloudflare-changelog
+  sources:
+    - cloudflare-changelog
   link_label: Changelog
   blog_host_pattern: "^https?://blog\\.cloudflare\\.com/"
-  tags_include:
+  tags:
     - Cloudflare Fundamentals
     - Cloudflare CLI
     - Organizations
-  title_include:
+  title:
     - "token"
     - "OAuth"
     - "API key"
@@ -116,7 +118,7 @@ cloudflare:
     - "step-up authorization"
     - "grant.*access to.*Workers"
     - "temporary accounts?"
-  body_include:
+  body:
     - "/oauth2/(token|revoke|device)"
     - "/user/tokens"
     - "/accounts/[^ ]*/tokens"
@@ -130,11 +132,12 @@ cloudflare:
   title_exclude: []
 
 github:
-  source: github-changelog
+  sources:
+    - github-changelog
   link_label: Changelog
   blog_host_pattern: "^https?://(github\\.blog|blog\\.github\\.com)/(?!changelog/)"
-  tags_include: []
-  title_include:
+  tags: []
+  title:
     - "token"
     - "OAuth"
     - "GitHub Apps?\\b"
@@ -157,7 +160,7 @@ github:
     - "fine-grained"
     - "redirect URI"
     - "short-lived"
-  body_include:
+  body:
     - "Git Credential Manager"
     - "git-credential"
     - "credential helper"

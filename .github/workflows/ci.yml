@@ -162,9 +162,18 @@ jobs:
           - name: actionlint
             run: actionlint
           - name: ShellCheck
-            run: shellcheck docs/tools/refresh.sh docs/news/update.sh docs/news/check.sh
-          - name: News tracker tables
-            run: docs/news/check.sh
+            run: shellcheck docs/tools/refresh.sh
+      - name: Check out the inbox scripts
+        uses: actions/checkout@v7
+        with:
+          repository: garysassano/news-archive
+          # Same commit as the inbox call in news.yml.
+          ref: 7771b98824c5b7243957f164ee8b5d9ecba78c3a
+          path: .news-archive
+          sparse-checkout: inbox
+          persist-credentials: false
+      - name: News tracker tables
+        run: .news-archive/inbox/check.sh --news-dir docs/news
 
   # Every release target, built and packaged as a tag would build it, so a
   # new target or a release-profile change fails here rather than at release.
