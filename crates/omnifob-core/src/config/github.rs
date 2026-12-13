@@ -33,6 +33,14 @@ pub struct GitHubConfig {
     /// your own account.
     #[serde(default)]
     pub owner: Option<String>,
+    /// OAuth scopes the token gets besides the ones fob always asks for
+    /// (`repo`, `read:org`, `gist` and `workflow`), such as `user`, which
+    /// managing star Lists needs. With `sign_in = "oauth"` the device flow
+    /// asks for them, and a stored sign-in without them is not kept; with a
+    /// classic token they come ticked on the page. Fine-grained tokens have
+    /// permissions instead.
+    #[serde(default)]
+    pub extra_scopes: Vec<String>,
     /// The browser in `[browsers]` that this integration's sign-ins and
     /// consoles open in; by default the system's.
     #[serde(default)]
@@ -165,6 +173,19 @@ impl GitHubConfig {
                     .to_string(),
             );
         }
+        if !self.extra_scopes.is_empty() && self.token_kind() == GitHubTokenKind::FineGrained {
+            return Err(
+                "extra_scopes applies to OAuth sign-ins and classic tokens; a fine-grained token has permissions instead"
+                    .to_string(),
+            );
+        }
+        for scope in &self.extra_scopes {
+            if !OAUTH_SCOPES.iter().any(|(name, _)| name == scope) {
+                return Err(format!(
+                    "extra_scopes: '{scope}' is not a GitHub OAuth scope (such as user, project or delete_repo)"
+                ));
+            }
+        }
         if let Some(id) = &self.client_id
             && (id.is_empty()
                 || !id
@@ -177,6 +198,65 @@ impl GitHubConfig {
         }
         Ok(())
     }
+}
+
+/// GitHub's OAuth scopes, each with the scope that includes it, from
+/// "Scopes for OAuth apps" (December 2026). GitHub stores a token's scopes
+/// normalized, dropping one that another requested scope includes, so a
+/// token asked for `user:email` and `user` reports only `user`.
+/// `offline_access` is left out: it changes the kind of token rather than
+/// what it may do, and GitHub does not report it.
+pub const OAUTH_SCOPES: &[(&str, Option<&str>)] = &[
+    ("repo", None),
+    ("repo:status", Some("repo")),
+    ("repo_deployment", Some("repo")),
+    ("public_repo", Some("repo")),
+    ("repo:invite", Some("repo")),
+    ("security_events", Some("repo")),
+    ("admin:repo_hook", None),
+    ("write:repo_hook", Some("admin:repo_hook")),
+    ("read:repo_hook", Some("write:repo_hook")),
+    ("admin:org", None),
+    ("write:org", Some("admin:org")),
+    ("read:org", Some("write:org")),
+    ("admin:public_key", None),
+    ("write:public_key", Some("admin:public_key")),
+    ("read:public_key", Some("write:public_key")),
+    ("admin:org_hook", None),
+    ("gist", None),
+    ("notifications", None),
+    ("user", None),
+    ("read:user", Some("user")),
+    ("user:email", Some("user")),
+    ("user:follow", Some("user")),
+    ("project", None),
+    ("read:project", Some("project")),
+    ("delete_repo", None),
+    ("write:packages", None),
+    ("read:packages", None),
+    ("delete:packages", None),
+    ("admin:gpg_key", None),
+    ("write:gpg_key", Some("admin:gpg_key")),
+    ("read:gpg_key", Some("write:gpg_key")),
+    ("codespace", None),
+    ("workflow", None),
+    ("read:audit_log", None),
+];
+
+/// Whether a token GitHub reports `granted` for may do what `wanted`
+/// allows: it has that scope or one that includes it.
+pub fn scope_granted(granted: &[String], wanted: &str) -> bool {
+    let mut scope = Some(wanted);
+    while let Some(name) = scope {
+        if granted.iter().any(|g| g == name) {
+            return true;
+        }
+        scope = OAUTH_SCOPES
+            .iter()
+            .find(|(n, _)| *n == name)
+            .and_then(|(_, parent)| *parent);
+    }
+    false
 }
 
 /// Fails unless `login` is shaped like a GitHub login: letters, digits and
@@ -281,6 +361,47 @@ mod tests {
         assert!(error.contains("is not an OAuth app's client ID"), "{error}");
         let error = github("host = \"ghe.example.com\"").unwrap_err();
         assert!(error.contains("unknown field `host`"), "{error}");
+        assert!(github("extra_scopes = [\"user\", \"read:project\"]").is_ok());
+        assert!(github("sign_in = \"token\"\nextra_scopes = [\"user\"]").is_ok());
+        let error = github("extra_scopes = [\"users\"]").unwrap_err();
+        assert!(
+            error.contains("extra_scopes: 'users' is not a GitHub OAuth scope"),
+            "{error}"
+        );
+        let error = github("extra_scopes = [\"offline_access\"]").unwrap_err();
+        assert!(error.contains("is not a GitHub OAuth scope"), "{error}");
+        let error =
+            github("sign_in = \"token\"\ntoken = \"fine-grained\"\nextra_scopes = [\"user\"]")
+                .unwrap_err();
+        assert!(
+            error.contains("extra_scopes applies to OAuth sign-ins and classic tokens"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_scope_counts_as_granted_through_the_scope_that_includes_it() {
+        let granted = ["repo", "user", "admin:org"].map(String::from);
+        for wanted in [
+            "repo",
+            "public_repo",
+            "user",
+            "user:email",
+            "read:user",
+            "read:org",
+        ] {
+            assert!(scope_granted(&granted, wanted), "{wanted}");
+        }
+        for wanted in ["project", "read:project", "gist", "write:public_key"] {
+            assert!(!scope_granted(&granted, wanted), "{wanted}");
+        }
+        assert!(scope_granted(&["write:org".to_string()], "read:org"));
+        assert!(!scope_granted(&["read:org".to_string()], "write:org"));
+        for (scope, parent) in OAUTH_SCOPES {
+            if let Some(parent) = parent {
+                assert!(OAUTH_SCOPES.iter().any(|(n, _)| n == parent), "{scope}");
+            }
+        }
     }
 
     #[test]
