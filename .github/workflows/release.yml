@@ -11,6 +11,11 @@ on:
     tags: ["v*"]
   workflow_dispatch:
 
+# One release at a time; a release in progress is never cancelled.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
@@ -20,6 +25,7 @@ jobs:
   version:
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
         with:
@@ -46,6 +52,7 @@ jobs:
     needs: build
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write
@@ -62,6 +69,7 @@ jobs:
         with:
           subject-path: dist/*
       - name: Release notes
+        shell: bash
         env:
           TAG: ${{ github.ref_name }}
         # The notes are the signed tag's message after its first line. Tags
@@ -87,6 +95,7 @@ jobs:
     needs: release
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: crates-io-publishing
     permissions:
       contents: read
