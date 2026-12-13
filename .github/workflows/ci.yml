@@ -163,12 +163,17 @@ jobs:
             run: actionlint
           - name: ShellCheck
             run: shellcheck docs/tools/refresh.sh
+      - name: Read the inbox pin
+        id: inbox
+        run: |
+          sha=$(grep -oP 'inbox\.yml@\K[0-9a-f]{40}' .github/workflows/news.yml)
+          echo "sha=${sha:?no inbox.yml pin in news.yml}" >>"$GITHUB_OUTPUT"
       - name: Check out the inbox scripts
         uses: actions/checkout@v7
         with:
           repository: garysassano/news-archive
-          # Same commit as the inbox call in news.yml.
-          ref: 7771b98824c5b7243957f164ee8b5d9ecba78c3a
+          # The commit news.yml pins the inbox workflow to.
+          ref: ${{ steps.inbox.outputs.sha }}
           path: .news-archive
           sparse-checkout: inbox
           persist-credentials: false
