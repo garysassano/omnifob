@@ -7,12 +7,17 @@ on:
   pull_request:
     types: [opened, edited, synchronize, reopened]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions: {}
 
 jobs:
   conventional:
     name: Conventional Commits
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Check the title
         env:
