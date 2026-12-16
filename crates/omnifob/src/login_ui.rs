@@ -4,7 +4,7 @@
 //! aligned Link, Code, and Browser rows and inline copy/open/switch actions.
 //! Every screen binds each action to the same letter: `o` opens in the
 //! selected browser, `b` switches between configured `[browsers]` and the
-//! system default, `y` copies the link and `c` the code (with inline
+//! system default, `l` copies the link and `c` the code (with inline
 //! `✓ Copied` feedback), `v` expands a shortened URL and `d` switches to
 //! cross-device sign-in. Screens with an input box take the letters with
 //! `Ctrl`, since plain letters type into the box; waiting screens take both.
@@ -507,7 +507,7 @@ fn render_card_lines(p: Palette, state: &CardState<'_>) -> Vec<String> {
     let link_copy_btn = if state.link_copied {
         copied_badge(p)
     } else {
-        button(p, &key('y'), "Copy link")
+        button(p, &key('l'), "Copy link")
     };
     let expand_part = if was_shortened && !state.input && !state.url_expanded {
         format!("  {}", button(p, "v", "Full URL"))
@@ -1173,7 +1173,7 @@ fn run_waiting_loop(
                     let _ = action_tx.send(UiAction::Cancelled);
                     return;
                 }
-                // `o`, `b` and `y` also take `Ctrl`, as on screens with an input box.
+                // `o`, `b` and `l` also take `Ctrl`, as on screens with an input box.
                 (KeyCode::Char('b' | 'B'), m)
                     if !m.contains(KeyModifiers::ALT) && can_switch_browser =>
                 {
@@ -1235,7 +1235,7 @@ fn run_waiting_loop(
                         }
                     }
                 }
-                (KeyCode::Char('y' | 'Y'), m) if !m.contains(KeyModifiers::ALT) => {
+                (KeyCode::Char('l' | 'L'), m) if !m.contains(KeyModifiers::ALT) => {
                     match clipboard::write(&prompt.url) {
                         Ok(_) => {
                             link_copied_until = Some(Instant::now() + Duration::from_secs(3));
@@ -1288,7 +1288,7 @@ fn run_waiting_loop(
 /// Renders the header + instructions for a paste-code / paste-token sign-in
 /// screen (and opens the browser immediately if `mode` is `OpenMode::Auto`).
 /// The interactive compact card itself is drawn inside [`prompt_input`] so
-/// `Ctrl+B` (switch browser), `Ctrl+Y` (copy link), and `Ctrl+O` (open) update
+/// `Ctrl+B` (switch browser), `Ctrl+L` (copy link), and `Ctrl+O` (open) update
 /// the card in place right above the input line.
 pub(crate) fn show_paste_screen(config: &Config, name: &str, prompt: &UrlPrompt, mode: OpenMode) {
     if !interactive() {
@@ -1361,7 +1361,7 @@ impl Drop for InputTermGuard {
 
 /// Styled inline text/secret prompt with an optional live compact card above it
 /// supporting `Ctrl+O` (open in selected browser), `Ctrl+B` (switch browser in
-/// place), `Ctrl+Y` (copy link with inline `✓ Copied`), bracketed paste, and
+/// place), `Ctrl+L` (copy link with inline `✓ Copied`), bracketed paste, and
 /// masked dots.
 pub(crate) fn prompt_input(
     config: &Config,
@@ -1389,7 +1389,7 @@ pub(crate) fn prompt_input(
         if can_switch_browser {
             shortcut_parts.push(key_hint(p, "Ctrl+B", "browser"));
         }
-        shortcut_parts.push(key_hint(p, "Ctrl+Y", "copy link"));
+        shortcut_parts.push(key_hint(p, "Ctrl+L", "copy link"));
     }
     shortcut_parts.push(key_hint(p, "Ctrl+C", "cancel"));
     let shortcuts = shortcut_parts.join("   ");
@@ -1580,7 +1580,7 @@ pub(crate) fn prompt_input(
                         );
                     }
                 }
-                (KeyCode::Char('y' | 'Y'), m) if m.contains(KeyModifiers::CONTROL) => {
+                (KeyCode::Char('l' | 'L'), m) if m.contains(KeyModifiers::CONTROL) => {
                     if let Some(url) = opts.url {
                         let toast = match clipboard::write(url) {
                             Ok(place) => {
