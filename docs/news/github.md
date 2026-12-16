@@ -5,6 +5,7 @@ Status: 🆕 not looked at yet, 👀 watching, ⬜ wanted, ✅ done, ➖ does no
 
 | Date | Item | Status | Changelog | Blog | Notes |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-15 | GitHub Enterprise Server 3.23 is now generally available | 🆕 | [Changelog](https://github.blog/changelog/2026-12-15-github-enterprise-server-3-23-ga/) |  |  |
 | 2026-12-14 | npm to end direct publishing with bypass-2FA tokens | 🆕 | [Changelog](https://github.blog/changelog/2026-12-14-npm-ending-bypass-2fa-direct-publishing-feb-28-2027-whats-next-ga/) |  |  |
 | 2026-12-04 | New GitHub Apps and OAuth apps require expiring user tokens | 🆕 | [Changelog](https://github.blog/changelog/2026-12-04-require-expiring-user-tokens-for-new-github-apps-and-oauth-apps-ga-ga/) |  | |
 | 2026-12-03 | GitHub Copilot server-to-server authentication is now generally available | 🆕 | [Changelog](https://github.blog/changelog/2026-12-03-github-copilot-server-to-server-authentication-is-now-generally-available/) |  | |
