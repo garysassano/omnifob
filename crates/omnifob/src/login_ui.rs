@@ -1,11 +1,11 @@
 //! Terminal layout and interactive controls for `fob login`.
 //!
-//! At an interactive human terminal, sign-ins render a clean layout inspired by
-//! modern CLIs: a compact header, the full URL, a horizontal-ruled action
-//! banner, prominent device codes, and single-key shortcuts while waiting
-//! (`Enter`/`o` to open in the integration's configured browser, `u`/`c` to
-//! copy URL/code, `d` to switch to cross-device sign-in, `Ctrl+C`/`Esc`/`q` to
-//! cancel).
+//! At an interactive human terminal, sign-ins render a compact card with
+//! aligned Link, Code, and Browser rows and inline copy/open/switch actions
+//! (`Enter`/`o` to open in the selected browser, `u`/`c` to copy link/code
+//! with inline `✓ Copied` feedback, `b` to switch between configured
+//! `[browsers]` and the system default, `v` to expand a shortened URL, `d` to
+//! switch to cross-device sign-in, and `Ctrl+C`/`Esc`/`q` to cancel).
 //!
 //! When running under a coding agent, in a script/pipe, or with `NO_COLOR`,
 //! output stays plain text with no ANSI escapes, OSC 8 hyperlinks, or raw-mode
@@ -57,9 +57,9 @@ impl LoginStyle {
 /// How `fob login` opens sign-in URLs on this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenMode {
-    /// Show the screen without opening a browser; `Enter`/`o` opens on demand.
+    /// Show the card without opening a browser; `Enter`/`o` opens on demand.
     Manual,
-    /// Open the browser immediately and still render the URL + controls.
+    /// Open the browser immediately and still render the card + controls.
     Auto,
     /// Do not open a browser (`--no-browser`, SSH, container, or headless).
     NoBrowser,
@@ -103,7 +103,6 @@ pub(crate) struct UrlPrompt {
     pub(crate) title: String,
     pub(crate) notes: Vec<String>,
     pub(crate) url: String,
-    pub(crate) action_label: String,
     pub(crate) code: Option<String>,
     /// `true` when `url` already embeds `code` (e.g. AWS SSO `verification_uri_complete`).
     pub(crate) code_in_url: bool,
@@ -255,10 +254,10 @@ fn supports_truecolor() -> bool {
     )
 }
 
-fn rule_width() -> usize {
+fn card_width() -> usize {
     terminal::size()
-        .map(|(cols, _)| usize::from(cols).saturating_sub(2).clamp(40, 140))
-        .unwrap_or(80)
+        .map(|(cols, _)| usize::from(cols).saturating_sub(4).clamp(56, 108))
+        .unwrap_or(84)
 }
 
 fn osc8(url: &str, label: &str, styled: bool) -> String {
@@ -280,6 +279,77 @@ fn key_hint(p: Palette, key: &str, label: &str) -> String {
         label,
         p.reset()
     )
+}
+
+/// Renders a compact inline action pill such as `[u] Copy link` or `✓ Copied`.
+fn button(p: Palette, key: &str, label: &str) -> String {
+    format!(
+        "{}[{}{}{}{key}{}{}] {label}{}",
+        p.muted(),
+        p.reset(),
+        p.bold(),
+        p.key(),
+        p.reset(),
+        p.muted(),
+        p.reset(),
+    )
+}
+
+fn primary_button(p: Palette, key: &str, label: &str) -> String {
+    format!(
+        "{}{}[{key}] {label}{}",
+        p.bold(),
+        p.link_bright(),
+        p.reset(),
+    )
+}
+
+fn copied_badge(p: Palette) -> String {
+    format!("{}{}✓ Copied{}", p.bold(), p.ok(), p.reset())
+}
+
+/// Truncates `text` to at most `max_chars` characters with a trailing `…`.
+fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return (text.to_string(), false);
+    }
+    if max_chars <= 1 {
+        return ("…".to_string(), true);
+    }
+    let prefix: String = text.chars().take(max_chars - 1).collect();
+    (format!("{prefix}…"), true)
+}
+
+/// Formats `url` compactly for the card's Link row, hiding long OAuth query
+/// strings while keeping short clean URLs (such as `https://github.com/login/device`)
+/// intact. Returns `(display_text, was_shortened)`.
+pub(crate) fn shorten_url(url: &str, max_chars: usize) -> (String, bool) {
+    if !url.contains('?') && url.chars().count() <= max_chars {
+        return (url.to_string(), false);
+    }
+    let stripped = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .unwrap_or(url);
+    if let Some((base, _query)) = stripped.split_once('?') {
+        let base = base.trim_end_matches('/');
+        if base.chars().count() < max_chars {
+            return (format!("{base}…"), true);
+        }
+        return truncate_chars(base, max_chars);
+    }
+    let (short, _) = truncate_chars(stripped, max_chars);
+    (short, true)
+}
+
+fn pad_to(text: &str, width: usize) -> String {
+    let len = text.chars().count();
+    if len >= width {
+        String::new()
+    } else {
+        " ".repeat(width - len)
+    }
 }
 
 fn render_pixel_logo(p: Palette) -> String {
@@ -351,7 +421,7 @@ pub(crate) fn render_header(header: &ScreenHeader) -> String {
         LoginStyle::Pixel => {
             let logo = render_pixel_logo(p);
             format!(
-                "\n{logo}\n{}fob{} {}·{} Sign in to {}{}{} {}({}){} {step_suffix}\n\n",
+                "\n{logo}\n{}fob{} {}·{} Sign in to {}{}{} {}({}){}{step_suffix}\n\n",
                 p.bold(),
                 p.reset(),
                 p.muted(),
@@ -363,7 +433,6 @@ pub(crate) fn render_header(header: &ScreenHeader) -> String {
                 header.provider,
                 p.reset(),
             )
-            .replace(" \n\n", "\n\n")
         }
         LoginStyle::Compact => format!(
             "\n{}{}◆ fob{} {}·{} Sign in to {}{}{} {}({}){}{step_suffix}\n\n",
@@ -386,123 +455,119 @@ pub(crate) fn render_header(header: &ScreenHeader) -> String {
     }
 }
 
-fn render_url_block(
-    url: &str,
-    target: &browser::Target,
-    open_mode: OpenMode,
-    open_key: &str,
-    action_label: &str,
-    allow_osc8_for_static: bool,
-) -> String {
-    let p = Palette::detect();
-    let width = rule_width();
-    let divider = format!("{}{}{}", p.rule(), "─".repeat(width), p.reset());
-    let styled_url = format!("{}{}{url}{}", p.link(), p.underline(), p.reset());
-
-    if !open_mode.can_open() {
-        if allow_osc8_for_static && !target.custom && p.styled {
-            let clickable = osc8(
-                url,
-                &format!(
-                    "{}{}{}→ {action_label}{}",
-                    p.bold(),
-                    p.link_bright(),
-                    p.underline(),
-                    p.reset()
-                ),
-                true,
-            );
-            return format!(
-                "{styled_url}\n\n{}Copy and paste the URL or click the link below:{}\n{divider}\n{clickable}\n{divider}\n",
-                p.muted(),
-                p.reset(),
-            );
-        }
-        return format!("{styled_url}\n");
-    }
-
-    if target.custom {
-        // Configured `[browsers]` entry: never wrap the banner in OSC 8,
-        // because Ctrl+Click in VS Code / terminal emulators opens the OS
-        // default browser instead of the integration's configured profile.
-        let helper = format!(
-            "{}Copy the URL above (for another PC), or open it in this integration's browser:{}",
-            p.muted(),
-            p.reset(),
-        );
-        let banner = format!(
-            "{}{}→ Press {open_key} to open in {}{}",
-            p.bold(),
-            p.link_bright(),
-            target.label,
-            p.reset(),
-        );
-        format!("{styled_url}\n\n{helper}\n{divider}\n{banner}\n{divider}\n")
-    } else {
-        let helper = format!(
-            "{}Copy the URL above, press {open_key}, or click the link below:{}",
-            p.muted(),
-            p.reset(),
-        );
-        let clickable = osc8(
-            url,
-            &format!(
-                "{}{}{}→ {action_label}{}",
-                p.bold(),
-                p.link_bright(),
-                p.underline(),
-                p.reset()
-            ),
-            p.styled,
-        );
-        let banner = format!("{clickable}  {}({}){}", p.muted(), target.label, p.reset());
-        format!("{styled_url}\n\n{helper}\n{divider}\n{banner}\n{divider}\n")
-    }
+/// Live state for rendering the compact Link / Code / Browser card.
+struct CardState<'a> {
+    url: &'a str,
+    code: Option<&'a str>,
+    code_in_url: bool,
+    target: Option<&'a browser::Target>,
+    can_switch_browser: bool,
+    link_key: &'a str,
+    code_key: &'a str,
+    browser_key: &'a str,
+    open_key: &'a str,
+    expand_key: Option<&'a str>,
+    url_expanded: bool,
+    link_copied: bool,
+    code_copied: bool,
 }
 
-fn render_code_block(code: &str, auto_copied: bool, code_in_url: bool, can_open: bool) -> String {
-    let p = Palette::detect();
-    let (heading, note) = if code_in_url {
-        (
-            "Confirm this code on the page:",
-            format!(
-                "  {}already included in the link above — verify it matches{}",
-                p.muted(),
-                p.reset()
-            ),
-        )
-    } else if auto_copied {
-        (
-            "Enter this code on the page:",
-            format!(
-                "  {}✓{} {}copied to clipboard{}",
-                p.ok(),
-                p.reset(),
-                p.muted(),
-                p.reset()
-            ),
-        )
-    } else if can_open {
-        (
-            "Enter this code on the page:",
-            format!(
-                "  {}copied when you open the browser, or press c{}",
-                p.muted(),
-                p.reset()
-            ),
+/// Builds the guaranteed single-row lines of the compact Link / Code / Browser card.
+fn render_card_lines(p: Palette, state: &CardState<'_>) -> Vec<String> {
+    let width = card_width();
+    let divider = format!("  {}{}{}", p.rule(), "─".repeat(width), p.reset());
+    // Layout: `  <icon> <label 8>  <value value_col>  <actions>`
+    // Prefix (`  ↗ Link    `) is 14 chars; reserve right side for compact buttons.
+    let value_col = width.saturating_sub(42).clamp(20, 44);
+
+    let mut lines = Vec::with_capacity(5);
+    lines.push(divider.clone());
+
+    // 1. Link row
+    let (display_url, was_shortened) = shorten_url(state.url, value_col);
+    let link_pad = pad_to(&display_url, value_col);
+    let allow_osc8 = p.styled && state.target.is_none_or(|t| !t.custom);
+    let rendered_url = if allow_osc8 {
+        osc8(
+            state.url,
+            &format!("{}{}{display_url}{}", p.link(), p.underline(), p.reset()),
+            true,
         )
     } else {
-        (
-            "Enter this code on the page:",
-            format!("  {}press c to copy{}", p.muted(), p.reset()),
-        )
+        format!("{}{}{display_url}{}", p.link(), p.underline(), p.reset())
     };
-    format!(
-        "\n{heading}\n\n  {}{}{code}{}{note}\n",
-        p.bold(),
-        p.code(),
+    let link_copy_btn = if state.link_copied {
+        copied_badge(p)
+    } else {
+        button(p, state.link_key, "Copy link")
+    };
+    let expand_part = if was_shortened && !state.url_expanded {
+        state
+            .expand_key
+            .map(|k| format!("  {}", button(p, k, "Full URL")))
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    lines.push(format!(
+        "  {}↗{} {}Link    {}  {rendered_url}{link_pad}  {link_copy_btn}{expand_part}",
+        p.link(),
         p.reset(),
-    )
+        p.muted(),
+        p.reset(),
+    ));
+
+    // 2. Code row (device flows)
+    if let Some(code) = state.code {
+        let code_pad = pad_to(code, value_col);
+        let code_action = if state.code_in_url {
+            format!("{}included in link{}", p.muted(), p.reset())
+        } else if state.code_copied {
+            copied_badge(p)
+        } else {
+            button(p, state.code_key, "Copy code")
+        };
+        lines.push(format!(
+            "  {}◈{} {}Code    {}  {}{}{code}{}{code_pad}  {code_action}",
+            p.code(),
+            p.reset(),
+            p.muted(),
+            p.reset(),
+            p.bold(),
+            p.code(),
+            p.reset(),
+        ));
+    }
+
+    // 3. Browser row (when opening locally is available)
+    if let Some(target) = state.target {
+        let (browser_text, _) = truncate_chars(&target.label, value_col);
+        let browser_pad = pad_to(&browser_text, value_col);
+        let switch_part = if state.can_switch_browser {
+            format!("{}  ", button(p, state.browser_key, "Switch"))
+        } else {
+            String::new()
+        };
+        let open_label = if state.code.is_some() && !state.code_in_url && state.open_key == "Enter"
+        {
+            "Open & copy code"
+        } else {
+            "Open"
+        };
+        let open_part = primary_button(p, state.open_key, open_label);
+        lines.push(format!(
+            "  {}◎{} {}Browser {}  {}{browser_text}{}{browser_pad}  {switch_part}{open_part}",
+            p.accent(),
+            p.reset(),
+            p.muted(),
+            p.reset(),
+            p.bold(),
+            p.reset(),
+        ));
+    }
+
+    lines.push(divider);
+    lines
 }
 
 /// Prints a plain-text prompt for non-interactive runs (agents, scripts, tests).
@@ -677,7 +742,7 @@ where
     result
 }
 
-/// Prints a subtle progress/info note (e.g. saved client_id, switched flow).
+/// Prints a subtle progress/info note (e.g. switched flow).
 pub(crate) fn print_note(message: &str) {
     if interactive() {
         let p = Palette::detect();
@@ -715,7 +780,7 @@ pub(crate) fn print_start_screen(
     let mut opened_note = None;
 
     if matches!(mode, OpenMode::Auto) {
-        match browser::open(config, name, &prompt.url) {
+        match browser::open_target(config, &target, &prompt.url) {
             Ok(_) => {
                 if let Some(code) = &prompt.code
                     && !prompt.code_in_url
@@ -739,23 +804,40 @@ pub(crate) fn print_start_screen(
     if !prompt.notes.is_empty() {
         eprintln!();
     }
-    eprint!(
-        "{}",
-        render_url_block(
-            &prompt.url,
-            &target,
-            OpenMode::NoBrowser,
-            "Enter",
-            &prompt.action_label,
-            true,
-        )
+    let width = card_width();
+    let divider = format!("  {}{}{}", p.rule(), "─".repeat(width), p.reset());
+    eprintln!("{divider}");
+    eprintln!(
+        "  {}↗{} {}Link{}  {}{}{}{}",
+        p.link(),
+        p.reset(),
+        p.muted(),
+        p.reset(),
+        p.link(),
+        p.underline(),
+        prompt.url,
+        p.reset(),
     );
     if let Some(code) = &prompt.code {
-        eprint!(
-            "{}",
-            render_code_block(code, auto_copied, prompt.code_in_url, false)
+        let note = if prompt.code_in_url {
+            format!("  {}included in link{}", p.muted(), p.reset())
+        } else if auto_copied {
+            format!("  {}", copied_badge(p))
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "  {}◈{} {}Code{}  {}{}{code}{}{note}",
+            p.code(),
+            p.reset(),
+            p.muted(),
+            p.reset(),
+            p.bold(),
+            p.code(),
+            p.reset(),
         );
     }
+    eprintln!("{divider}");
     if let Some(note) = opened_note {
         eprintln!(
             "\n{}✓{} {}{note}{}",
@@ -776,17 +858,18 @@ pub(crate) fn print_start_screen(
     );
 }
 
-/// RAII guard that enters raw mode, hides the cursor, and always restores both
-/// (clearing the temporary footer lines) on drop.
+/// RAII guard that enters raw mode, hides the cursor, and on drop clears the
+/// live footer lines (leaving the final rendered card intact in scrollback) and
+/// always restores cursor + raw mode.
 struct WaitingTermGuard {
     raw_enabled: bool,
     footer_rows: usize,
 }
 
 impl WaitingTermGuard {
-    fn enter(footer_rows: usize) -> std::io::Result<Self> {
+    fn enter(total_rows: usize, footer_rows: usize) -> std::io::Result<Self> {
         let mut stderr = std::io::stderr();
-        for _ in 0..footer_rows {
+        for _ in 0..total_rows {
             writeln!(stderr)?;
         }
         stderr.flush()?;
@@ -811,7 +894,12 @@ impl Drop for WaitingTermGuard {
         for _ in 0..rows {
             let _ = write!(stderr, "\r\x1b[2K\n");
         }
-        let _ = write!(stderr, "\x1b[{rows}A\x1b[?25h");
+        // Leave one clean blank line after the bottom border of the card.
+        let up = rows.saturating_sub(1);
+        if up > 0 {
+            let _ = write!(stderr, "\x1b[{up}A");
+        }
+        let _ = write!(stderr, "\x1b[?25h");
         let _ = stderr.flush();
     }
 }
@@ -823,7 +911,7 @@ enum UiAction {
 }
 
 /// Runs a waiting browser/device sign-in (`login_fut`) paired with the
-/// interactive terminal screen and single-key shortcuts.
+/// interactive compact card and single-key shortcuts.
 pub(crate) async fn run_waiting<T, F, Fut>(
     config: &Config,
     name: &str,
@@ -866,35 +954,24 @@ where
     // Auto-open if requested; copy separate device code only when we actually
     // open the browser on this machine.
     let mut initial_toast: Option<String> = None;
-    let mut auto_opened = false;
     let mut auto_copied = false;
     if matches!(mode, OpenMode::Auto) {
         match browser::open_target(config, target, &prompt.url) {
             Ok(_) => {
-                auto_opened = true;
                 if let Some(code) = &prompt.code
                     && has_separate_code
                     && clipboard::write(code).is_ok()
                 {
                     auto_copied = true;
-                    initial_toast = Some(format!(
-                        "{}✓{} {}Opened in {} · copied {code}{}",
-                        p.ok(),
-                        p.reset(),
-                        p.muted(),
-                        target.label,
-                        p.reset()
-                    ));
-                } else {
-                    initial_toast = Some(format!(
-                        "{}✓{} {}Opened in {}{}",
-                        p.ok(),
-                        p.reset(),
-                        p.muted(),
-                        target.label,
-                        p.reset()
-                    ));
                 }
+                initial_toast = Some(format!(
+                    "{}✓{} {}Opened in {}{}",
+                    p.ok(),
+                    p.reset(),
+                    p.muted(),
+                    target.label,
+                    p.reset()
+                ));
             }
             Err(e) => {
                 initial_toast = Some(format!(
@@ -908,33 +985,16 @@ where
         }
     }
 
-    // Print the static upper portion of the screen.
+    // Print the static header + intro above the live card.
     eprint!("{}", render_header(&prompt.header));
-    eprintln!("{}", prompt.title);
+    eprintln!("  {}", prompt.title);
     for note in &prompt.notes {
-        eprintln!("{}{note}{}", p.muted(), p.reset());
+        eprintln!("  {}{note}{}", p.muted(), p.reset());
     }
     eprintln!();
-    eprint!(
-        "{}",
-        render_url_block(
-            &prompt.url,
-            target,
-            mode,
-            "Enter",
-            &prompt.action_label,
-            false,
-        )
-    );
-    if let Some(code) = &prompt.code {
-        eprint!(
-            "{}",
-            render_code_block(code, auto_copied, prompt.code_in_url, mode.can_open())
-        );
-    }
     let _ = std::io::stderr().flush();
 
-    // Start the blocking raw-mode spinner + key listener.
+    // Start the blocking raw-mode live card + spinner + key listener.
     let stop = Arc::new(AtomicBool::new(false));
     let stop_ui = Arc::clone(&stop);
     let (action_tx, action_rx) = oneshot::channel::<UiAction>();
@@ -948,7 +1008,7 @@ where
             &targets_ui,
             &prompt_ui,
             mode,
-            auto_opened,
+            auto_copied,
             initial_toast,
             &stop_ui,
             action_tx,
@@ -981,62 +1041,95 @@ fn run_waiting_loop(
     targets: &[browser::Target],
     prompt: &UrlPrompt,
     mode: OpenMode,
-    auto_opened: bool,
+    auto_copied: bool,
     mut toast: Option<String>,
     stop: &AtomicBool,
     action_tx: oneshot::Sender<UiAction>,
 ) {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    const FOOTER_ROWS: usize = 4; // blank + spinner + blank + hints
+
     let p = Palette::detect();
     let has_separate_code = prompt.code.is_some() && !prompt.code_in_url;
     let can_switch_browser = mode.can_open() && targets.len() > 1;
+    let link_key = if has_separate_code { "u" } else { "c" };
     let mut selected: usize = 0;
-    let mut switched_browser = false;
+    let mut url_expanded = false;
+    let mut link_copied_until: Option<Instant> = None;
+    let mut code_copied_until: Option<Instant> =
+        auto_copied.then(|| Instant::now() + Duration::from_secs(4));
+    let mut toast_until: Option<Instant> = toast
+        .as_ref()
+        .map(|_| Instant::now() + Duration::from_secs(5));
 
-    let mut hints = Vec::new();
-    if mode.can_open() {
-        let open_desc = if auto_opened {
-            "re-open browser"
-        } else if has_separate_code {
-            "open & copy code"
-        } else {
-            "open browser"
-        };
-        let key = if auto_opened { "o" } else { "enter/o" };
-        hints.push(key_hint(p, key, open_desc));
-    }
-    if can_switch_browser {
-        hints.push(key_hint(p, "b", "browser"));
-    }
-    if has_separate_code {
-        hints.push(key_hint(p, "u", "copy URL"));
-        hints.push(key_hint(p, "c", "copy code"));
-    } else {
-        hints.push(key_hint(p, "c", "copy URL"));
-    }
-    if prompt.can_switch_device {
-        hints.push(key_hint(p, "d", "other device"));
-    }
-    hints.push(key_hint(p, "ctrl+c", "cancel"));
-    let hints_line = hints.join("   ");
+    let initial_card = render_card_lines(
+        p,
+        &CardState {
+            url: &prompt.url,
+            code: prompt.code.as_deref(),
+            code_in_url: prompt.code_in_url,
+            target: mode.can_open().then(|| &targets[selected]),
+            can_switch_browser,
+            link_key,
+            code_key: "c",
+            browser_key: "b",
+            open_key: "Enter",
+            expand_key: Some("v"),
+            url_expanded,
+            link_copied: false,
+            code_copied: auto_copied,
+        },
+    );
+    let card_rows = initial_card.len();
+    let total_rows = card_rows + FOOTER_ROWS;
 
-    let Ok(_guard) = WaitingTermGuard::enter(3) else {
+    let Ok(mut _guard) = WaitingTermGuard::enter(total_rows, FOOTER_ROWS) else {
         return;
     };
 
-    let mut toast_until = toast
-        .as_ref()
-        .map(|_| Instant::now() + Duration::from_secs(5));
     let mut frame: usize = 0;
 
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        if toast_until.is_some_and(|until| Instant::now() >= until) {
+        let now = Instant::now();
+        if toast_until.is_some_and(|until| now >= until) {
             toast = None;
             toast_until = None;
         }
+        if link_copied_until.is_some_and(|until| now >= until) {
+            link_copied_until = None;
+        }
+        if code_copied_until.is_some_and(|until| now >= until) {
+            code_copied_until = None;
+        }
+
+        let card = render_card_lines(
+            p,
+            &CardState {
+                url: &prompt.url,
+                code: prompt.code.as_deref(),
+                code_in_url: prompt.code_in_url,
+                target: mode.can_open().then(|| &targets[selected]),
+                can_switch_browser,
+                link_key,
+                code_key: "c",
+                browser_key: "b",
+                open_key: "Enter",
+                expand_key: Some("v"),
+                url_expanded,
+                link_copied: link_copied_until.is_some(),
+                code_copied: code_copied_until.is_some(),
+            },
+        );
+
+        let mut hints = Vec::new();
+        if prompt.can_switch_device {
+            hints.push(key_hint(p, "d", "other device"));
+        }
+        hints.push(key_hint(p, "ctrl+c / q", "cancel"));
+        let hints_line = hints.join("   ");
 
         let spinner = format!(
             "{}{}{}",
@@ -1044,35 +1137,27 @@ fn run_waiting_loop(
             SPINNER[frame % SPINNER.len()],
             p.reset()
         );
-        let active_note = match &toast {
-            Some(t) => Some(t.clone()),
-            None if switched_browser => Some(format!(
-                "{}↻{} {}Browser: {} (Enter to open){}",
-                p.accent(),
-                p.reset(),
-                p.muted(),
-                targets[selected].label,
-                p.reset(),
-            )),
-            None => None,
-        };
-        let wait_line = match active_note {
-            Some(note) => format!(
-                "{spinner} {}Waiting for approval...{}   {note}",
+        let wait_line = match &toast {
+            Some(t) => format!(
+                "  {spinner} {}Waiting for approval...{}   {t}",
                 p.muted(),
                 p.reset()
             ),
             None => format!(
-                "{spinner} {}Waiting for approval...{}",
+                "  {spinner} {}Waiting for approval...{}",
                 p.muted(),
                 p.reset()
             ),
         };
 
         let mut stderr = std::io::stderr();
+        let _ = write!(stderr, "\x1b[{total_rows}A");
+        for line in &card {
+            let _ = write!(stderr, "\r\x1b[2K{line}\n");
+        }
         let _ = write!(
             stderr,
-            "\x1b[3A\r\x1b[2K{wait_line}\n\r\x1b[2K\n\r\x1b[2K {hints_line}\n"
+            "\r\x1b[2K\n\r\x1b[2K{wait_line}\n\r\x1b[2K\n\r\x1b[2K  {hints_line}\n"
         );
         let _ = stderr.flush();
 
@@ -1095,7 +1180,6 @@ fn run_waiting_loop(
                 }
                 (KeyCode::Char('b' | 'B'), KeyModifiers::NONE) if can_switch_browser => {
                     selected = (selected + 1) % targets.len();
-                    switched_browser = true;
                     toast = None;
                     toast_until = None;
                 }
@@ -1109,24 +1193,16 @@ fn run_waiting_loop(
                                 && has_separate_code
                                 && clipboard::write(user_code).is_ok()
                             {
-                                toast = Some(format!(
-                                    "{}✓{} {}Opened in {} · copied {user_code}{}",
-                                    p.ok(),
-                                    p.reset(),
-                                    p.muted(),
-                                    target.label,
-                                    p.reset()
-                                ));
-                            } else {
-                                toast = Some(format!(
-                                    "{}✓{} {}Opened in {}{}",
-                                    p.ok(),
-                                    p.reset(),
-                                    p.muted(),
-                                    target.label,
-                                    p.reset()
-                                ));
+                                code_copied_until = Some(Instant::now() + Duration::from_secs(4));
                             }
+                            toast = Some(format!(
+                                "{}✓{} {}Opened in {}{}",
+                                p.ok(),
+                                p.reset(),
+                                p.muted(),
+                                target.label,
+                                p.reset()
+                            ));
                         }
                         Err(e) => {
                             toast = Some(format!(
@@ -1141,49 +1217,80 @@ fn run_waiting_loop(
                     toast_until = Some(Instant::now() + Duration::from_secs(5));
                 }
                 (KeyCode::Char('c' | 'C'), KeyModifiers::NONE) => {
-                    let (what, text) = if let Some(user_code) = &prompt.code
+                    if let Some(user_code) = &prompt.code
                         && has_separate_code
                     {
-                        (format!("code {user_code}"), user_code.as_str())
+                        match clipboard::write(user_code) {
+                            Ok(_) => {
+                                code_copied_until = Some(Instant::now() + Duration::from_secs(3));
+                            }
+                            Err(e) => {
+                                toast = Some(format!(
+                                    "{}!{} {}Could not copy ({e}){}",
+                                    p.warn(),
+                                    p.reset(),
+                                    p.muted(),
+                                    p.reset()
+                                ));
+                                toast_until = Some(Instant::now() + Duration::from_secs(4));
+                            }
+                        }
                     } else {
-                        ("URL".to_string(), prompt.url.as_str())
-                    };
-                    toast = Some(match clipboard::write(text) {
-                        Ok(place) => format!(
-                            "{}✓{} {}Copied {what} {place}{}",
-                            p.ok(),
-                            p.reset(),
-                            p.muted(),
-                            p.reset()
-                        ),
-                        Err(e) => format!(
-                            "{}!{} {}Could not copy ({e}){}",
-                            p.warn(),
-                            p.reset(),
-                            p.muted(),
-                            p.reset()
-                        ),
-                    });
-                    toast_until = Some(Instant::now() + Duration::from_secs(4));
+                        match clipboard::write(&prompt.url) {
+                            Ok(_) => {
+                                link_copied_until = Some(Instant::now() + Duration::from_secs(3));
+                            }
+                            Err(e) => {
+                                toast = Some(format!(
+                                    "{}!{} {}Could not copy ({e}){}",
+                                    p.warn(),
+                                    p.reset(),
+                                    p.muted(),
+                                    p.reset()
+                                ));
+                                toast_until = Some(Instant::now() + Duration::from_secs(4));
+                            }
+                        }
+                    }
                 }
                 (KeyCode::Char('u' | 'U'), KeyModifiers::NONE) if has_separate_code => {
-                    toast = Some(match clipboard::write(&prompt.url) {
-                        Ok(place) => format!(
-                            "{}✓{} {}Copied URL {place} — then press c for code{}",
-                            p.ok(),
-                            p.reset(),
-                            p.muted(),
-                            p.reset()
-                        ),
-                        Err(e) => format!(
-                            "{}!{} {}Could not copy ({e}){}",
-                            p.warn(),
-                            p.reset(),
-                            p.muted(),
-                            p.reset()
-                        ),
-                    });
-                    toast_until = Some(Instant::now() + Duration::from_secs(5));
+                    match clipboard::write(&prompt.url) {
+                        Ok(_) => {
+                            link_copied_until = Some(Instant::now() + Duration::from_secs(3));
+                        }
+                        Err(e) => {
+                            toast = Some(format!(
+                                "{}!{} {}Could not copy ({e}){}",
+                                p.warn(),
+                                p.reset(),
+                                p.muted(),
+                                p.reset()
+                            ));
+                            toast_until = Some(Instant::now() + Duration::from_secs(4));
+                        }
+                    }
+                }
+                (KeyCode::Char('v' | 'V'), KeyModifiers::NONE) if !url_expanded => {
+                    // Clear the live block, print the full URL cleanly in scrollback
+                    // so the user can inspect/select it, then re-allocate the live block below.
+                    let mut err = std::io::stderr();
+                    let _ = write!(err, "\x1b[{total_rows}A");
+                    for _ in 0..total_rows {
+                        let _ = write!(err, "\r\x1b[2K\n");
+                    }
+                    let _ = write!(
+                        err,
+                        "\x1b[{total_rows}A\r  {}{}{}{}\r\n\r\n",
+                        p.link(),
+                        p.underline(),
+                        prompt.url,
+                        p.reset(),
+                    );
+                    for _ in 0..total_rows {
+                        let _ = write!(err, "\r\n");
+                    }
+                    let _ = err.flush();
+                    url_expanded = true;
                 }
                 (KeyCode::Char('d' | 'D'), KeyModifiers::NONE) if prompt.can_switch_device => {
                     let _ = action_tx.send(UiAction::SwitchToDevice);
@@ -1196,8 +1303,11 @@ fn run_waiting_loop(
     }
 }
 
-/// Renders the upper section of a paste-code / paste-token sign-in screen and
-/// opens the browser immediately if `mode` is `OpenMode::Auto`.
+/// Renders the header + instructions for a paste-code / paste-token sign-in
+/// screen (and opens the browser immediately if `mode` is `OpenMode::Auto`).
+/// The interactive compact card itself is drawn inside [`prompt_input`] so
+/// `Ctrl+B` (switch browser), `Ctrl+Y` (copy link), and `Ctrl+O` (open) update
+/// the card in place right above the input line.
 pub(crate) fn show_paste_screen(config: &Config, name: &str, prompt: &UrlPrompt, mode: OpenMode) {
     if !interactive() {
         print_plain_prompt(config, name, prompt, mode);
@@ -1209,35 +1319,23 @@ pub(crate) fn show_paste_screen(config: &Config, name: &str, prompt: &UrlPrompt,
     let mut opened_note = None;
 
     if matches!(mode, OpenMode::Auto) {
-        match browser::open(config, name, &prompt.url) {
+        match browser::open_target(config, &target, &prompt.url) {
             Ok(_) => opened_note = Some((true, format!("Opened in {}", target.label))),
             Err(e) => opened_note = Some((false, format!("Could not open browser ({e})"))),
         }
     }
 
     eprint!("{}", render_header(&prompt.header));
-    eprintln!("{}", prompt.title);
+    eprintln!("  {}", prompt.title);
     for note in &prompt.notes {
-        eprintln!("{}{note}{}", p.muted(), p.reset());
+        eprintln!("  {}{note}{}", p.muted(), p.reset());
     }
-    eprintln!();
-    eprint!(
-        "{}",
-        render_url_block(
-            &prompt.url,
-            &target,
-            mode,
-            "Ctrl+O",
-            &prompt.action_label,
-            false,
-        )
-    );
     if let Some((ok, msg)) = opened_note {
         if ok {
-            eprintln!("\n{}✓{} {}{msg}{}", p.ok(), p.reset(), p.muted(), p.reset());
+            eprintln!("  {}✓{} {}{msg}{}", p.ok(), p.reset(), p.muted(), p.reset());
         } else {
             eprintln!(
-                "\n{}!{} {}{msg}{}",
+                "  {}!{} {}{msg}{}",
                 p.warn(),
                 p.reset(),
                 p.muted(),
@@ -1245,6 +1343,7 @@ pub(crate) fn show_paste_screen(config: &Config, name: &str, prompt: &UrlPrompt,
             );
         }
     }
+    eprintln!();
     let _ = std::io::stderr().flush();
 }
 
@@ -1253,6 +1352,7 @@ pub(crate) struct InputOptions<'a> {
     pub(crate) label: &'a str,
     pub(crate) mask: bool,
     pub(crate) url: Option<&'a str>,
+    pub(crate) show_card: bool,
     pub(crate) open_mode: OpenMode,
     pub(crate) empty_reads_clipboard: bool,
 }
@@ -1277,8 +1377,10 @@ impl Drop for InputTermGuard {
     }
 }
 
-/// Styled inline text/secret prompt supporting `Ctrl+O` (open in configured
-/// browser), `Ctrl+Y` (copy URL), bracketed paste, and masked dots.
+/// Styled inline text/secret prompt with an optional live compact card above it
+/// supporting `Ctrl+O` (open in selected browser), `Ctrl+B` (switch browser in
+/// place), `Ctrl+Y` (copy link with inline `✓ Copied`), bracketed paste, and
+/// masked dots.
 pub(crate) fn prompt_input(
     config: &Config,
     name: &str,
@@ -1292,31 +1394,105 @@ pub(crate) fn prompt_input(
     let targets = browser::targets(config, name);
     let can_switch_browser = opts.url.is_some() && opts.open_mode.can_open() && targets.len() > 1;
     let mut selected: usize = 0;
+    let mut link_copied = false;
 
     let mut shortcut_parts = Vec::new();
-    if opts.url.is_some() && opts.open_mode.can_open() {
-        shortcut_parts.push(key_hint(p, "ctrl+o", "open browser"));
-    }
-    if can_switch_browser {
-        shortcut_parts.push(key_hint(p, "ctrl+b", "browser"));
-    }
-    if opts.url.is_some() {
-        shortcut_parts.push(key_hint(p, "ctrl+y", "copy URL"));
-    }
     if opts.empty_reads_clipboard {
-        shortcut_parts.push(key_hint(p, "enter (empty)", "clipboard"));
+        shortcut_parts.push(key_hint(p, "enter (empty)", "paste from clipboard"));
+    }
+    if opts.url.is_some() && !opts.show_card {
+        if opts.open_mode.can_open() {
+            shortcut_parts.push(key_hint(p, "ctrl+o", "open"));
+        }
+        if can_switch_browser {
+            shortcut_parts.push(key_hint(p, "ctrl+b", "browser"));
+        }
+        shortcut_parts.push(key_hint(p, "ctrl+y", "copy link"));
     }
     shortcut_parts.push(key_hint(p, "ctrl+c", "cancel"));
     let shortcuts = shortcut_parts.join("   ");
 
+    let card_rows = if let Some(url) = opts.url.filter(|_| opts.show_card) {
+        render_card_lines(
+            p,
+            &CardState {
+                url,
+                code: None,
+                code_in_url: false,
+                target: opts.open_mode.can_open().then(|| &targets[selected]),
+                can_switch_browser,
+                link_key: "Ctrl+Y",
+                code_key: "c",
+                browser_key: "Ctrl+B",
+                open_key: "Ctrl+O",
+                expand_key: None,
+                url_expanded: false,
+                link_copied: false,
+                code_copied: false,
+            },
+        )
+        .len()
+    } else {
+        0
+    };
+
+    // Total region managed by redraw:
+    //   [card_rows] + (if card_rows > 0: 1 blank) + label row + blank + input row + blank + hints row
+    // Cursor rests on the input row (`2` rows above the bottom hints row).
+    let header_rows = if card_rows > 0 { card_rows + 3 } else { 2 };
+    let total_rows = header_rows + 3; // input + blank + hints
+
     let mut stderr = std::io::stderr();
-    writeln!(stderr, "\n{}\n", opts.label)?;
+    for _ in 0..total_rows {
+        writeln!(stderr)?;
+    }
     stderr.flush()?;
 
     let _guard = InputTermGuard::enter()?;
     let mut buf: Vec<char> = Vec::new();
 
-    let redraw = |buf: &[char], toast: Option<&str>| {
+    // On the very first draw the cursor is below the allocated block (total_rows
+    // down from top); afterwards the cursor sits on the input row (header_rows
+    // down from top).
+    let mut first_draw = true;
+
+    let redraw = |first_draw: &mut bool,
+                  buf: &[char],
+                  selected: usize,
+                  link_copied: bool,
+                  toast: Option<&str>| {
+        let up = if *first_draw {
+            *first_draw = false;
+            total_rows
+        } else {
+            header_rows
+        };
+        let mut err = std::io::stderr();
+        let _ = write!(err, "\x1b[{up}A");
+        if let Some(url) = opts.url.filter(|_| opts.show_card) {
+            let lines = render_card_lines(
+                p,
+                &CardState {
+                    url,
+                    code: None,
+                    code_in_url: false,
+                    target: opts.open_mode.can_open().then(|| &targets[selected]),
+                    can_switch_browser,
+                    link_key: "Ctrl+Y",
+                    code_key: "c",
+                    browser_key: "Ctrl+B",
+                    open_key: "Ctrl+O",
+                    expand_key: None,
+                    url_expanded: false,
+                    link_copied,
+                    code_copied: false,
+                },
+            );
+            for line in lines {
+                let _ = write!(err, "\r\x1b[2K{line}\n");
+            }
+            let _ = write!(err, "\r\x1b[2K\n");
+        }
         let shown: String = if opts.mask {
             format!("{}{}{}", p.muted(), "•".repeat(buf.len()), p.reset())
         } else {
@@ -1326,11 +1502,11 @@ pub(crate) fn prompt_input(
             Some(t) => format!("   {t}"),
             None => String::new(),
         };
-        let cursor_col = 2 + buf.len();
-        let mut err = std::io::stderr();
+        let cursor_col = 4 + buf.len();
         let _ = write!(
             err,
-            "\r\x1b[2K{}{}›{} {shown}{toast_part}\n\r\x1b[2K\n\r\x1b[2K {shortcuts}\x1b[2A\r\x1b[{cursor_col}C",
+            "\r\x1b[2K  {}\n\r\x1b[2K\n\r\x1b[2K  {}{}›{} {shown}{toast_part}\n\r\x1b[2K\n\r\x1b[2K  {shortcuts}\x1b[2A\r\x1b[{cursor_col}C",
+            opts.label,
             p.bold(),
             p.accent(),
             p.reset(),
@@ -1344,7 +1520,7 @@ pub(crate) fn prompt_input(
         let _ = err.flush();
     };
 
-    redraw(&buf, None);
+    redraw(&mut first_draw, &buf, selected, link_copied, None);
 
     loop {
         match event::read()? {
@@ -1354,7 +1530,7 @@ pub(crate) fn prompt_input(
                         buf.push(ch);
                     }
                 }
-                redraw(&buf, None);
+                redraw(&mut first_draw, &buf, selected, link_copied, None);
             }
             Event::Key(KeyEvent {
                 code,
@@ -1379,22 +1555,32 @@ pub(crate) fn prompt_input(
                     if m.contains(KeyModifiers::CONTROL) && can_switch_browser =>
                 {
                     selected = (selected + 1) % targets.len();
-                    let toast = format!(
-                        "{}↻{} {}Browser: {} (Ctrl+O to open){}",
-                        p.accent(),
-                        p.reset(),
-                        p.muted(),
-                        targets[selected].label,
-                        p.reset()
+                    let toast = if opts.show_card {
+                        None
+                    } else {
+                        Some(format!(
+                            "{}↻{} {}Browser: {}{}",
+                            p.accent(),
+                            p.reset(),
+                            p.muted(),
+                            targets[selected].label,
+                            p.reset()
+                        ))
+                    };
+                    redraw(
+                        &mut first_draw,
+                        &buf,
+                        selected,
+                        link_copied,
+                        toast.as_deref(),
                     );
-                    redraw(&buf, Some(&toast));
                 }
                 (KeyCode::Char('o' | 'O'), m)
                     if m.contains(KeyModifiers::CONTROL) && opts.open_mode.can_open() =>
                 {
                     if let Some(url) = opts.url {
                         let target = &targets[selected];
-                        let toast = match browser::open_target(config, target, url) {
+                        let toast = Some(match browser::open_target(config, target, url) {
                             Ok(_) => format!(
                                 "{}✓{} {}Opened in {}{}",
                                 p.ok(),
@@ -1410,49 +1596,95 @@ pub(crate) fn prompt_input(
                                 p.muted(),
                                 p.reset()
                             ),
-                        };
-                        redraw(&buf, Some(&toast));
+                        });
+                        redraw(
+                            &mut first_draw,
+                            &buf,
+                            selected,
+                            link_copied,
+                            toast.as_deref(),
+                        );
                     }
                 }
                 (KeyCode::Char('y' | 'Y'), m) if m.contains(KeyModifiers::CONTROL) => {
                     if let Some(url) = opts.url {
                         let toast = match clipboard::write(url) {
-                            Ok(place) => format!(
-                                "{}✓{} {}Copied URL {place}{}",
-                                p.ok(),
-                                p.reset(),
-                                p.muted(),
-                                p.reset()
-                            ),
-                            Err(e) => format!(
+                            Ok(place) => {
+                                link_copied = true;
+                                if opts.show_card {
+                                    None
+                                } else {
+                                    Some(format!(
+                                        "{}✓{} {}Copied link {place}{}",
+                                        p.ok(),
+                                        p.reset(),
+                                        p.muted(),
+                                        p.reset()
+                                    ))
+                                }
+                            }
+                            Err(e) => Some(format!(
                                 "{}!{} {}Could not copy ({e}){}",
                                 p.warn(),
                                 p.reset(),
                                 p.muted(),
                                 p.reset()
-                            ),
+                            )),
                         };
-                        redraw(&buf, Some(&toast));
+                        redraw(
+                            &mut first_draw,
+                            &buf,
+                            selected,
+                            link_copied,
+                            toast.as_deref(),
+                        );
                     }
                 }
                 (KeyCode::Char('u' | 'U'), m) if m.contains(KeyModifiers::CONTROL) => {
                     buf.clear();
-                    redraw(&buf, None);
+                    redraw(&mut first_draw, &buf, selected, link_copied, None);
                 }
                 (KeyCode::Backspace, _) => {
                     if buf.pop().is_some() {
-                        redraw(&buf, None);
+                        redraw(&mut first_draw, &buf, selected, link_copied, None);
                     }
                 }
                 (KeyCode::Char(c), m)
                     if !m.contains(KeyModifiers::CONTROL) && !m.contains(KeyModifiers::ALT) =>
                 {
                     buf.push(c);
-                    redraw(&buf, None);
+                    redraw(&mut first_draw, &buf, selected, link_copied, None);
                 }
                 _ => {}
             },
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shorten_url_keeps_short_clean_urls_and_collapses_oauth_queries() {
+        assert_eq!(
+            shorten_url("https://github.com/login/device", 40),
+            ("https://github.com/login/device".to_string(), false)
+        );
+        assert_eq!(
+            shorten_url(
+                "https://oidc.eu-west-1.amazonaws.com/authorize?response_type=code&client_id=abc",
+                44
+            ),
+            ("oidc.eu-west-1.amazonaws.com/authorize…".to_string(), true)
+        );
+        let (short, truncated) = shorten_url(
+            "https://accounts.google.com/o/oauth2/auth?access_type=offline&state=123",
+            24,
+        );
+        assert!(truncated);
+        assert_eq!(short.chars().count(), 24);
+        assert!(short.ends_with('…'));
     }
 }

@@ -312,6 +312,45 @@ mod tests {
     }
 
     #[test]
+    fn targets_puts_integration_browser_first_then_others_and_default() {
+        let config = Config::parse(
+            r#"
+[browsers.work]
+type = "firefox"
+
+[browsers.personal]
+type = "chrome"
+
+[integrations.acme]
+type = "github"
+username = "octocat"
+browser = "work"
+
+[integrations.plain]
+type = "github"
+username = "octocat"
+"#,
+        )
+        .unwrap();
+
+        let acme = targets(&config, "acme");
+        assert_eq!(acme.len(), 3);
+        assert_eq!(acme[0].key.as_deref(), Some("work"));
+        assert!(acme[0].custom);
+        assert_eq!(acme[1].key.as_deref(), Some("personal"));
+        assert!(acme[1].custom);
+        assert_eq!(acme[2].key, None);
+        assert!(!acme[2].custom);
+
+        let plain = targets(&config, "plain");
+        assert_eq!(plain.len(), 3);
+        assert_eq!(plain[0].key, None);
+        assert!(!plain[0].custom);
+        assert_eq!(plain[1].key.as_deref(), Some("personal"));
+        assert_eq!(plain[2].key.as_deref(), Some("work"));
+    }
+
+    #[test]
     fn open_refuses_non_web_and_option_urls() {
         let config = Config::default();
         for bad in [
