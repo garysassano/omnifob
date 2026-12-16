@@ -60,9 +60,10 @@ impl LoginStyle {
 /// How `fob login` opens sign-in URLs on this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenMode {
-    /// Show the card without opening a browser; `Enter`/`o` opens on demand.
+    /// Show the card without opening a browser; `o` opens on demand.
     Manual,
-    /// Open the browser immediately and still render the card + controls.
+    /// Open the browser straight away, for agents and scripts, which print
+    /// plain text and cannot press a key.
     Auto,
     /// Do not open a browser (`--no-browser`, SSH, container, or headless).
     NoBrowser,
@@ -73,16 +74,10 @@ impl OpenMode {
         if no_browser || omnifob_core::oauth::browser_is_elsewhere() {
             return Self::NoBrowser;
         }
-        if !interactive() {
-            return Self::Auto;
-        }
-        match std::env::var("OMNIFOB_OPEN_BROWSER")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some(s) if s.eq_ignore_ascii_case("auto") => Self::Auto,
-            _ => Self::Manual,
+        if interactive() {
+            Self::Manual
+        } else {
+            Self::Auto
         }
     }
 
@@ -779,26 +774,6 @@ pub(crate) fn print_start_screen(
     }
 
     let p = Palette::detect();
-    let target = browser::target(config, name);
-    let mut auto_copied = false;
-    let mut opened_note = None;
-
-    if matches!(mode, OpenMode::Auto) {
-        match browser::open_target(config, &target, &prompt.url) {
-            Ok(_) => {
-                if let Some(code) = &prompt.code
-                    && !prompt.code_in_url
-                    && clipboard::write(code).is_ok()
-                {
-                    auto_copied = true;
-                }
-                opened_note = Some(format!("Opened in {}", target.label));
-            }
-            Err(e) => {
-                opened_note = Some(format!("Could not open browser ({e})"));
-            }
-        }
-    }
 
     eprint!("{}", render_header(&prompt.header));
     eprintln!("{}\n", prompt.title);
@@ -825,8 +800,6 @@ pub(crate) fn print_start_screen(
     if let Some(code) = &prompt.code {
         let note = if prompt.code_in_url {
             format!("  {}included in link{}", p.muted(), p.reset())
-        } else if auto_copied {
-            format!("  {}", copied_badge(p))
         } else {
             String::new()
         };
@@ -842,15 +815,6 @@ pub(crate) fn print_start_screen(
         );
     }
     eprintln!("{divider}");
-    if let Some(note) = opened_note {
-        eprintln!(
-            "\n{}✓{} {}{note}{}",
-            p.ok(),
-            p.reset(),
-            p.muted(),
-            p.reset()
-        );
-    }
     eprintln!(
         "\n{}Then run{} {}fob login {name} --wait{} {}before the code expires at {expires_hm_utc}.{}\n",
         p.muted(),
@@ -952,42 +916,6 @@ where
 
     let p = Palette::detect();
     let targets = browser::targets(config, name);
-    let target = &targets[0];
-    let has_separate_code = prompt.code.is_some() && !prompt.code_in_url;
-
-    // Auto-open if requested; copy separate device code only when we actually
-    // open the browser on this machine.
-    let mut initial_toast: Option<String> = None;
-    let mut auto_copied = false;
-    if matches!(mode, OpenMode::Auto) {
-        match browser::open_target(config, target, &prompt.url) {
-            Ok(_) => {
-                if let Some(code) = &prompt.code
-                    && has_separate_code
-                    && clipboard::write(code).is_ok()
-                {
-                    auto_copied = true;
-                }
-                initial_toast = Some(format!(
-                    "{}✓{} {}Opened in {}{}",
-                    p.ok(),
-                    p.reset(),
-                    p.muted(),
-                    target.label,
-                    p.reset()
-                ));
-            }
-            Err(e) => {
-                initial_toast = Some(format!(
-                    "{}!{} {}Could not open browser ({e}){}",
-                    p.warn(),
-                    p.reset(),
-                    p.muted(),
-                    p.reset()
-                ));
-            }
-        }
-    }
 
     // Print the static header + intro above the live card.
     eprint!("{}", render_header(&prompt.header));
@@ -1012,8 +940,6 @@ where
             &targets_ui,
             &prompt_ui,
             mode,
-            auto_copied,
-            initial_toast,
             &stop_ui,
             action_tx,
         );
@@ -1039,14 +965,11 @@ where
     outcome
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_waiting_loop(
     config: &Config,
     targets: &[browser::Target],
     prompt: &UrlPrompt,
     mode: OpenMode,
-    auto_copied: bool,
-    mut toast: Option<String>,
     stop: &AtomicBool,
     action_tx: oneshot::Sender<UiAction>,
 ) {
@@ -1059,11 +982,9 @@ fn run_waiting_loop(
     let mut selected: usize = 0;
     let mut url_expanded = false;
     let mut link_copied_until: Option<Instant> = None;
-    let mut code_copied_until: Option<Instant> =
-        auto_copied.then(|| Instant::now() + Duration::from_secs(4));
-    let mut toast_until: Option<Instant> = toast
-        .as_ref()
-        .map(|_| Instant::now() + Duration::from_secs(5));
+    let mut code_copied_until: Option<Instant> = None;
+    let mut toast: Option<String> = None;
+    let mut toast_until: Option<Instant> = None;
 
     let initial_card = render_card_lines(
         p,
@@ -1076,7 +997,7 @@ fn run_waiting_loop(
             input: false,
             url_expanded,
             link_copied: false,
-            code_copied: auto_copied,
+            code_copied: false,
         },
     );
     let card_rows = initial_card.len();
@@ -1286,8 +1207,7 @@ fn run_waiting_loop(
 }
 
 /// Renders the header + instructions for a paste-code / paste-token sign-in
-/// screen (and opens the browser immediately if `mode` is `OpenMode::Auto`).
-/// The interactive compact card itself is drawn inside [`prompt_input`] so
+/// screen. The interactive compact card itself is drawn inside [`prompt_input`] so
 /// `Ctrl+B` (switch browser), `Ctrl+Y` (copy link), and `Ctrl+O` (open) update
 /// the card in place right above the input line.
 pub(crate) fn show_paste_screen(config: &Config, name: &str, prompt: &UrlPrompt, mode: OpenMode) {
@@ -1297,33 +1217,10 @@ pub(crate) fn show_paste_screen(config: &Config, name: &str, prompt: &UrlPrompt,
     }
 
     let p = Palette::detect();
-    let target = browser::target(config, name);
-    let mut opened_note = None;
-
-    if matches!(mode, OpenMode::Auto) {
-        match browser::open_target(config, &target, &prompt.url) {
-            Ok(_) => opened_note = Some((true, format!("Opened in {}", target.label))),
-            Err(e) => opened_note = Some((false, format!("Could not open browser ({e})"))),
-        }
-    }
-
     eprint!("{}", render_header(&prompt.header));
     eprintln!("  {}", prompt.title);
     for note in &prompt.notes {
         eprintln!("  {}{note}{}", p.muted(), p.reset());
-    }
-    if let Some((ok, msg)) = opened_note {
-        if ok {
-            eprintln!("  {}✓{} {}{msg}{}", p.ok(), p.reset(), p.muted(), p.reset());
-        } else {
-            eprintln!(
-                "  {}!{} {}{msg}{}",
-                p.warn(),
-                p.reset(),
-                p.muted(),
-                p.reset()
-            );
-        }
     }
     eprintln!();
     let _ = std::io::stderr().flush();
