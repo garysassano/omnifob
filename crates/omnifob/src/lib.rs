@@ -18,6 +18,7 @@ mod git_credential;
 mod import_export;
 mod logging;
 mod login;
+mod login_ui;
 mod rename;
 mod renew;
 mod shell;
@@ -128,6 +129,9 @@ pub fn main() -> ExitCode {
             code
         }
         Err(e) => {
+            if e.downcast_ref::<login_ui::Cancelled>().is_some() && interactive() {
+                return ExitCode::from(130);
+            }
             report(&e);
             if is_exec {
                 ExitCode::from(exec::FOB_FAILED)

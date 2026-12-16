@@ -8,6 +8,88 @@ use omnifob_core::config::{
 };
 use omnifob_core::{Config, Profile};
 
+/// Which browser a sign-in page will open in, before opening it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Target {
+    /// Key in `[browsers]`, or `None` for the system's default browser.
+    pub(crate) key: Option<String>,
+    /// Human-readable description, e.g. `Firefox (browser 'work')` or
+    /// `Google Chrome (default browser)`.
+    pub(crate) label: String,
+    /// `true` when the target names a `[browsers]` entry rather than the
+    /// system's default browser. Clicking a terminal OSC 8 link would open the
+    /// system default instead, so the UI avoids wrapping the action banner in
+    /// OSC 8 when this is `true`.
+    pub(crate) custom: bool,
+}
+
+fn target_for_browser(key: &str, browser: &Browser) -> Target {
+    let label = match browser.kind {
+        BrowserType::Command => format!("browser '{key}'"),
+        kind => format!("{} (browser '{key}')", kind.name()),
+    };
+    Target {
+        key: Some(key.to_string()),
+        label,
+        custom: true,
+    }
+}
+
+fn default_target() -> Target {
+    let label = default_browser()
+        .map(|kind| format!("{} (default browser)", kind.name()))
+        .unwrap_or_else(|| "your browser".to_string());
+    Target {
+        key: None,
+        label,
+        custom: false,
+    }
+}
+
+/// Describes where `open` will send URLs for integration `name`.
+pub(crate) fn target(config: &Config, name: &str) -> Target {
+    if let Ok(Some((key, browser))) = configured_browser(config, name) {
+        return target_for_browser(key, browser);
+    }
+    default_target()
+}
+
+/// Every browser target the user can pick from on the sign-in screen: the
+/// integration's own target first, followed by every other `[browsers]` entry,
+/// then the system default (if not already first).
+pub(crate) fn targets(config: &Config, name: &str) -> Vec<Target> {
+    let first = target(config, name);
+    let mut list = vec![first.clone()];
+    for (key, browser) in &config.browsers {
+        if first.key.as_deref() == Some(key.as_str()) {
+            continue;
+        }
+        list.push(target_for_browser(key, browser));
+    }
+    if first.custom {
+        list.push(default_target());
+    }
+    list
+}
+
+/// Opens `url` in an explicit [`Target`] chosen by the user on the sign-in
+/// screen (either a named `[browsers]` entry or the system's default browser).
+pub(crate) fn open_target(
+    config: &Config,
+    target: &Target,
+    url: &str,
+) -> anyhow::Result<Option<String>> {
+    check_web_url(url)?;
+    if let Some(key) = &target.key
+        && let Some(browser) = config.browsers.get(key)
+    {
+        run(browser.command_for(url)?)?;
+        return Ok(Some(configured(key, browser)));
+    }
+    open_default(url)?;
+    Ok(default_browser().map(default))
+}
+
 /// Opens `url` in the browser that integration `name` names in `[browsers]`,
 /// or in the system's default browser. Returns where it opened, for the
 /// line that says so (see [`configured`] and [`default`]), or `None` when
