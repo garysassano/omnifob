@@ -47,12 +47,20 @@ impl App {
         // Every integration is discovered at once. The ones that need a new
         // sign-in then sign in one at a time, since each may open a browser
         // or ask in the terminal.
-        let discovered = futures_util::future::join_all(
+        let spinner_label = match integrations.as_slice() {
+            [(only, _)] => format!("Syncing profiles for '{only}'..."),
+            _ => "Syncing profiles...".to_string(),
+        };
+        let discover_all = futures_util::future::join_all(
             integrations
                 .iter()
                 .map(|(name, integration)| providers::discover(name, integration)),
-        )
-        .await;
+        );
+        let discovered = if !json {
+            crate::login_ui::with_spinner(&spinner_label, discover_all).await
+        } else {
+            discover_all.await
+        };
         let mut synced_summary: Vec<serde_json::Value> = Vec::new();
         let mut failures: Vec<(String, anyhow::Error)> = Vec::new();
         for ((name, integration), result) in integrations.iter().zip(discovered) {
@@ -61,9 +69,19 @@ impl App {
                     integration: login,
                     reason,
                 }) if interactive() => match self.sign_in_again(&login, &reason).await {
-                    Ok(()) => providers::discover(name, integration)
-                        .await
-                        .map_err(anyhow::Error::from),
+                    Ok(()) => {
+                        let discover = providers::discover(name, integration);
+                        if !json {
+                            crate::login_ui::with_spinner(
+                                &format!("Syncing profiles for '{name}'..."),
+                                discover,
+                            )
+                            .await
+                            .map_err(anyhow::Error::from)
+                        } else {
+                            discover.await.map_err(anyhow::Error::from)
+                        }
+                    }
                     Err(e) => Err(e),
                 },
                 other => other.map_err(anyhow::Error::from),
@@ -72,7 +90,7 @@ impl App {
                 Ok(profiles) => {
                     let count = profiles.len();
                     if !json {
-                        eprintln!("fob: {name}: {}", crate::profiles_count(count));
+                        crate::login_ui::print_synced(name, count);
                     }
                     synced_summary.push(serde_json::json!({
                         "name": name,

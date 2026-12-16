@@ -40,7 +40,8 @@ pub(crate) enum Command {
         /// Print the sign-in pages' links to open yourself instead of opening
         /// a browser (the integration's `browser` from `[browsers]` in the
         /// config, else the system's default); chosen on its own over SSH and
-        /// in containers. Without it, `fob login` asks which at a terminal.
+        /// in containers. Without it, `fob login` opens the browser at once
+        /// for agents and scripts, and at a terminal when you press `o`.
         #[arg(long)]
         no_browser: bool,
         /// Sign in from a browser on any device instead of this machine's:

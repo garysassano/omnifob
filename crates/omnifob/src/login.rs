@@ -10,67 +10,23 @@ use omnifob_core::history::{self, History};
 use omnifob_core::providers::{self, aws, azure, cloudflare, gcp, github, token};
 use omnifob_core::{Error, Integration, paths};
 
+use crate::login_ui::{
+    self, InputOptions, InputOutcome, OpenMode, ScreenHeader, UrlPrompt, WaitOutcome,
+};
 use crate::{App, agent, clipboard, interactive};
-
-/// How `fob login` hands over the pages it needs opened.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LinkMode {
-    /// Opened in the browser on this machine.
-    Open,
-    /// Printed for the person to open themselves.
-    Show,
-}
-
-/// The person's answer for this run, asked at the first page.
-static LINK_MODE: std::sync::OnceLock<LinkMode> = std::sync::OnceLock::new();
-
-/// How to hand over a page: printed with --no-browser or where no browser
-/// can open here (SSH, a container, no display), opened for agents and
-/// scripts otherwise, and as the person picks, once per run, at a terminal;
-/// the menu stays on screen with its answer marked.
-fn link_mode(no_browser: bool) -> anyhow::Result<LinkMode> {
-    if no_browser || omnifob_core::oauth::browser_is_elsewhere() {
-        return Ok(LinkMode::Show);
-    }
-    if !interactive() {
-        return Ok(LinkMode::Open);
-    }
-    if let Some(&mode) = LINK_MODE.get() {
-        return Ok(mode);
-    }
-    const PROMPT: &str = "Sign-in pages";
-    const CHOICES: [&str; 2] = ["Open in my browser", "Show me the links"];
-    let picked = dialoguer::Select::new()
-        .with_prompt(PROMPT)
-        .items(CHOICES)
-        .default(0)
-        .report(false)
-        .interact_on_opt(&Term::stderr())?
-        .context("sign-in cancelled")?;
-    // dialoguer clears the menu once answered; draw it again as it was,
-    // marker on the answer, so nothing on screen disappears.
-    eprintln!("{PROMPT}:");
-    for (i, choice) in CHOICES.iter().enumerate() {
-        eprintln!("{} {choice}", if i == picked { ">" } else { " " });
-    }
-    eprintln!();
-    let mode = if picked == 1 {
-        LinkMode::Show
-    } else {
-        LinkMode::Open
-    };
-    let _ = LINK_MODE.set(mode);
-    Ok(mode)
-}
-
-/// A device sign-in's code, bold yellow at a terminal.
-fn code_style(code: &str) -> dialoguer::console::StyledObject<&str> {
-    dialoguer::console::style(code).bold().yellow()
-}
 
 /// A hint, dim at a terminal.
 fn hint(text: &str) -> dialoguer::console::StyledObject<&str> {
     dialoguer::console::style(text).dim()
+}
+
+/// Human-readable provider label shown in the sign-in header.
+fn header(name: &str, provider: impl Into<String>, step: Option<&str>) -> ScreenHeader {
+    ScreenHeader {
+        integration: name.to_string(),
+        provider: provider.into(),
+        step: step.map(str::to_string),
+    }
 }
 
 impl App {
@@ -156,6 +112,9 @@ impl App {
                 "--device-code only applies to AWS IAM Identity Center, AWS console sign-in, Google and Azure integrations"
             );
         }
+        let mode = OpenMode::resolve(no_browser);
+        let mut detail: Option<String> = None;
+        let mut plain_detail: Option<String> = None;
         match integration {
             Integration::Command(config) => {
                 if token_stdin || from_clipboard {
@@ -178,27 +137,77 @@ impl App {
                 if !force && self.keeps_sign_in(name, integration).await {
                     return Ok(());
                 }
-                let flow = if device_code {
+                let mut flow = if device_code {
                     aws::sso::Flow::DeviceCode
                 } else {
                     aws::sso::Flow::for_this_session()
                 };
-                let mode = link_mode(no_browser)?;
-                aws::sso::login(name, config, flow, |prompt| {
-                    match &prompt.user_code {
-                        Some(_) => {
-                            eprintln!("fob: approve the sign-in for '{name}' on any device");
+                loop {
+                    let is_device = matches!(flow, aws::sso::Flow::DeviceCode);
+                    let outcome = login_ui::run_waiting(&self.config, name, mode, |show| {
+                        aws::sso::login(name, config, flow, move |prompt| {
+                            let code_in_url = prompt
+                                .user_code
+                                .as_deref()
+                                .is_some_and(|c| prompt.url.contains(c));
+                            let (title, notes, plain_title, plain_notes) = if is_device {
+                                (
+                                    "Approve the sign-in on this PC or another device:".to_string(),
+                                    Vec::new(),
+                                    format!("fob: approve the sign-in for '{name}' on any device"),
+                                    Vec::new(),
+                                )
+                            } else {
+                                (
+                                    "Approve the sign-in in your browser on this machine:"
+                                        .to_string(),
+                                    vec![
+                                        "Signing in from another device? Press d to switch to cross-device sign-in.".to_string(),
+                                    ],
+                                    format!(
+                                        "fob: approve the sign-in for '{name}' in your browser"
+                                    ),
+                                    vec![
+                                        "The browser must run on this machine; elsewhere, use --device-code.".to_string(),
+                                    ],
+                                )
+                            };
+                            show(UrlPrompt {
+                                header: header(
+                                    name,
+                                    if is_device {
+                                        "AWS IAM Identity Center · cross-device"
+                                    } else {
+                                        "AWS IAM Identity Center"
+                                    },
+                                    None,
+                                ),
+                                title,
+                                notes,
+                                url: prompt.url.clone(),
+                                code: prompt.user_code.clone(),
+                                code_in_url,
+                                can_switch_device: !is_device,
+                                plain_title,
+                                plain_notes,
+                            });
+                        })
+                    })
+                    .await;
+                    match outcome {
+                        WaitOutcome::Completed(res) => {
+                            res?;
+                            break;
                         }
-                        None => {
-                            eprintln!("fob: approve the sign-in for '{name}' in your browser");
-                            eprintln!(
-                                "     The browser must run on this machine; elsewhere, use --device-code."
+                        WaitOutcome::SwitchToDevice => {
+                            login_ui::print_note(
+                                "Switched to cross-device sign-in (works on any device)",
                             );
+                            flow = aws::sso::Flow::DeviceCode;
                         }
+                        WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
                     }
-                    self.open_or_copy(name, &prompt.url, prompt.user_code.as_deref(), mode);
-                })
-                .await?;
+                }
             }
             Integration::AwsLogin(config) => {
                 if token_stdin || from_clipboard {
@@ -207,43 +216,106 @@ impl App {
                 if !force && self.keeps_sign_in(name, integration).await {
                     return Ok(());
                 }
-                let browser_here = !device_code && !omnifob_core::oauth::browser_is_elsewhere();
-                if !browser_here && !interactive() {
-                    bail!("no terminal to paste the AWS code into; run `fob login {name}` in one");
-                }
-                let mode = if browser_here {
-                    Some(link_mode(no_browser)?)
-                } else {
-                    None
-                };
-                let identity = aws::login::login(
-                    name,
-                    config,
-                    browser_here,
-                    |url| {
-                        if let Some(mode) = mode {
-                            eprintln!("fob: pick the console session for '{name}' in your browser");
-                            eprintln!(
-                                "     The browser must run on this machine; elsewhere, use --device-code."
-                            );
-                            self.open_or_copy(name, url, None, mode);
-                        } else {
-                            eprintln!(
-                                "fob: open this on any device, pick the console session for '{name}', and copy the code AWS shows"
-                            );
-                            eprintln!("     {url}");
+                let mut browser_here = !device_code && !omnifob_core::oauth::browser_is_elsewhere();
+                let identity = loop {
+                    if !browser_here && !interactive() {
+                        bail!(
+                            "no terminal to paste the AWS code into; run `fob login {name}` in one"
+                        );
+                    }
+                    if browser_here {
+                        let outcome = login_ui::run_waiting(&self.config, name, mode, |show| {
+                            aws::login::login(
+                                name,
+                                config,
+                                true,
+                                move |url| {
+                                    show(UrlPrompt {
+                                        header: header(name, "AWS console sign-in", None),
+                                        title: "Pick the console session in your browser on this machine:".to_string(),
+                                        notes: vec![
+                                            "Signing in from another device? Press d to switch to cross-device sign-in.".to_string(),
+                                        ],
+                                        url: url.to_string(),
+                                        code: None,
+                                        code_in_url: false,
+                                        can_switch_device: true,
+                                        plain_title: format!(
+                                            "fob: pick the console session for '{name}' in your browser"
+                                        ),
+                                        plain_notes: vec![
+                                            "The browser must run on this machine; elsewhere, use --device-code.".to_string(),
+                                        ],
+                                    });
+                                },
+                                || unreachable!("browser_here does not call paste"),
+                            )
+                        })
+                        .await;
+                        match outcome {
+                            WaitOutcome::Completed(res) => break res?,
+                            WaitOutcome::SwitchToDevice => {
+                                login_ui::print_note(
+                                    "Switched to cross-device sign-in (works on any device)",
+                                );
+                                browser_here = false;
+                            }
+                            WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
                         }
-                    },
-                    || {
-                        Ok(dialoguer::Password::new()
-                            .with_prompt("Code from AWS")
-                            .interact_on(&Term::stderr())?)
-                    },
-                )
-                .await?;
-                eprintln!(
-                    "fob: signed in to AWS as {identity}; credentials renew until the sign-in ends (12 hours by default)"
-                );
+                    } else {
+                        let paste_url = std::cell::RefCell::new(String::new());
+                        let identity = aws::login::login(
+                            name,
+                            config,
+                            false,
+                            |url| {
+                                *paste_url.borrow_mut() = url.to_string();
+                                let prompt = UrlPrompt {
+                                    header: header(
+                                        name,
+                                        "AWS console sign-in · cross-device",
+                                        None,
+                                    ),
+                                    title: "Open this link on any device, pick the console session, and copy the code AWS shows:".to_string(),
+                                    notes: Vec::new(),
+                                    url: url.to_string(),
+                                    code: None,
+                                    code_in_url: false,
+                                    can_switch_device: false,
+                                    plain_title: format!(
+                                        "fob: open this on any device, pick the console session for '{name}', and copy the code AWS shows"
+                                    ),
+                                    plain_notes: Vec::new(),
+                                };
+                                login_ui::show_paste_screen(&self.config, name, &prompt, mode);
+                            },
+                            || {
+                                let url = paste_url.borrow();
+                                match login_ui::prompt_input(
+                                    &self.config,
+                                    name,
+                                    &InputOptions {
+                                        label: "Paste the authorization code from AWS below:",
+                                        mask: true,
+                                        url: Some(url.as_str()),
+                                        show_card: true,
+                                        open_mode: mode,
+                                        empty_reads_clipboard: false,
+                                    },
+                                )? {
+                                    InputOutcome::Submitted(code) => Ok(code),
+                                    InputOutcome::Cancelled => Err(login_ui::cancelled()),
+                                }
+                            },
+                        )
+                        .await?;
+                        break identity;
+                    }
+                };
+                detail = Some(format!("{identity} (renews up to 12h)"));
+                plain_detail = Some(format!(
+                    "signed in to AWS as {identity}; credentials renew until the sign-in ends (12 hours by default)"
+                ));
             }
             Integration::Gcp(config) => {
                 if token_stdin || from_clipboard {
@@ -252,41 +324,109 @@ impl App {
                 if !force && self.keeps_sign_in(name, integration).await {
                     return Ok(());
                 }
-                let browser_here = !device_code && !omnifob_core::oauth::browser_is_elsewhere();
-                if !browser_here && !interactive() {
-                    bail!("no terminal to paste Google's code into; run `fob login {name}` in one");
-                }
-                let mode = if browser_here {
-                    Some(link_mode(no_browser)?)
-                } else {
-                    None
-                };
-                let email = gcp::login(
-                    name,
-                    config,
-                    browser_here,
-                    |url| {
-                        if let Some(mode) = mode {
-                            eprintln!("fob: approve the sign-in for '{name}' in your browser");
-                            eprintln!(
-                                "     The browser must run on this machine; elsewhere, use --device-code."
-                            );
-                            self.open_or_copy(name, url, None, mode);
-                        } else {
-                            eprintln!(
-                                "fob: open this on any device, approve the sign-in for '{name}', and copy the code Google shows"
-                            );
-                            eprintln!("     {url}");
+                let mut browser_here = !device_code && !omnifob_core::oauth::browser_is_elsewhere();
+                let can_cross_device = config.client_id.is_none();
+                let email = loop {
+                    if !browser_here && !interactive() {
+                        bail!(
+                            "no terminal to paste Google's code into; run `fob login {name}` in one"
+                        );
+                    }
+                    if browser_here {
+                        let outcome = login_ui::run_waiting(&self.config, name, mode, |show| {
+                            gcp::login(
+                                name,
+                                config,
+                                true,
+                                move |url| {
+                                    let notes = if can_cross_device {
+                                        vec![
+                                            "Signing in from another device? Press d to switch to cross-device sign-in.".to_string(),
+                                        ]
+                                    } else {
+                                        vec![
+                                            "The browser must run on this machine.".to_string(),
+                                        ]
+                                    };
+                                    show(UrlPrompt {
+                                        header: header(name, "Google Cloud", None),
+                                        title: "Approve the sign-in in your browser on this machine:"
+                                            .to_string(),
+                                        notes,
+                                        url: url.to_string(),
+                                        code: None,
+                                        code_in_url: false,
+                                        can_switch_device: can_cross_device,
+                                        plain_title: format!(
+                                            "fob: approve the sign-in for '{name}' in your browser"
+                                        ),
+                                        plain_notes: vec![
+                                            "The browser must run on this machine; elsewhere, use --device-code.".to_string(),
+                                        ],
+                                    });
+                                },
+                                || unreachable!("browser_here does not call paste"),
+                            )
+                        })
+                        .await;
+                        match outcome {
+                            WaitOutcome::Completed(res) => break res?,
+                            WaitOutcome::SwitchToDevice => {
+                                login_ui::print_note(
+                                    "Switched to cross-device sign-in (works on any device)",
+                                );
+                                browser_here = false;
+                            }
+                            WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
                         }
-                    },
-                    || {
-                        Ok(dialoguer::Password::new()
-                            .with_prompt("Code from Google")
-                            .interact_on(&Term::stderr())?)
-                    },
-                )
-                .await?;
-                eprintln!("fob: signed in to Google as {email}");
+                    } else {
+                        let paste_url = std::cell::RefCell::new(String::new());
+                        let email = gcp::login(
+                            name,
+                            config,
+                            false,
+                            |url| {
+                                *paste_url.borrow_mut() = url.to_string();
+                                let prompt = UrlPrompt {
+                                    header: header(name, "Google Cloud · cross-device", None),
+                                    title: "Open this link on any device, approve the sign-in, and copy the code Google shows:".to_string(),
+                                    notes: Vec::new(),
+                                    url: url.to_string(),
+                                    code: None,
+                                    code_in_url: false,
+                                    can_switch_device: false,
+                                    plain_title: format!(
+                                        "fob: open this on any device, approve the sign-in for '{name}', and copy the code Google shows"
+                                    ),
+                                    plain_notes: Vec::new(),
+                                };
+                                login_ui::show_paste_screen(&self.config, name, &prompt, mode);
+                            },
+                            || {
+                                let url = paste_url.borrow();
+                                match login_ui::prompt_input(
+                                    &self.config,
+                                    name,
+                                    &InputOptions {
+                                        label: "Paste the authorization code from Google below:",
+                                        mask: true,
+                                        url: Some(url.as_str()),
+                                        show_card: true,
+                                        open_mode: mode,
+                                        empty_reads_clipboard: false,
+                                    },
+                                )? {
+                                    InputOutcome::Submitted(code) => Ok(code),
+                                    InputOutcome::Cancelled => Err(login_ui::cancelled()),
+                                }
+                            },
+                        )
+                        .await?;
+                        break email;
+                    }
+                };
+                detail = Some(email.clone());
+                plain_detail = Some(format!("signed in to Google as {email}"));
             }
             Integration::Azure(config) => {
                 if token_stdin || from_clipboard {
@@ -295,24 +435,68 @@ impl App {
                 if !force && self.keeps_sign_in(name, integration).await {
                     return Ok(());
                 }
-                let browser_here = !device_code && !omnifob_core::oauth::browser_is_elsewhere();
-                let mode = link_mode(no_browser)?;
-                let username = azure::login(name, config, browser_here, |prompt| {
-                    match prompt.user_code {
-                        Some(_) => {
-                            eprintln!("fob: approve the sign-in for '{name}' on any device");
-                        }
-                        None => {
-                            eprintln!("fob: approve the sign-in for '{name}' in your browser");
-                            eprintln!(
-                                "     The browser must run on this machine; elsewhere, use --device-code."
+                let mut browser_here = !device_code && !omnifob_core::oauth::browser_is_elsewhere();
+                let username = loop {
+                    let is_device = !browser_here;
+                    let outcome = login_ui::run_waiting(&self.config, name, mode, |show| {
+                        azure::login(name, config, browser_here, move |prompt| {
+                            let (title, notes, plain_title, plain_notes) = if is_device {
+                                (
+                                    "Approve the sign-in on this PC or another device:".to_string(),
+                                    Vec::new(),
+                                    format!("fob: approve the sign-in for '{name}' on any device"),
+                                    Vec::new(),
+                                )
+                            } else {
+                                (
+                                    "Approve the sign-in in your browser on this machine:"
+                                        .to_string(),
+                                    vec![
+                                        "Signing in from another device? Press d to switch to cross-device sign-in.".to_string(),
+                                    ],
+                                    format!(
+                                        "fob: approve the sign-in for '{name}' in your browser"
+                                    ),
+                                    vec![
+                                        "The browser must run on this machine; elsewhere, use --device-code.".to_string(),
+                                    ],
+                                )
+                            };
+                            show(UrlPrompt {
+                                header: header(
+                                    name,
+                                    if is_device {
+                                        "Azure · Entra ID · cross-device"
+                                    } else {
+                                        "Azure · Entra ID"
+                                    },
+                                    None,
+                                ),
+                                title,
+                                notes,
+                                url: prompt.url.to_string(),
+                                code: prompt.user_code.map(str::to_string),
+                                code_in_url: false,
+                                can_switch_device: !is_device,
+                                plain_title,
+                                plain_notes,
+                            });
+                        })
+                    })
+                    .await;
+                    match outcome {
+                        WaitOutcome::Completed(res) => break res?,
+                        WaitOutcome::SwitchToDevice => {
+                            login_ui::print_note(
+                                "Switched to cross-device sign-in (works on any device)",
                             );
+                            browser_here = false;
                         }
+                        WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
                     }
-                    self.open_or_copy(name, prompt.url, prompt.user_code, mode);
-                })
-                .await?;
-                eprintln!("fob: signed in to Entra ID as {username}");
+                };
+                detail = Some(username.clone());
+                plain_detail = Some(format!("signed in to Entra ID as {username}"));
             }
             Integration::Cloudflare(config) if config.uses_oauth() => {
                 if token_stdin || from_clipboard {
@@ -321,18 +505,40 @@ impl App {
                 if !force && self.keeps_sign_in(name, integration).await {
                     return Ok(());
                 }
-                let mode = link_mode(no_browser)?;
-                let session = cloudflare::oauth::login(name, config, |url| {
-                    eprintln!("fob: approve the sign-in for '{name}' in your browser");
-                    eprintln!("     Pick the accounts, and turn on Account API Tokens Write under Sensitive scopes.");
-                    self.open_or_copy(name, url, None, mode);
+                let outcome = login_ui::run_waiting(&self.config, name, mode, |show| {
+                    cloudflare::oauth::login(name, config, move |url| {
+                        show(UrlPrompt {
+                            header: header(name, "Cloudflare · OAuth", None),
+                            title: "Approve the sign-in in your browser on this machine:"
+                                .to_string(),
+                            notes: vec![
+                                "Pick the accounts, and turn on Account API Tokens Write under Sensitive scopes.".to_string(),
+                            ],
+                            url: url.to_string(),
+                            code: None,
+                            code_in_url: false,
+                            can_switch_device: false,
+                            plain_title: format!(
+                                "fob: approve the sign-in for '{name}' in your browser"
+                            ),
+                            plain_notes: vec![
+                                "Pick the accounts, and turn on Account API Tokens Write under Sensitive scopes.".to_string(),
+                            ],
+                        });
+                    })
                 })
-                .await?;
+                .await;
+                let session = match outcome {
+                    WaitOutcome::Completed(res) => res?,
+                    WaitOutcome::SwitchToDevice => unreachable!("Cloudflare has no device flow"),
+                    WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
+                };
                 if let Some(ends) = session {
-                    eprintln!(
-                        "fob: Cloudflare session for '{name}' lasts until {}",
-                        ends.strftime("%Y-%m-%d %H:%M UTC")
-                    );
+                    let until = ends.strftime("%Y-%m-%d %H:%M UTC");
+                    detail = Some(format!("session lasts until {until}"));
+                    plain_detail = Some(format!(
+                        "Cloudflare session for '{name}' lasts until {until}"
+                    ));
                 }
             }
             Integration::Cloudflare(config) => {
@@ -348,14 +554,35 @@ impl App {
                             "no terminal to prompt for the token; copy it and use --from-clipboard, or pipe it to --token-stdin"
                         );
                     }
-                    let mode = link_mode(no_browser)?;
                     let url = cloudflare::bootstrap_url(config);
-                    eprintln!("{}", cloudflare_bootstrap_help(config.minting()));
-                    self.open_or_copy(name, &url, None, mode);
-                    let typed = dialoguer::Password::new()
-                        .with_prompt("Paste the token, or copy it and press Enter")
-                        .allow_empty_password(true)
-                        .interact_on(&Term::stderr())?;
+                    let (title, note) = cloudflare_bootstrap_notes(config.minting());
+                    let prompt = UrlPrompt {
+                        header: header(name, "Cloudflare · bootstrap token", None),
+                        title: title.to_string(),
+                        notes: vec![note.to_string()],
+                        url: url.clone(),
+                        code: None,
+                        code_in_url: false,
+                        can_switch_device: false,
+                        plain_title: cloudflare_bootstrap_help(config.minting()).to_string(),
+                        plain_notes: Vec::new(),
+                    };
+                    login_ui::show_paste_screen(&self.config, name, &prompt, mode);
+                    let typed = match login_ui::prompt_input(
+                        &self.config,
+                        name,
+                        &InputOptions {
+                            label: "Paste the token below:",
+                            mask: true,
+                            url: Some(&url),
+                            show_card: true,
+                            open_mode: mode,
+                            empty_reads_clipboard: true,
+                        },
+                    )? {
+                        InputOutcome::Submitted(val) => val,
+                        InputOutcome::Cancelled => return Err(login_ui::cancelled()),
+                    };
                     if typed.trim().is_empty() {
                         clipboard::read_token()?
                     } else {
@@ -363,10 +590,11 @@ impl App {
                     }
                 };
                 if let Some(expires_at) = cloudflare::login(name, config, &token).await? {
-                    eprintln!(
-                        "fob: Cloudflare session for '{name}' lasts until {} (the bootstrap token expires then)",
-                        expires_at.strftime("%Y-%m-%d %H:%M UTC")
-                    );
+                    let until = expires_at.strftime("%Y-%m-%d %H:%M UTC");
+                    detail = Some(format!("bootstrap token expires {until}"));
+                    plain_detail = Some(format!(
+                        "Cloudflare session for '{name}' lasts until {until} (the bootstrap token expires then)"
+                    ));
                 }
             }
             Integration::AwsIam(config) => {
@@ -390,16 +618,47 @@ impl App {
                     if !interactive() {
                         bail!("no terminal to prompt for the access key; use --token-stdin");
                     }
-                    let id: String = dialoguer::Input::new()
-                        .with_prompt(format!("{name} access key ID"))
-                        .interact_text_on(&Term::stderr())?;
-                    let secret = dialoguer::Password::new()
-                        .with_prompt(format!("{name} secret access key"))
-                        .interact_on(&Term::stderr())?;
+                    eprint!(
+                        "{}",
+                        login_ui::render_header(&header(name, "AWS IAM user", None))
+                    );
+                    let id = match login_ui::prompt_input(
+                        &self.config,
+                        name,
+                        &InputOptions {
+                            label: "Access key ID:",
+                            mask: false,
+                            url: None,
+                            show_card: false,
+                            open_mode: OpenMode::NoBrowser,
+                            empty_reads_clipboard: false,
+                        },
+                    )? {
+                        InputOutcome::Submitted(val) => val,
+                        InputOutcome::Cancelled => return Err(login_ui::cancelled()),
+                    };
+                    let secret = match login_ui::prompt_input(
+                        &self.config,
+                        name,
+                        &InputOptions {
+                            label: "Secret access key:",
+                            mask: true,
+                            url: None,
+                            show_card: false,
+                            open_mode: OpenMode::NoBrowser,
+                            empty_reads_clipboard: false,
+                        },
+                    )? {
+                        InputOutcome::Submitted(val) => val,
+                        InputOutcome::Cancelled => return Err(login_ui::cancelled()),
+                    };
                     (id, secret)
                 };
                 let arn = aws::iam::login(name, config, &key_id, &secret).await?;
-                eprintln!("fob: the access key belongs to {arn}; it stays in the keychain");
+                detail = Some(format!("{arn} (stored in keychain)"));
+                plain_detail = Some(format!(
+                    "the access key belongs to {arn}; it stays in the keychain"
+                ));
             }
             Integration::GitHub(config)
                 if !token_stdin && !from_clipboard && config.sign_in == GitHubSignIn::Oauth =>
@@ -408,32 +667,53 @@ impl App {
                     return Ok(());
                 }
                 let mut config = config.clone();
-                let new_client_id =
-                    if github::client_id(&config).is_none() && interactive() && !agent::active() {
-                        let id = self.github_oauth_app(name, &config.username, no_browser)?;
-                        config.client_id = Some(id.clone());
-                        Some(id)
-                    } else {
-                        None
-                    };
+                let two_step_app =
+                    github::client_id(&config).is_none() && interactive() && !agent::active();
+                let new_client_id = if two_step_app {
+                    let id = self.github_oauth_app(name, &config.username, mode)?;
+                    config.client_id = Some(id.clone());
+                    Some(id)
+                } else {
+                    None
+                };
                 let mut saved_client_id = new_client_id;
-                let mode = link_mode(no_browser)?;
-                let account = github::device_login(name, &config, |start| {
-                    // Persist the newly entered client_id only once GitHub
-                    // accepted it for the device flow.
-                    if let Some(client_id) = saved_client_id.take()
-                        && let Err(e) = save_github_client_id(name, &client_id)
-                    {
-                        eprintln!("fob: could not save client_id to config: {e:#}");
-                    }
-                    eprintln!(
-                        "fob: approve the sign-in to '{name}' on GitHub, as {}",
-                        config.username
-                    );
-                    self.open_or_copy(name, &start.url, Some(&start.user_code), mode);
+                let username = config.username.clone();
+                let step = two_step_app.then_some("Step 2 of 2");
+                let outcome = login_ui::run_waiting(&self.config, name, mode, |show| {
+                    github::device_login(name, &config, move |start| {
+                        // Persist the newly entered client_id only once GitHub
+                        // accepted it for the device flow.
+                        if let Some(client_id) = saved_client_id.take()
+                            && let Err(e) = save_github_client_id(name, &client_id)
+                        {
+                            eprintln!("fob: could not save client_id to config: {e:#}");
+                        }
+                        show(UrlPrompt {
+                            header: header(name, format!("GitHub · {username}"), step),
+                            title: format!(
+                                "Approve the sign-in on GitHub as {username} (on this PC or another device):"
+                            ),
+                            notes: Vec::new(),
+                            url: start.url.clone(),
+                            code: Some(start.user_code.clone()),
+                            code_in_url: false,
+                            can_switch_device: false,
+                            plain_title: format!(
+                                "fob: approve the sign-in to '{name}' on GitHub, as {username}"
+                            ),
+                            plain_notes: Vec::new(),
+                        });
+                    })
                 })
-                .await?;
-                eprintln!("fob: the token acts as {}", account.describe());
+                .await;
+                let account = match outcome {
+                    WaitOutcome::Completed(res) => res?,
+                    WaitOutcome::SwitchToDevice => unreachable!("GitHub uses device flow"),
+                    WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
+                };
+                let desc = account.describe();
+                detail = Some(desc.clone());
+                plain_detail = Some(format!("the token acts as {desc}"));
             }
             Integration::GitHub(config) => {
                 let token = if token_stdin {
@@ -448,23 +728,54 @@ impl App {
                             "no terminal to prompt for the token; copy it and use --from-clipboard, or pipe it to --token-stdin"
                         );
                     }
-                    let mode = link_mode(no_browser)?;
                     let url = github::new_token_url(name, config);
                     let account = format!(" as {}", config.username);
-                    if config.token_kind() == GitHubTokenKind::Classic {
-                        eprintln!(
-                            "fob: create a classic personal access token{account} on GitHub; the page opens with the scopes gh and git need ticked. Pick its Expiration there, since the classic page takes no preset. For an organisation with SAML single sign-on, click Configure SSO next to the new token and authorize it there:"
-                        );
+                    let (title, note, plain) = if config.token_kind() == GitHubTokenKind::Classic {
+                        (
+                            format!("Create a classic personal access token{account} on GitHub:"),
+                            "Scopes for gh and git are pre-ticked. Pick Expiration there; for SAML SSO orgs, click Configure SSO afterwards.".to_string(),
+                            format!(
+                                "fob: create a classic personal access token{account} on GitHub; the page opens with the scopes gh and git need ticked. Pick its Expiration there, since the classic page takes no preset. For an organisation with SAML single sign-on, click Configure SSO next to the new token and authorize it there:"
+                            ),
+                        )
                     } else {
-                        eprintln!(
-                            "fob: create a fine-grained personal access token{account} on GitHub; the page opens with its owner, a 30-day expiry and the permissions gh and git need filled in. Choose its repositories there, then Generate:"
-                        );
-                    }
-                    self.open_or_copy(name, &url, None, mode);
-                    let typed = dialoguer::Password::new()
-                        .with_prompt("Paste the token, or copy it and press Enter")
-                        .allow_empty_password(true)
-                        .interact_on(&Term::stderr())?;
+                        (
+                            format!(
+                                "Create a fine-grained personal access token{account} on GitHub:"
+                            ),
+                            "Owner, 30-day expiry, and permissions for gh and git are pre-filled. Choose repositories, then click Generate.".to_string(),
+                            format!(
+                                "fob: create a fine-grained personal access token{account} on GitHub; the page opens with its owner, a 30-day expiry and the permissions gh and git need filled in. Choose its repositories there, then Generate:"
+                            ),
+                        )
+                    };
+                    let prompt = UrlPrompt {
+                        header: header(name, format!("GitHub · {}", config.username), None),
+                        title,
+                        notes: vec![note],
+                        url: url.clone(),
+                        code: None,
+                        code_in_url: false,
+                        can_switch_device: false,
+                        plain_title: plain,
+                        plain_notes: Vec::new(),
+                    };
+                    login_ui::show_paste_screen(&self.config, name, &prompt, mode);
+                    let typed = match login_ui::prompt_input(
+                        &self.config,
+                        name,
+                        &InputOptions {
+                            label: "Paste the token below:",
+                            mask: true,
+                            url: Some(&url),
+                            show_card: true,
+                            open_mode: mode,
+                            empty_reads_clipboard: true,
+                        },
+                    )? {
+                        InputOutcome::Submitted(val) => val,
+                        InputOutcome::Cancelled => return Err(login_ui::cancelled()),
+                    };
                     if typed.trim().is_empty() {
                         clipboard::read_token()?
                     } else {
@@ -472,7 +783,9 @@ impl App {
                     }
                 };
                 let account = github::login(name, config, &token).await?;
-                eprintln!("fob: the token acts as {}", account.describe());
+                let desc = account.describe();
+                detail = Some(desc.clone());
+                plain_detail = Some(format!("the token acts as {desc}"));
             }
             Integration::Token(config) => {
                 let names: Vec<String> = token::secrets(config)?
@@ -506,69 +819,32 @@ impl App {
                             "no terminal to prompt for secrets; pass a single one with --from-clipboard or --token-stdin"
                         );
                     }
+                    eprint!("{}", login_ui::render_header(&header(name, "token", None)));
                     for secret in &names {
-                        let value = dialoguer::Password::new()
-                            .with_prompt(format!("{name} {secret}"))
-                            .interact_on(&Term::stderr())?;
+                        let label = format!("{secret}:");
+                        let value = match login_ui::prompt_input(
+                            &self.config,
+                            name,
+                            &InputOptions {
+                                label: &label,
+                                mask: true,
+                                url: None,
+                                show_card: false,
+                                open_mode: OpenMode::NoBrowser,
+                                empty_reads_clipboard: false,
+                            },
+                        )? {
+                            InputOutcome::Submitted(val) => val,
+                            InputOutcome::Cancelled => return Err(login_ui::cancelled()),
+                        };
                         values.insert(secret.clone(), value);
                     }
                 }
                 token::login(name, config, values).await?;
             }
         }
-        eprintln!("fob: signed in to '{name}'");
+        login_ui::print_signed_in(name, detail.as_deref(), plain_detail.as_deref());
         Ok(())
-    }
-
-    /// Gives the person `url`, a page to open, the way they chose (opened in
-    /// `name`'s browser, or printed on a line of its own), then `code`, a
-    /// device sign-in's, under it, put on the clipboard when the page was
-    /// opened here, and a blank line to end the step. Callers ask
-    /// [`link_mode`] before printing their step's title, so the question
-    /// comes first.
-    fn open_or_copy(&self, name: &str, url: &str, code: Option<&str>, mode: LinkMode) {
-        let short = url.split('?').next().unwrap_or(url);
-        let short = short.trim_start_matches("https://");
-        let link = dialoguer::console::style(url).cyan();
-        let mut opened = false;
-        match mode {
-            LinkMode::Open => match crate::browser::open(&self.config, name, url) {
-                Ok(place) => {
-                    opened = true;
-                    let line = match place {
-                        Some(place) => format!("opened {short} {place}"),
-                        None => format!("opened {short}"),
-                    };
-                    eprintln!("     {}", hint(&line));
-                    // Agents and scripts read the URL from the output.
-                    if !interactive() {
-                        eprintln!("     {url}");
-                    }
-                }
-                Err(e) => {
-                    eprintln!("     {}", hint(&format!("could not open a browser ({e})")));
-                    eprintln!("     {link}");
-                }
-            },
-            LinkMode::Show => eprintln!("     {link}"),
-        }
-        // The code goes on the clipboard wherever a person pastes it into
-        // the page: one opened on their screen, also when an agent started
-        // the sign-in, or a link they open themselves from this terminal
-        // (over SSH, the terminal's clipboard). Scripts, and agents that
-        // only relay a link, leave the clipboard alone.
-        let on_clipboard = code.is_some_and(|code| {
-            (interactive() || (opened && agent::active())) && clipboard::write(code).is_ok()
-        });
-        if let Some(code) = code {
-            let note = if on_clipboard {
-                format!("  {}", hint("on the clipboard: paste it there"))
-            } else {
-                String::new()
-            };
-            eprintln!("     code: {}{note}", code_style(code));
-        }
-        eprintln!();
     }
 
     /// Registers the OAuth app that `name`, an `oauth_app = "own"` integration
@@ -581,45 +857,58 @@ impl App {
         &self,
         name: &str,
         username: &str,
-        no_browser: bool,
+        mode: OpenMode,
     ) -> anyhow::Result<String> {
         let term = Term::stderr();
-        let mode = link_mode(no_browser)?;
-        eprintln!(
-            "fob: register an OAuth app for '{name}' on GitHub, as {username} (once per account)"
-        );
-        eprintln!("     {}", hint("the form comes filled in; on it:"));
-        eprintln!("     • untick Allow wildcard matching");
-        eprintln!("     • untick Expire user access tokens");
-        eprintln!("     • click Register application, then copy the Client ID");
         let url = github::new_oauth_app_url(username);
-        self.open_or_copy(name, &url, None, mode);
+        let prompt = UrlPrompt {
+            header: header(name, format!("GitHub · {username}"), Some("Step 1 of 2")),
+            title: format!("Register an OAuth app once for {username}. The form opens pre-filled:"),
+            notes: vec![
+                "• Untick Allow wildcard matching".to_string(),
+                "• Untick Expire user access tokens".to_string(),
+                "• Click Register application, then copy the Client ID".to_string(),
+            ],
+            url: url.clone(),
+            code: None,
+            code_in_url: false,
+            can_switch_device: false,
+            plain_title: format!(
+                "fob: register an OAuth app for '{name}' on GitHub, as {username} (once per account)"
+            ),
+            plain_notes: vec![
+                "• untick Allow wildcard matching".to_string(),
+                "• untick Expire user access tokens".to_string(),
+                "• click Register application, then copy the Client ID".to_string(),
+            ],
+        };
+        login_ui::show_paste_screen(&self.config, name, &prompt, mode);
+
         // Over SSH the clipboard fob reads is the remote machine's, not the
         // one the Client ID was copied on; it is pasted into the prompt.
         let clipboard_here = !clipboard::over_ssh();
+        let mut first = true;
         let client_id = loop {
-            let typed = dialoguer::Input::<String>::new()
-                .with_prompt(if clipboard_here {
-                    "Client ID (Enter takes it from the clipboard)"
-                } else {
-                    "Client ID"
-                })
-                .allow_empty(clipboard_here)
-                .validate_with(|id: &String| -> Result<(), &str> {
-                    let id = id.trim();
-                    if (clipboard_here && id.is_empty()) || is_oauth_client_id(id) {
-                        Ok(())
-                    } else {
-                        Err("an OAuth app's client ID, such as Ov23li... (not a personal access token)")
-                    }
-                })
-                .interact_text_on(&term)?
-                .trim()
-                .to_string();
+            let show_card = std::mem::replace(&mut first, false);
+            let typed = match login_ui::prompt_input(
+                &self.config,
+                name,
+                &InputOptions {
+                    label: "Paste the Client ID below:",
+                    mask: false,
+                    url: Some(&url),
+                    show_card,
+                    open_mode: mode,
+                    empty_reads_clipboard: clipboard_here,
+                },
+            )? {
+                InputOutcome::Submitted(val) => val,
+                InputOutcome::Cancelled => return Err(login_ui::cancelled()),
+            };
             let id = if clipboard_here && typed.is_empty() {
                 match clipboard::read() {
                     Ok(id) if is_oauth_client_id(&id) => {
-                        eprintln!("     {}", hint(&format!("took {id} from the clipboard")));
+                        eprintln!("  {}", hint(&format!("took {id} from the clipboard")));
                         id
                     }
                     Ok(_) => {
@@ -633,8 +922,13 @@ impl App {
                         continue;
                     }
                 }
-            } else {
+            } else if is_oauth_client_id(&typed) {
                 typed
+            } else {
+                eprintln!(
+                    "fob: enter an OAuth app's client ID, such as Ov23li... (not a personal access token)"
+                );
+                continue;
             };
             let sharing: Vec<&str> = self
                 .config
@@ -685,10 +979,11 @@ impl App {
             }
             return Ok(());
         }
-        let (url, code, expires_at) = match integration {
+        let (provider, url, code, expires_at) = match integration {
             Integration::AwsSso(config) => {
                 let started = aws::sso::start_device_login(name, config).await?;
                 (
+                    "AWS IAM Identity Center · two-step",
                     started.prompt.url,
                     started.prompt.user_code.unwrap_or_default(),
                     started.expires_at,
@@ -696,21 +991,39 @@ impl App {
             }
             Integration::Azure(config) => {
                 let started = azure::start_device_login(name, config).await?;
-                (started.url, started.user_code, started.expires_at)
+                (
+                    "Azure · Entra ID · two-step",
+                    started.url,
+                    started.user_code,
+                    started.expires_at,
+                )
             }
             Integration::GitHub(config) => {
                 let started = github::start_device_login(name, config).await?;
-                (started.url, started.user_code, started.expires_at)
+                (
+                    "GitHub · two-step",
+                    started.url,
+                    started.user_code,
+                    started.expires_at,
+                )
             }
             _ => unreachable!("checked above"),
         };
-        let mode = link_mode(no_browser)?;
-        eprintln!("fob: approve the sign-in for '{name}' on any device");
-        self.open_or_copy(name, &url, Some(&code), mode);
-        eprintln!(
-            "fob: then run `fob login {name} --wait`, before the code expires at {}",
-            expires_at.strftime("%H:%M UTC")
-        );
+        let mode = OpenMode::resolve(no_browser);
+        let code_in_url = !code.is_empty() && url.contains(&code);
+        let prompt = UrlPrompt {
+            header: header(name, provider, None),
+            title: "Approve the sign-in on any device:".to_string(),
+            notes: Vec::new(),
+            url: url.clone(),
+            code: Some(code.clone()),
+            code_in_url,
+            can_switch_device: false,
+            plain_title: format!("fob: approve the sign-in for '{name}' on any device"),
+            plain_notes: Vec::new(),
+        };
+        let expires_hm = expires_at.strftime("%H:%M UTC").to_string();
+        login_ui::print_start_screen(&self.config, name, &prompt, mode, &expires_hm);
         if json {
             let started = serde_json::json!({
                 "integration": name,
@@ -744,19 +1057,24 @@ impl App {
             forget_pending_login(name, integration)?;
             return Ok(());
         }
+        let mut detail: Option<String> = None;
+        let mut plain_detail: Option<String> = None;
         match integration {
             Integration::AwsSso(config) => aws::sso::finish_device_login(name, config).await?,
             Integration::Azure(config) => {
                 let username = azure::finish_device_login(name, config).await?;
-                eprintln!("fob: signed in to Entra ID as {username}");
+                detail = Some(username.clone());
+                plain_detail = Some(format!("signed in to Entra ID as {username}"));
             }
             Integration::GitHub(config) => {
                 let account = github::finish_device_login(name, config).await?;
-                eprintln!("fob: the token acts as {}", account.describe());
+                let desc = account.describe();
+                detail = Some(desc.clone());
+                plain_detail = Some(format!("the token acts as {desc}"));
             }
             _ => unreachable!("checked above"),
         }
-        eprintln!("fob: signed in to '{name}'");
+        login_ui::print_signed_in(name, detail.as_deref(), plain_detail.as_deref());
         Ok(())
     }
 
@@ -927,11 +1245,24 @@ fn save_github_client_id(name: &str, client_id: &str) -> anyhow::Result<()> {
     let text = omnifob_core::config::set_integration_key(&text, name, "client_id", client_id)?;
     crate::files::write_atomically(&path, &text)?;
     eprintln!(
-        "     {}",
+        "  {}",
         hint(&format!("saved as client_id in {}", path.display()))
     );
     eprintln!();
     Ok(())
+}
+
+fn cloudflare_bootstrap_notes(token_type: CloudflareTokenType) -> (&'static str, &'static str) {
+    match token_type {
+        CloudflareTokenType::User => (
+            "Create a bootstrap token on Cloudflare that can create other tokens:",
+            "Create Token → \"Create Additional Tokens\" → Use template, name it \"omnifob bootstrap\", then create and copy it.",
+        ),
+        CloudflareTokenType::Account => (
+            "Create a pre-filled bootstrap token on Cloudflare:",
+            "Review token → Create token → copy the token with the copy icon.",
+        ),
+    }
 }
 
 pub(crate) fn cloudflare_bootstrap_help(token_type: CloudflareTokenType) -> &'static str {
