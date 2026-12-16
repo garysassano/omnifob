@@ -5,6 +5,7 @@ Status: 🆕 not looked at yet, 👀 watching, ⬜ wanted, ✅ done, ➖ does no
 
 | Date | Item | Status | Changelog | Blog | Notes |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-16 | Workers - Call AWS, Google Cloud, Anthropic, and OpenAI without extractable tokens using federated credential bindings | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-16-federated-credential-bindings/) |  |  |
 | 2026-12-15 | Access, Cloudflare One - MCP Server Portal automatic OAuth now uses the shared callback URL for all new server registrations | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-15-mcp-dcr-shared-callback-url/) |  |  |
 | 2026-12-11 | Cloudflare Fundamentals - Organization user roles | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-11-organization-user-roles/) |  |  |
 | 2026-12-10 | Cloudflare Fundamentals - Recover access to your User Profile with domain verification | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-10-self-serve-recovery-domain-verification/) |  | |
