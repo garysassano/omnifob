@@ -89,7 +89,7 @@ fob login           # or pick from a list
 fob list            # acme/prod/AdministratorAccess  prod?  admin?, google/my-proj/user, ...
 ```
 
-Profile ids are `<integration>/<account>/<role>`. A few words that match one profile are enough (`prod admin`), and with none fob shows a fuzzy picker.
+Profile ids are `<integration>/<account>/<role>`. A few words that match one profile are enough (`prod admin`), and with none fob shows a list to search.
 
 ### 3. Use it
 

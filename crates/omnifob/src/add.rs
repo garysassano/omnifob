@@ -10,7 +10,8 @@ use omnifob_core::{Config, paths};
 
 use crate::cli::{AddOauthApp, AddSignIn};
 use crate::files::write_atomically;
-use crate::{App, interactive};
+use crate::picker::{Choice, Picker, Sort};
+use crate::{App, interactive, ui};
 
 /// The integration types `fob add` writes, with what each signs in to.
 pub(crate) const KINDS: &[(&str, &str)] = &[
@@ -389,16 +390,19 @@ fn keys(
                     (AddSignIn::Oauth, Some(AddOauthApp::Own))
                 }
                 (None, None) if ask.interactive => {
-                    let picked = dialoguer::Select::new()
-                        .with_prompt("How does this account sign in?")
-                        .items([
-                            "Through GitHub CLI's OAuth app, as gh does (recommended: nothing to register)",
-                            "Through an OAuth app you register on this account",
-                            "Through Git Credential Manager's OAuth app",
-                            "With a classic personal access token you paste",
-                        ])
-                        .default(0)
-                        .interact_on(&Term::stderr())?;
+                    let picked = ask_choice(
+                        "Add a GitHub account",
+                        "How does this account sign in?",
+                        &[
+                            (
+                                "GitHub CLI's OAuth app",
+                                "recommended: as gh does, nothing to register",
+                            ),
+                            ("Your own OAuth app", "you register it on this account"),
+                            ("Git Credential Manager's OAuth app", ""),
+                            ("Classic personal access token", "you paste it"),
+                        ],
+                    )?;
                     match picked {
                         0 => (AddSignIn::Oauth, None),
                         1 => (AddSignIn::Oauth, Some(AddOauthApp::Own)),
@@ -425,15 +429,17 @@ fn keys(
                 None if args.account_id.is_some() => AddSignIn::Token,
                 None if args.client_id.is_some() || !ask.interactive => AddSignIn::Oauth,
                 None => {
-                    let picked = dialoguer::Select::new()
-                        .with_prompt("How does fob sign in to Cloudflare?")
-                        .items([
-                            "In the browser, through an OAuth client you register once \
-                             (recommended: renews by itself)",
-                            "With a bootstrap API token you create in the dashboard",
-                        ])
-                        .default(0)
-                        .interact_on(&Term::stderr())?;
+                    let picked = ask_choice(
+                        "Add Cloudflare",
+                        "How does fob sign in to Cloudflare?",
+                        &[
+                            (
+                                "In the browser",
+                                "recommended: renews by itself; you register an OAuth client once",
+                            ),
+                            ("Bootstrap API token", "you create it in the dashboard"),
+                        ],
+                    )?;
                     if picked == 0 {
                         AddSignIn::Oauth
                     } else {
@@ -445,15 +451,14 @@ fn keys(
                 push("sign_in", Some("token".into()));
                 let account_owned = args.account_id.is_some()
                     || (ask.interactive
-                        && dialoguer::Select::new()
-                            .with_prompt("Who owns the bootstrap token?")
-                            .items([
-                                "You (user-owned): reaches every account you belong to",
-                                "One account (account-owned)",
-                            ])
-                            .default(0)
-                            .interact_on(&Term::stderr())?
-                            == 1);
+                        && ask_choice(
+                            "Add Cloudflare",
+                            "Who owns the bootstrap token?",
+                            &[
+                                ("You", "user-owned: reaches every account you belong to"),
+                                ("One account", "account-owned"),
+                            ],
+                        )? == 1);
                 if account_owned {
                     push(
                         "account_id",
@@ -626,23 +631,60 @@ impl App {
     }
 }
 
+/// What the screen says when a question of `fob add` is left unanswered.
+const NOTHING_ADDED: &str = "Cancelled; nothing was added.";
+
+/// Asks `question` with a few fixed answers, each a name and what it means,
+/// and returns the index of the one picked. The answer stays on screen.
+fn ask_choice(title: &str, question: &str, answers: &[(&str, &str)]) -> anyhow::Result<usize> {
+    let choices: Vec<Choice> = answers
+        .iter()
+        .map(|(name, meaning)| Choice::new(*name).detail(*meaning))
+        .collect();
+    let picked = Picker {
+        title,
+        prompt: question,
+        enter: "pick",
+        search: false,
+        start: None,
+        sorts: Vec::new(),
+    }
+    .pick(&choices)?
+    .ok_or_else(|| ui::cancelled(NOTHING_ADDED))?;
+    ui::print_answer(question, answers[picked].0);
+    Ok(picked)
+}
+
 /// Lets the user pick the type or token preset to add.
 fn pick_kind() -> anyhow::Result<Kind> {
-    let mut items: Vec<String> = KINDS
+    const QUESTION: &str = "What do you want to add?";
+    let rows: Vec<(&str, String)> = KINDS
         .iter()
-        .map(|(kind, title)| format!("{title} ({kind})"))
+        .map(|(kind, title)| (*title, kind.to_string()))
+        .chain(
+            token::PRESETS
+                .iter()
+                .map(|p| (p.title, format!("token, preset {}", p.name))),
+        )
         .collect();
-    items.extend(
-        token::PRESETS
-            .iter()
-            .map(|p| format!("{} (token, preset {})", p.title, p.name)),
-    );
-    let picked = dialoguer::FuzzySelect::new()
-        .with_prompt("What to add (type to search)")
-        .items(&items)
-        .default(0)
-        .interact_on_opt(&Term::stderr())?
-        .context("nothing picked; nothing was added")?;
+    let choices: Vec<Choice> = rows
+        .iter()
+        .map(|(title, kind)| Choice::new(*title).detail(kind))
+        .collect();
+    let picked = Picker {
+        title: "Add an integration",
+        prompt: QUESTION,
+        enter: "add",
+        search: true,
+        start: None,
+        sorts: vec![
+            Sort::by_key("type", &rows, |_| ()),
+            Sort::by_key("name", &rows, |(title, _)| title.to_lowercase()),
+        ],
+    }
+    .pick(&choices)?
+    .ok_or_else(|| ui::cancelled(NOTHING_ADDED))?;
+    ui::print_answer(QUESTION, rows[picked].0);
     Ok(match KINDS.get(picked) {
         Some((kind, _)) => Kind::Type(kind),
         None => Kind::Token(&token::PRESETS[picked - KINDS.len()]),

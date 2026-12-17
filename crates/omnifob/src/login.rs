@@ -13,7 +13,9 @@ use omnifob_core::{Error, Integration, paths};
 use crate::login_ui::{
     self, InputOptions, OpenMode, Screen, ScreenHeader, SwitchTo, UrlPrompt, WaitOutcome,
 };
-use crate::{App, agent, clipboard, interactive};
+use crate::picker::{Choice, Picker, Sort, Tint};
+use crate::sync::{SignInState, sign_in_state};
+use crate::{App, agent, clipboard, interactive, ui};
 
 /// A hint, dim at a terminal.
 fn hint(text: &str) -> dialoguer::console::StyledObject<&str> {
@@ -26,6 +28,43 @@ fn header(name: &str, provider: impl Into<String>, step: Option<&str>) -> Screen
         integration: name.to_string(),
         provider: provider.into(),
         step: step.map(str::to_string),
+    }
+}
+
+/// The provider of `integration` as the sign-in screens call it, with the
+/// account where the config names one.
+fn provider_name(integration: &Integration) -> String {
+    match integration {
+        Integration::AwsSso(_) => "AWS IAM Identity Center".to_string(),
+        Integration::AwsLogin(_) => "AWS console sign-in".to_string(),
+        Integration::AwsIam(_) => "AWS IAM user".to_string(),
+        Integration::Gcp(_) => "Google Cloud".to_string(),
+        Integration::Azure(_) => "Azure · Entra ID".to_string(),
+        Integration::Cloudflare(_) => "Cloudflare".to_string(),
+        Integration::GitHub(config) => format!("GitHub · {}", config.username),
+        Integration::Token(config) => config
+            .preset
+            .as_deref()
+            .and_then(|name| token::preset(name).ok())
+            .map_or_else(
+                || "Token".to_string(),
+                |preset| format!("Token · {}", preset.title),
+            ),
+        Integration::Command(_) => "Command".to_string(),
+    }
+}
+
+/// A colour per provider, so that types stand out in a list.
+pub(crate) fn provider_tint(integration: &Integration) -> Option<Tint> {
+    match integration {
+        Integration::AwsSso(_) | Integration::AwsLogin(_) | Integration::AwsIam(_) => {
+            Some((255, 178, 89))
+        }
+        Integration::Gcp(_) => Some((116, 170, 255)),
+        Integration::Azure(_) => Some((86, 204, 242)),
+        Integration::Cloudflare(_) => Some((255, 138, 101)),
+        Integration::GitHub(_) => Some((188, 150, 255)),
+        Integration::Token(_) | Integration::Command(_) => None,
     }
 }
 
@@ -69,24 +108,66 @@ impl App {
                 .copied()
         };
         names.sort_by_cached_key(|n| std::cmp::Reverse(last_used(n)));
-        let width = names.iter().map(|n| n.len()).max().unwrap_or(0);
-        let items: Vec<String> = names
+        // (name, provider, sign-in state), the most recently used first.
+        let rows: Vec<(&str, String, SignInState)> = names
             .iter()
             .map(|n| {
-                let kind = self.config.integrations[*n].kind();
-                let state = crate::sync::describe_sign_in(&self.config, n);
-                format!("{n:width$}  {kind:17}  {state}")
-                    .trim_end()
-                    .to_string()
+                (
+                    *n,
+                    provider_name(&self.config.integrations[*n]),
+                    sign_in_state(&self.config, n),
+                )
             })
             .collect();
-        let picked = dialoguer::FuzzySelect::new()
-            .with_prompt("Integration")
-            .items(&items)
-            .default(0)
-            .interact_on_opt(&Term::stderr())?
-            .context("no integration selected")?;
-        Ok(names[picked].to_string())
+        let choices: Vec<Choice> = rows
+            .iter()
+            .map(|(name, provider, state)| {
+                Choice::new(*name)
+                    .detail(provider)
+                    .tint(provider_tint(&self.config.integrations[*name]))
+                    .state(state.tone(), state.describe())
+            })
+            .collect();
+        // What the command acts on comes first.
+        let signing_in = command == "login";
+        let sorts = vec![
+            Sort::by_key("sign-in", &rows, |(_, _, state)| {
+                let order = i16::from(state.order());
+                if signing_in { -order } else { order }
+            }),
+            Sort::by_key("recent use", &rows, |_| ()),
+            Sort::by_key("name", &rows, |(name, _, _)| name.to_lowercase()),
+            Sort::by_key("type", &rows, |(name, provider, _)| {
+                (provider.to_lowercase(), name.to_lowercase())
+            }),
+        ];
+        let (title, prompt, enter, cancelled) = if signing_in {
+            (
+                "Sign in",
+                "Pick an integration.",
+                "sign in",
+                login_ui::SIGN_IN_CANCELLED,
+            )
+        } else {
+            (
+                "Sign out",
+                "Pick an integration.",
+                "sign out",
+                "Sign-out cancelled.",
+            )
+        };
+        let picked = Picker {
+            title,
+            prompt,
+            enter,
+            search: true,
+            start: None,
+            sorts,
+        }
+        .pick(&choices)?
+        .ok_or_else(|| ui::cancelled(cancelled))?;
+        let name = rows[picked].0;
+        Ok(name.to_string())
     }
 
     pub(crate) async fn login(
@@ -214,7 +295,9 @@ impl App {
                                 aws::sso::Flow::DeviceCode
                             };
                         }
-                        WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
+                        WaitOutcome::Cancelled => {
+                            return Err(ui::cancelled(login_ui::SIGN_IN_CANCELLED));
+                        }
                     }
                 }
             }
@@ -264,7 +347,9 @@ impl App {
                         match outcome {
                             WaitOutcome::Completed(res) => break res?,
                             WaitOutcome::Switch => browser_here = !browser_here,
-                            WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
+                            WaitOutcome::Cancelled => {
+                                return Err(ui::cancelled(login_ui::SIGN_IN_CANCELLED));
+                            }
                         }
                     } else {
                         let paste_url = std::cell::RefCell::new(String::new());
@@ -377,7 +462,9 @@ impl App {
                         match outcome {
                             WaitOutcome::Completed(res) => break res?,
                             WaitOutcome::Switch => browser_here = !browser_here,
-                            WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
+                            WaitOutcome::Cancelled => {
+                                return Err(ui::cancelled(login_ui::SIGN_IN_CANCELLED));
+                            }
                         }
                     } else {
                         let paste_url = std::cell::RefCell::new(String::new());
@@ -492,7 +579,9 @@ impl App {
                     match outcome {
                         WaitOutcome::Completed(res) => break res?,
                         WaitOutcome::Switch => browser_here = !browser_here,
-                        WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
+                        WaitOutcome::Cancelled => {
+                            return Err(ui::cancelled(login_ui::SIGN_IN_CANCELLED));
+                        }
                     }
                 };
                 detail = Some(username.clone());
@@ -531,7 +620,9 @@ impl App {
                 let session = match outcome {
                     WaitOutcome::Completed(res) => res?,
                     WaitOutcome::Switch => unreachable!("Cloudflare has no device flow"),
-                    WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
+                    WaitOutcome::Cancelled => {
+                        return Err(ui::cancelled(login_ui::SIGN_IN_CANCELLED));
+                    }
                 };
                 if let Some(ends) = session {
                     let until = ends.strftime("%Y-%m-%d %H:%M UTC");
@@ -703,7 +794,9 @@ impl App {
                 let account = match outcome {
                     WaitOutcome::Completed(res) => res?,
                     WaitOutcome::Switch => unreachable!("GitHub only has the device flow"),
-                    WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
+                    WaitOutcome::Cancelled => {
+                        return Err(ui::cancelled(login_ui::SIGN_IN_CANCELLED));
+                    }
                 };
                 let desc = account.describe();
                 detail = Some(desc.clone());

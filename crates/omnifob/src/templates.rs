@@ -1,13 +1,13 @@
 //! `fob cloudflare`: permissions and token templates.
 
 use anyhow::{Context, bail};
-use dialoguer::console::Term;
 use omnifob_core::providers::cloudflare;
 use omnifob_core::{Config, Integration, paths};
 
 use crate::cli::CloudflareCommand;
 use crate::files::write_atomically;
-use crate::{App, interactive};
+use crate::picker::{Choice, Picker, Tone};
+use crate::{App, interactive, ui};
 
 impl App {
     pub(crate) async fn cloudflare(&self, command: CloudflareCommand) -> anyhow::Result<()> {
@@ -201,25 +201,31 @@ pub(crate) fn pick_permissions(services: &[cloudflare::Service]) -> anyhow::Resu
     // Index of the chosen permission per service: read, write or another.
     let mut chosen: std::collections::BTreeMap<usize, String> = std::collections::BTreeMap::new();
     let mut cursor = 0;
-    let term = Term::stderr();
-    eprintln!("fob: pick a service, then its access; pick \"Done\" to save.");
     loop {
-        let mut items = vec![match chosen.len() {
-            0 => "Done (cancel: nothing picked yet)".to_string(),
-            n => format!("Done: save {n} permission{}", if n == 1 { "" } else { "s" }),
+        let mut choices = vec![match chosen.len() {
+            0 => Choice::new("Done").detail("cancel: nothing picked yet"),
+            n => Choice::new("Done").detail(format!(
+                "save {n} permission{}",
+                if n == 1 { "" } else { "s" }
+            )),
         }];
-        items.extend(services.iter().enumerate().map(|(i, s)| {
-            let picked = chosen.get(&i).map_or(String::new(), |p| format!("  [{p}]"));
-            format!("{:<44} {:<8}{picked}", s.name, s.scope())
+        choices.extend(services.iter().enumerate().map(|(i, s)| {
+            let choice = Choice::new(s.name.as_str()).detail(s.scope().to_string());
+            match chosen.get(&i) {
+                Some(permission) => choice.state(Tone::Good, permission.as_str()),
+                None => choice,
+            }
         }));
-        let Some(picked) = dialoguer::FuzzySelect::new()
-            .with_prompt(format!("Services ({} picked)", chosen.len()))
-            .items(&items)
-            .default(cursor)
-            .interact_on_opt(&term)?
-        else {
-            bail!("cancelled; nothing was saved");
-        };
+        let picked = Picker {
+            title: "Template permissions",
+            prompt: "Pick a service, then its access. Pick Done to save.",
+            enter: "pick",
+            search: true,
+            start: Some(cursor),
+            sorts: Vec::new(),
+        }
+        .pick(&choices)?
+        .ok_or_else(|| ui::cancelled("Cancelled; nothing was saved."))?;
         if picked == 0 {
             return Ok(chosen.into_values().collect());
         }
@@ -239,12 +245,19 @@ pub(crate) fn pick_permissions(services: &[cloudflare::Service]) -> anyhow::Resu
         if chosen.contains_key(&index) {
             options.push(("None (remove)".into(), None));
         }
-        let labels: Vec<&str> = options.iter().map(|(label, _)| label.as_str()).collect();
-        let Some(level) = dialoguer::Select::new()
-            .with_prompt(service.name.as_str())
-            .items(&labels)
-            .default(0)
-            .interact_on_opt(&term)?
+        let choices: Vec<Choice> = options
+            .iter()
+            .map(|(label, _)| Choice::new(label.as_str()))
+            .collect();
+        let Some(level) = (Picker {
+            title: "Template permissions",
+            prompt: &format!("Access to {}:", service.name),
+            enter: "pick",
+            search: false,
+            start: None,
+            sorts: Vec::new(),
+        })
+        .pick(&choices)?
         else {
             continue;
         };

@@ -13,7 +13,7 @@
 fob add                   # add an integration: pick its type and answer a few questions
 fob add gcp --login       # or name the type (or a token preset) and sign in straight away
 fob login acme            # browser sign-in (kept while it still works), then discovers profiles
-fob login                 # pick the integration from a fuzzy list (fob logout too)
+fob login                 # pick the integration from a list (fob logout too)
 fob login acme --force    # sign in again even though the stored sign-in works
 fob login acme --no-browser    # print the links to open yourself, with no open button (automatic over SSH)
 fob login acme --device-code   # approve with a code on another device (automatic over SSH and without a display)
@@ -56,7 +56,7 @@ Profiles are `<integration>/<account>/<role or template>`, but you rarely type t
 - Any words that together match one profile select it (`prod admin`, or just `dns-read`); a word equal to a whole segment wins, so `read` picks `cf/personal/read` over `cf/personal/dns-read`. Next comes a whole word inside a segment, split at `-`, `_` and capitals (`dev` in `acme-cs-dev`, `read` in `ReadOnly`), then the start of one (`admin` in `AdministratorAccess`), then text anywhere. So `cs dev` picks `acme-cs-dev` over `acme-brdcst-dev`, where `cs` is only text inside `brdcst`. `fob list` shows the profiles of signed-in integrations first.
 - An account ID works too (`fob exec 123456789012 admin -- ...`).
 - `--account-id` with `--role` picks a profile without naming it at all, so a command written in a runbook works for colleagues whose integrations and accounts are named differently: `fob exec --account-id 123456789012 --role AdministratorAccess -- aws sts get-caller-identity` (also on `fob env`, `fob creds`, `fob console`, `fob check`, `fob revoke` and `fob export gcp-adc`). The account is the provider's (an AWS account, an Azure subscription, a Google Cloud project, a Cloudflare account) and the role is the last part of the id, ignoring case.
-- With no match or several, `fob` shows a fuzzy picker that lists recently used profiles first; without a terminal it lists the matches instead.
+- With no match or several, `fob` shows a list to pick from, recently used profiles first; type to search it, or press `Tab` to sort it by name or sign-in. Without a terminal fob names the matches instead.
 - With no words at all, the [directory's default profile](configuration.md#default-profiles-per-directory) is used, when one is configured.
 
 Under a coding agent, fob never guesses and takes only full ids; see [Coding agents](agents.md).
@@ -81,7 +81,7 @@ It hands the command no stale variables:
 
 `fob use` clears the same variables from the shell.
 
-`fob exec` exits with the command's status, or with 125 when fob itself fails (a config that does not load included), 127 when the command is not found and 126 when it cannot run, as `env` does. A Windows exit code too large for the 0 to 255 range is reported as 1 when its low byte would read as success in the runs fob waits for: `--revoke`, `--server`, `--token-file`, and Azure and Google profiles unless `--no-server`. Other `fob exec` runs pass it on whole.
+`fob exec` exits with the command's status, or with 125 when fob itself fails (a config that does not load included), 127 when the command is not found and 126 when it cannot run, as `env` does. Leaving the profile list or a sign-in with `Esc` or `Ctrl+C` gives 130. A Windows exit code too large for the 0 to 255 range is reported as 1 when its low byte would read as success in the runs fob waits for: `--revoke`, `--server`, `--token-file`, and Azure and Google profiles unless `--no-server`. Other `fob exec` runs pass it on whole.
 
 For SDKs that read no token from the environment (Azure's `DefaultAzureCredential`, Google's Application Default Credentials, long-running AWS processes), `fob exec` also serves credentials from a local endpoint; see [Other tools](other-tools.md#sdks-that-read-no-token-from-the-environment).
 

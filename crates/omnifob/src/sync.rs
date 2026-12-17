@@ -5,13 +5,15 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal;
 
 use anyhow::{Context, bail};
-use dialoguer::console::{Term, style};
+use dialoguer::console::style;
 use jiff::Timestamp;
 use omnifob_core::history::{self, History};
 use omnifob_core::profile::SyncedProfiles;
 use omnifob_core::{Code, Coded, Error, Integration, Profile, Target, labels, paths, providers};
 
-use crate::{App, agent, interactive, profiles_file};
+use crate::login::provider_tint;
+use crate::picker::{Choice, Picker, Sort, Tone};
+use crate::{App, agent, interactive, profiles_file, ui};
 
 impl App {
     pub(crate) async fn sync(
@@ -722,34 +724,63 @@ impl App {
                         .entry(profile.integration.as_str())
                         .or_insert_with(|| sign_in_state(&self.config, &profile.integration));
                 }
-                let details = |p: &Profile| {
-                    let found = labels::of(&self.config, p);
-                    let mut cells = Vec::new();
-                    if let Some((env, _)) = &found.env {
-                        cells.push(env.clone());
-                    }
-                    if let Some((access, _)) = found.access {
-                        cells.push(access.as_str().to_string());
-                    }
-                    let mut notes = Vec::new();
-                    match sign_ins[p.integration.as_str()] {
-                        SignInState::SignedIn => {}
-                        state => notes.push(state.describe().to_string()),
-                    }
-                    if let Some(via) = self.via_profile(p) {
-                        notes.push(format!("via {via}"));
-                    }
-                    if !notes.is_empty() {
-                        cells.push(format!("({})", notes.join(", ")));
-                    }
-                    cells.join("  ")
-                };
-                let picked = dialoguer::FuzzySelect::new()
-                    .with_prompt("Profile")
-                    .items(picker_rows(&candidates, details))
-                    .default(0)
-                    .interact_on_opt(&Term::stderr())?
-                    .context("no profile selected")?;
+                let names = aligned(
+                    candidates
+                        .iter()
+                        .map(|p| p.id.split('/').map(str::to_string).collect())
+                        .collect(),
+                );
+                let details = aligned(
+                    candidates
+                        .iter()
+                        .map(|p| {
+                            let found = labels::of(&self.config, p);
+                            vec![
+                                p.target.account_id().unwrap_or_default().to_string(),
+                                found.env.map(|(env, _)| env).unwrap_or_default(),
+                                found
+                                    .access
+                                    .map(|(access, _)| access.as_str().to_string())
+                                    .unwrap_or_default(),
+                                self.via_profile(p)
+                                    .map(|via| format!("via {via}"))
+                                    .unwrap_or_default(),
+                            ]
+                        })
+                        .collect(),
+                );
+                let choices: Vec<Choice> = candidates
+                    .iter()
+                    .zip(names.into_iter().zip(details))
+                    .map(|(p, (name, detail))| {
+                        let state = sign_ins[p.integration.as_str()];
+                        Choice::new(name)
+                            .detail(detail)
+                            .tint(
+                                self.config
+                                    .integrations
+                                    .get(&p.integration)
+                                    .and_then(provider_tint),
+                            )
+                            .state(state.tone(), state.describe())
+                    })
+                    .collect();
+                let picked = Picker {
+                    title: "Profiles",
+                    prompt: "Pick a profile.",
+                    enter: "use",
+                    search: true,
+                    start: None,
+                    sorts: vec![
+                        Sort::by_key("recent use", &candidates, |_| ()),
+                        Sort::by_key("name", &candidates, |p| p.id.to_lowercase()),
+                        Sort::by_key("sign-in", &candidates, |p| {
+                            sign_ins[p.integration.as_str()].order()
+                        }),
+                    ],
+                }
+                .pick(&choices)?
+                .ok_or_else(|| ui::cancelled("No profile picked."))?;
                 candidates[picked].clone()
             }
         };
@@ -850,7 +881,7 @@ impl Pick<'_> {
 /// Whether an integration's sign-in can give credentials, as `fob list`
 /// reports it for each profile.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SignInState {
+pub(crate) enum SignInState {
     SignedIn,
     /// The token expired and renews only while a session fob cannot see
     /// lasts; `fob check` asks the provider.
@@ -865,7 +896,7 @@ impl SignInState {
     /// then ones that may need a sign-in again, then signed-out ones. A
     /// session whose token needs renewing stays near the top, since it is
     /// still in use.
-    fn order(self) -> u8 {
+    pub(crate) fn order(self) -> u8 {
         match self {
             SignInState::SignedIn => 0,
             SignInState::NeedsCheck => 1,
@@ -883,7 +914,15 @@ impl SignInState {
         }
     }
 
-    fn describe(self) -> &'static str {
+    pub(crate) fn tone(self) -> Tone {
+        match self {
+            SignInState::SignedIn => Tone::Good,
+            SignInState::NeedsCheck | SignInState::Unknown => Tone::Warn,
+            SignInState::SignedOut => Tone::Off,
+        }
+    }
+
+    pub(crate) fn describe(self) -> &'static str {
         match self {
             SignInState::SignedIn => "signed in",
             SignInState::NeedsCheck => "sign-in may have ended",
@@ -893,7 +932,7 @@ impl SignInState {
     }
 }
 
-fn sign_in_state(config: &omnifob_core::Config, integration: &str) -> SignInState {
+pub(crate) fn sign_in_state(config: &omnifob_core::Config, integration: &str) -> SignInState {
     let Ok(found) = config.integration(integration) else {
         return SignInState::Unknown;
     };
@@ -909,11 +948,6 @@ fn sign_in_state(config: &omnifob_core::Config, integration: &str) -> SignInStat
         Ok(providers::SignIn::Session { .. }) => SignInState::SignedOut,
         Err(_) => SignInState::Unknown,
     }
-}
-
-/// An integration's sign-in in words, for the integration picker.
-pub(crate) fn describe_sign_in(config: &omnifob_core::Config, integration: &str) -> &'static str {
-    sign_in_state(config, integration).describe()
 }
 
 /// Whether an environment label is production's, which `fob list` marks.
@@ -955,41 +989,26 @@ impl Skipped {
     }
 }
 
-/// The picker's rows: the parts of each id (integration, account, role) in
-/// aligned columns, then the account ID and `details` (the environment,
-/// access and notes `fob list` shows), so a long list is easy to scan.
-/// Typing still filters, and words separated by spaces now match across parts.
-fn picker_rows(profiles: &[&Profile], details: impl Fn(&Profile) -> String) -> Vec<String> {
-    let parts: Vec<Vec<&str>> = profiles.iter().map(|p| p.id.split('/').collect()).collect();
-    let account_width = profiles
-        .iter()
-        .map(|p| p.target.account_id().unwrap_or_default().chars().count())
-        .max()
-        .unwrap_or(0);
-    let columns = parts.iter().map(Vec::len).max().unwrap_or(0);
+/// Each row's cells in columns as wide as their longest cell, so a long list
+/// is easy to scan. A column that is empty in every row takes no room.
+fn aligned(rows: Vec<Vec<String>>) -> Vec<String> {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let widths: Vec<usize> = (0..columns)
         .map(|i| {
-            parts
-                .iter()
-                .filter_map(|p| p.get(i))
-                .map(|part| part.chars().count())
+            rows.iter()
+                .filter_map(|row| row.get(i))
+                .map(|cell| cell.chars().count())
                 .max()
                 .unwrap_or(0)
         })
         .collect();
-    profiles
-        .iter()
-        .zip(&parts)
-        .map(|(profile, parts)| {
-            let mut row = String::new();
-            for (i, width) in widths.iter().enumerate() {
-                let part = parts.get(i).copied().unwrap_or_default();
-                row.push_str(&format!("{part:width$}  "));
+    rows.iter()
+        .map(|row| {
+            let mut line = String::new();
+            for (cell, &width) in row.iter().zip(&widths).filter(|(_, width)| **width > 0) {
+                line.push_str(&format!("{cell:width$}  "));
             }
-            let account = profile.target.account_id().unwrap_or_default();
-            row.push_str(&format!("{account:account_width$}  "));
-            row.push_str(&details(profile));
-            row.trim_end().to_string()
+            line.trim_end().to_string()
         })
         .collect()
 }
@@ -1021,53 +1040,33 @@ fn listing(profiles: &[&Profile]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use omnifob_core::profile::Target;
-
     use super::*;
 
-    fn aws(integration: &str, account: &str, role: &str, account_id: &str) -> Profile {
-        Profile::new(
-            integration,
-            account,
-            role,
-            Target::Aws {
-                account_id: account_id.into(),
-                account_name: account.into(),
-                role_name: role.into(),
-            },
-        )
-    }
-
     #[test]
-    fn picker_rows_align_the_parts_of_each_id() {
-        let a = aws("mine", "management", "AdministratorAccess", "111111111111");
-        let b = aws("acme-media", "am-dev", "acme-media-pe", "222222222222");
-        let token = Profile {
-            id: "tok/prod".into(),
-            integration: "tok".into(),
-            target: Target::Token {},
+    fn aligned_cells_share_columns() {
+        let rows = |rows: &[&[&str]]| {
+            aligned(
+                rows.iter()
+                    .map(|row| row.iter().map(|cell| cell.to_string()).collect())
+                    .collect(),
+            )
         };
         assert_eq!(
-            picker_rows(&[&a, &b, &token], |_| String::new()),
+            rows(&[
+                &["mine", "management", "AdministratorAccess"],
+                &["acme-media", "am-dev", "acme-media-pe"],
+                &["tok", "prod"],
+            ]),
             [
-                "mine        management  AdministratorAccess  111111111111",
-                "acme-media  am-dev      acme-media-pe        222222222222",
+                "mine        management  AdministratorAccess",
+                "acme-media  am-dev      acme-media-pe",
                 "tok         prod",
             ]
         );
-        let details = |p: &Profile| {
-            if p.id.starts_with("tok") {
-                "(signed out)".to_string()
-            } else {
-                "prod  admin".to_string()
-            }
-        };
         assert_eq!(
-            picker_rows(&[&a, &token], details),
-            [
-                "mine  management  AdministratorAccess  111111111111  prod  admin",
-                "tok   prod                                           (signed out)",
-            ]
+            rows(&[&["111111111111", "", "admin"], &["", "", "read"]]),
+            ["111111111111  admin", "              read"]
         );
+        assert!(aligned(Vec::new()).is_empty());
     }
 }
