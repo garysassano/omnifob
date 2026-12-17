@@ -980,3 +980,13 @@ Every listing followed the provider's pages for as long as it named another, and
 - **One Azure tenant of several** that cannot be asked for now keeps the subscriptions synced from it before, with a warning, and the rest is updated. Failing the whole sync would let one guest tenant hold up the others. A tenant that refuses is skipped as before, since its subscriptions cannot be used either.
 - **Answers are read up to a limit**: 1 MiB for tokens and single objects, 16 MiB for a page of a listing, 64 MiB for a page of IAM roles (1000 trust policies of 8192 characters, URL-encoded), and the first 64 KiB of an error. The AWS SDK reads its own answers and has no such limit.
 - No token is deleted because a list lacks it: Cloudflare tokens are deleted by the IDs fob recorded.
+
+## 2026-12-17: Only test builds have the plaintext store
+
+The store the end-to-end tests use was in every release, hard to choose by accident but there.
+
+- It is behind a **feature of `omnifob-core`**, `test-plaintext-store`, that the `omnifob` crate's dev-dependencies turn on. `cargo test` needs no flag and runs every test against a `fob` that has it. `cargo build`, `cargo install` and the release builds do not resolve dev-dependencies, so theirs refuses the name before it writes a file. The release workflow checks that on each binary it can run.
+- A second variable to opt in was the alternative. It would have kept the code in every release and only made the accident longer to type.
+- The cost: `omnifob-core` is compiled once more when a build follows a test run, and `target/debug/fob` has the store after `cargo test` or `--all-targets`, until the next `cargo build`. A library user could turn the feature on, and its comment says not to.
+- The dev-dependency has a path and no version, so the published crate leaves it out; its end-to-end tests run from the repository only.
+- `OMNIFOB_KEYRING` set to something that is not Unicode counted as not set, and so meant the platform's keychain. It is refused like any other name that is no store's.
