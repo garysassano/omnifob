@@ -26,6 +26,7 @@ use crossterm::event::{
     KeyModifiers,
 };
 use crossterm::terminal::{self, disable_raw_mode, enable_raw_mode};
+use dialoguer::console::{measure_text_width, truncate_str};
 use omnifob_core::Config;
 use tokio::sync::oneshot;
 
@@ -252,10 +253,40 @@ fn supports_truecolor() -> bool {
     )
 }
 
-fn card_width() -> usize {
-    terminal::size()
-        .map(|(cols, _)| usize::from(cols).saturating_sub(4).clamp(56, 108))
-        .unwrap_or(84)
+/// Columns of the terminal, or 88 when it does not say.
+fn terminal_cols() -> usize {
+    match terminal::size() {
+        Ok((cols, _)) if cols > 0 => usize::from(cols),
+        _ => 88,
+    }
+}
+
+fn card_width(cols: usize) -> usize {
+    cols.saturating_sub(4).min(108)
+}
+
+/// Cuts a styled line to `cols` columns and one row, keeping its escape
+/// sequences. Live screens move the cursor up by a fixed number of rows to
+/// redraw, so a line that wraps would leave a copy behind on every frame.
+fn fit(line: &str, cols: usize) -> String {
+    let line = line.replace(['\r', '\n'], " ");
+    truncate_str(&line, cols, "…").into_owned()
+}
+
+/// The end of `text` that fits in `cols` columns, after a `…` when the start
+/// is cut off, so the place where the next character goes stays in view.
+fn fit_end(text: &str, cols: usize) -> String {
+    if measure_text_width(text) <= cols {
+        return text.to_string();
+    }
+    let mut start = text.len();
+    for (i, _) in text.char_indices().rev() {
+        if measure_text_width(&text[i..]) + 1 > cols {
+            break;
+        }
+        start = i;
+    }
+    format!("…{}", &text[start..])
 }
 
 fn osc8(url: &str, label: &str, styled: bool) -> String {
@@ -279,7 +310,7 @@ fn key_hint(p: Palette, key: &str, label: &str) -> String {
     )
 }
 
-/// Renders a compact inline action pill such as `[u] Copy link` or `✓ Copied`.
+/// Renders a compact inline action pill such as `[y] Copy link` or `✓ Copied`.
 fn button(p: Palette, key: &str, label: &str) -> String {
     format!(
         "{}[{}{}{}{key}{}{}] {label}{}",
@@ -468,8 +499,9 @@ struct CardState<'a> {
     code_copied: bool,
 }
 
-/// Builds the guaranteed single-row lines of the compact Link / Code / Browser card.
-fn render_card_lines(p: Palette, state: &CardState<'_>) -> Vec<String> {
+/// Builds the lines of the compact Link / Code / Browser card, each of which
+/// takes a single row on a terminal of `cols` columns.
+fn render_card_lines(p: Palette, state: &CardState<'_>, cols: usize) -> Vec<String> {
     let key = |letter: char| {
         if state.input {
             format!("Ctrl+{}", letter.to_ascii_uppercase())
@@ -477,11 +509,40 @@ fn render_card_lines(p: Palette, state: &CardState<'_>) -> Vec<String> {
             letter.to_string()
         }
     };
-    let width = card_width();
-    let divider = format!("  {}{}{}", p.rule(), "─".repeat(width), p.reset());
-    // Layout: `  <icon> <label 8>  <value value_col>  <actions>`
-    // Prefix (`  ↗ Link    `) is 14 chars; reserve right side for compact buttons.
-    let value_col = width.saturating_sub(42).clamp(20, 44);
+    let divider = format!(
+        "  {}{}{}",
+        p.rule(),
+        "─".repeat(card_width(cols)),
+        p.reset()
+    );
+
+    let copy_link = button(p, &key('y'), "Copy link");
+    let full_url = if state.input {
+        String::new()
+    } else {
+        format!("  {}", button(p, "v", "Full URL"))
+    };
+    let open_label = if state.code.is_some() && !state.code_in_url {
+        "Open & copy code"
+    } else {
+        "Open"
+    };
+    let browser_actions = match state.target {
+        Some(_) if state.can_switch_browser => format!(
+            "{}  {}",
+            button(p, &key('b'), "Switch"),
+            primary_button(p, &key('o'), open_label)
+        ),
+        Some(_) => primary_button(p, &key('o'), open_label),
+        None => String::new(),
+    };
+
+    // Layout: `  <icon> <label 8>  <value value_col>  <actions>`. The prefix is
+    // 14 columns; the value takes what the widest actions leave, whether or
+    // not they are shown now, so the columns stay put between redraws.
+    let actions = (measure_text_width(&copy_link) + measure_text_width(&full_url))
+        .max(measure_text_width(&browser_actions));
+    let value_col = cols.saturating_sub(14 + 2 + actions).clamp(12, 44);
 
     let mut lines = Vec::with_capacity(5);
     lines.push(divider.clone());
@@ -502,10 +563,10 @@ fn render_card_lines(p: Palette, state: &CardState<'_>) -> Vec<String> {
     let link_copy_btn = if state.link_copied {
         copied_badge(p)
     } else {
-        button(p, &key('y'), "Copy link")
+        copy_link
     };
-    let expand_part = if was_shortened && !state.input && !state.url_expanded {
-        format!("  {}", button(p, "v", "Full URL"))
+    let expand_part = if was_shortened && !state.url_expanded {
+        full_url
     } else {
         String::new()
     };
@@ -543,19 +604,8 @@ fn render_card_lines(p: Palette, state: &CardState<'_>) -> Vec<String> {
     if let Some(target) = state.target {
         let (browser_text, _) = truncate_chars(&target.label, value_col);
         let browser_pad = pad_to(&browser_text, value_col);
-        let switch_part = if state.can_switch_browser {
-            format!("{}  ", button(p, &key('b'), "Switch"))
-        } else {
-            String::new()
-        };
-        let open_label = if state.code.is_some() && !state.code_in_url {
-            "Open & copy code"
-        } else {
-            "Open"
-        };
-        let open_part = primary_button(p, &key('o'), open_label);
         lines.push(format!(
-            "  {}◎{} {}Browser {}  {}{browser_text}{}{browser_pad}  {switch_part}{open_part}",
+            "  {}◎{} {}Browser {}  {}{browser_text}{}{browser_pad}  {browser_actions}",
             p.accent(),
             p.reset(),
             p.muted(),
@@ -566,7 +616,7 @@ fn render_card_lines(p: Palette, state: &CardState<'_>) -> Vec<String> {
     }
 
     lines.push(divider);
-    lines
+    lines.iter().map(|line| fit(line, cols)).collect()
 }
 
 /// Prints a plain-text prompt for non-interactive runs (agents, scripts, tests).
@@ -783,7 +833,7 @@ pub(crate) fn print_start_screen(
     if !prompt.notes.is_empty() {
         eprintln!();
     }
-    let width = card_width();
+    let width = card_width(terminal_cols());
     let divider = format!("  {}{}{}", p.rule(), "─".repeat(width), p.reset());
     eprintln!("{divider}");
     eprintln!(
@@ -999,6 +1049,7 @@ fn run_waiting_loop(
             link_copied: false,
             code_copied: false,
         },
+        terminal_cols(),
     );
     let card_rows = initial_card.len();
     let total_rows = card_rows + FOOTER_ROWS;
@@ -1025,6 +1076,7 @@ fn run_waiting_loop(
             code_copied_until = None;
         }
 
+        let cols = terminal_cols();
         let card = render_card_lines(
             p,
             &CardState {
@@ -1038,6 +1090,7 @@ fn run_waiting_loop(
                 link_copied: link_copied_until.is_some(),
                 code_copied: code_copied_until.is_some(),
             },
+            cols,
         );
 
         let mut hints = Vec::new();
@@ -1045,7 +1098,7 @@ fn run_waiting_loop(
             hints.push(key_hint(p, "d", "other device"));
         }
         hints.push(key_hint(p, "Ctrl+C / q", "cancel"));
-        let hints_line = hints.join("   ");
+        let hints_line = fit(&format!("  {}", hints.join("   ")), cols);
 
         let spinner = format!(
             "{}{}{}",
@@ -1065,6 +1118,7 @@ fn run_waiting_loop(
                 p.reset()
             ),
         };
+        let wait_line = fit(&wait_line, cols);
 
         let mut stderr = std::io::stderr();
         let _ = write!(stderr, "\x1b[{total_rows}A");
@@ -1073,7 +1127,7 @@ fn run_waiting_loop(
         }
         let _ = write!(
             stderr,
-            "\r\x1b[2K\n\r\x1b[2K{wait_line}\n\r\x1b[2K\n\r\x1b[2K  {hints_line}\n"
+            "\r\x1b[2K\n\r\x1b[2K{wait_line}\n\r\x1b[2K\n\r\x1b[2K{hints_line}\n"
         );
         let _ = stderr.flush();
 
@@ -1305,6 +1359,7 @@ pub(crate) fn prompt_input(
                 link_copied: false,
                 code_copied: false,
             },
+            terminal_cols(),
         )
         .len()
     } else {
@@ -1342,6 +1397,7 @@ pub(crate) fn prompt_input(
         } else {
             header_rows
         };
+        let cols = terminal_cols();
         let mut err = std::io::stderr();
         let _ = write!(err, "\x1b[{up}A");
         if let Some(url) = opts.url.filter(|_| opts.show_card) {
@@ -1358,26 +1414,37 @@ pub(crate) fn prompt_input(
                     link_copied,
                     code_copied: false,
                 },
+                cols,
             );
             for line in lines {
                 let _ = write!(err, "\r\x1b[2K{line}\n");
             }
             let _ = write!(err, "\r\x1b[2K\n");
         }
-        let shown: String = if opts.mask {
-            format!("{}{}{}", p.muted(), "•".repeat(buf.len()), p.reset())
+        // The row holds `  › `, the input, the cursor and a message, which
+        // takes up to half of it; input that does not fit shows its end.
+        let room = cols.saturating_sub(5);
+        let toast_part = match toast {
+            Some(t) => fit(&format!("   {t}"), room / 2),
+            None => String::new(),
+        };
+        let typed: String = if opts.mask {
+            "•".repeat(buf.len())
         } else {
             buf.iter().collect()
         };
-        let toast_part = match toast {
-            Some(t) => format!("   {t}"),
-            None => String::new(),
+        let typed = fit_end(&typed, room.saturating_sub(measure_text_width(&toast_part)));
+        let cursor_col = 4 + measure_text_width(&typed);
+        let shown = if opts.mask {
+            format!("{}{typed}{}", p.muted(), p.reset())
+        } else {
+            typed
         };
-        let cursor_col = 4 + buf.len();
+        let label = fit(&format!("  {}", opts.label), cols);
+        let shortcuts = fit(&format!("  {shortcuts}"), cols);
         let _ = write!(
             err,
-            "\r\x1b[2K  {}\n\r\x1b[2K\n\r\x1b[2K  {}{}›{} {shown}{toast_part}\n\r\x1b[2K\n\r\x1b[2K  {shortcuts}\x1b[2A\r\x1b[{cursor_col}C",
-            opts.label,
+            "\r\x1b[2K{label}\n\r\x1b[2K\n\r\x1b[2K  {}{}›{} {shown}{toast_part}\n\r\x1b[2K\n\r\x1b[2K{shortcuts}\x1b[2A\r\x1b[{cursor_col}C",
             p.bold(),
             p.accent(),
             p.reset(),
@@ -1557,5 +1624,93 @@ mod tests {
         assert!(truncated);
         assert_eq!(short.chars().count(), 24);
         assert!(short.ends_with('…'));
+    }
+
+    #[test]
+    fn card_lines_take_one_row_at_any_width() {
+        let target = browser::Target {
+            key: Some("work".to_string()),
+            label: "Firefox (browser 'a-rather-long-name-for-a-browser')".to_string(),
+            custom: true,
+        };
+        let plain = Palette {
+            styled: false,
+            truecolor: false,
+        };
+        let styled = Palette {
+            styled: true,
+            truecolor: true,
+        };
+        for cols in 1..=160 {
+            for p in [plain, styled] {
+                for (input, code) in [(false, None), (false, Some("ABCD-1234")), (true, None)] {
+                    for target in [None, Some(&target)] {
+                        let state = CardState {
+                            url: "https://accounts.google.com/o/oauth2/auth?state=123",
+                            code,
+                            code_in_url: false,
+                            target,
+                            can_switch_browser: true,
+                            input,
+                            url_expanded: false,
+                            link_copied: false,
+                            code_copied: false,
+                        };
+                        for line in render_card_lines(p, &state, cols) {
+                            let width = measure_text_width(&line);
+                            assert!(width <= cols, "{width} of {cols} columns: {line:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn card_shows_every_action_at_80_columns() {
+        let target = browser::Target {
+            key: None,
+            label: "Google Chrome (default browser)".to_string(),
+            custom: false,
+        };
+        let p = Palette {
+            styled: false,
+            truecolor: false,
+        };
+        let state = CardState {
+            url: "https://github.com/login/device",
+            code: Some("ABCD-1234"),
+            code_in_url: false,
+            target: Some(&target),
+            can_switch_browser: true,
+            input: false,
+            url_expanded: false,
+            link_copied: false,
+            code_copied: false,
+        };
+        let card = render_card_lines(p, &state, 80).join("\n");
+        for part in [
+            "https://github.com/login/device ",
+            "[y] Copy link",
+            "[c] Copy code",
+            "[b] Switch",
+            "[o] Open & copy code\n",
+        ] {
+            assert!(card.contains(part), "no {part:?} in:\n{card}");
+        }
+    }
+
+    #[test]
+    fn fit_keeps_one_row_and_closes_styles() {
+        assert_eq!(fit("short", 10), "short");
+        assert_eq!(fit("two\nlines", 20), "two lines");
+        assert_eq!(fit("\x1b[1mabcdef\x1b[0m", 4), "\x1b[1mabc…\x1b[0m");
+    }
+
+    #[test]
+    fn fit_end_keeps_the_end_of_long_input() {
+        assert_eq!(fit_end("abc", 3), "abc");
+        assert_eq!(fit_end("abcdef", 4), "…def");
+        assert_eq!(fit_end("日本語", 4), "…語");
     }
 }
