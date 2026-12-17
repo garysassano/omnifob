@@ -7,6 +7,10 @@
 //! answer gets `quit=1`, so git stops rather than letting another helper act
 //! as someone else; the reason goes to stderr, which git shows. Nothing is
 //! prompted: git owns the terminal.
+//!
+//! The username git sends decides. Without one, the GitHub profile that
+//! `fob exec` or `fob use` named does, as for gh, and then the only account
+//! signed in.
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Read, Write};
@@ -160,15 +164,17 @@ pub(crate) async fn answer(
     request: &Request,
     agent: bool,
 ) -> anyhow::Result<Reply> {
-    let (reply, _) = answer_with_warnings(config, request, agent).await?;
+    let (reply, _) = answer_with_warnings(config, request, None, agent).await?;
     Ok(reply)
 }
 
 /// Like [`answer`], also returning any GitHub integrations skipped because
-/// their stored sign-in could not be read.
+/// their stored sign-in could not be read. `active` is the profile
+/// `fob exec` or `fob use` named.
 async fn answer_with_warnings(
     config: &Config,
     request: &Request,
+    active: Option<&str>,
     agent: bool,
 ) -> anyhow::Result<(Reply, Vec<UnreadableSignIn>)> {
     let (Some(protocol), Some(host)) = (request.protocol.as_deref(), request.host.as_deref())
@@ -180,11 +186,14 @@ async fn answer_with_warnings(
     }
     // Fail closed with `quit=1` on keychain/vault errors for github.com
     // requests so git never silently falls through to another helper.
-    let (choice, unreadable) =
-        match github::choose_for_git_with_warnings(config, request.username.as_deref()) {
-            Ok(pair) => pair,
-            Err(e) => return Ok((Reply::Refuse(format!("{e:#}")), Vec::new())),
-        };
+    let username = request
+        .username
+        .as_deref()
+        .or_else(|| active.and_then(|id| login_of(config, id)));
+    let (choice, unreadable) = match github::choose_for_git_with_warnings(config, username) {
+        Ok(pair) => pair,
+        Err(e) => return Ok((Reply::Refuse(format!("{e:#}")), Vec::new())),
+    };
     let (integration, login) = match choice {
         GitChoice::NotOurs => {
             if agent && config.agent.restricts() {
@@ -233,6 +242,16 @@ async fn answer_with_warnings(
     Ok((reply, unreadable))
 }
 
+/// The login of the GitHub profile `id`, if it is one of `config`'s.
+fn login_of<'a>(config: &'a Config, id: &str) -> Option<&'a str> {
+    config.integrations.iter().find_map(|(name, integration)| {
+        let Integration::GitHub(c) = integration else {
+            return None;
+        };
+        (github::profile_id(name, &c.username) == id).then_some(c.username.as_str())
+    })
+}
+
 impl App {
     /// `fob git-credential <operation>`: only `get` answers; `store` and
     /// `erase` are read and ignored, since tokens come only from `fob login`
@@ -242,8 +261,14 @@ impl App {
         if operation != "get" {
             return Ok(ExitCode::SUCCESS);
         }
-        let (reply, unreadable) =
-            answer_with_warnings(&self.config, &request, crate::agent::active()).await?;
+        let active = std::env::var("OMNIFOB_PROFILE").ok();
+        let (reply, unreadable) = answer_with_warnings(
+            &self.config,
+            &request,
+            active.as_deref(),
+            crate::agent::active(),
+        )
+        .await?;
         for u in &unreadable {
             eprintln!(
                 "fob: warning: skipping '{}': could not read its sign-in ({}); unlock the keychain or run `fob login {}`",

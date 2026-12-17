@@ -3,12 +3,11 @@
 //!
 //! The account comes from, in order: a GitHub profile `fob exec` or
 //! `fob use` named; the owner of a repository or account the command names
-//! (`-R`, `GH_REPO`, `--resource`, a github.com URL, `--owner`, `--org`,
-//! `gh repo clone|create|list|...`, `gh api (repos|orgs|users)/owner/...`),
-//! matched against each account's login and organisations; the current
-//! repository, through the username git's `includeIf` sets for it, as git
-//! itself chooses. Anything else is refused with what to do, rather than
-//! guessing an account.
+//! ([`target`]), matched against each account's login and organisations; the
+//! current repository, through the username git's `includeIf` sets for it, as
+//! git itself chooses. Anything else is refused with what to do, rather than
+//! guessing an account. So is an account that is named but signed out: the
+//! choice is made before any token is fetched, and never falls to another one.
 //!
 //! gh never signs in or prints a token here: `gh auth` passes only for
 //! `status` and help, without `--show-token`, and aliases are expanded
@@ -24,6 +23,10 @@ use anyhow::{Context, bail};
 use omnifob_core::process::{self, Limits};
 use omnifob_core::providers::github::{self, GitChoice, UnreadableSignIn};
 use omnifob_core::{Code, Coded, Integration, Profile, Target};
+
+mod target;
+
+use target::{TargetHost, resolve_target};
 
 use crate::App;
 
@@ -134,70 +137,78 @@ fn split_shell_words(input: &str) -> Vec<String> {
     words
 }
 
-/// Substitutes gh alias placeholders (`$1`..`$9`) inside `words` using
-/// `extra`, returning the expanded words and the count of extra args consumed.
-fn substitute_alias_placeholders(words: Vec<String>, extra: &[String]) -> (Vec<String>, usize) {
-    let mut max_used = 0usize;
-    let replaced = words
-        .into_iter()
-        .map(|word| {
-            let mut out = String::with_capacity(word.len());
-            let mut chars = word.chars().peekable();
-            while let Some(c) = chars.next() {
-                if c == '$'
-                    && let Some(&d) = chars.peek()
-                    && ('1'..='9').contains(&d)
-                {
-                    chars.next();
-                    let idx = (d as usize) - ('1' as usize);
-                    max_used = max_used.max(idx + 1);
-                    if let Some(val) = extra.get(idx) {
-                        out.push_str(val);
-                    }
-                } else {
-                    out.push(c);
-                }
-            }
-            out
-        })
-        .collect();
-    (replaced, max_used.min(extra.len()))
+/// An alias's `expansion` with `extra` in the place of `$1` and so on, and
+/// what is left of it after that, in words. As in gh, the arguments go in
+/// before the text is split, and one without a place is dropped while the
+/// text has places left.
+fn fill_alias(expansion: &str, extra: &[String]) -> Vec<String> {
+    let mut text = expansion.to_string();
+    let mut after = Vec::new();
+    for (i, arg) in extra.iter().enumerate() {
+        if text.contains('$') {
+            text = text.replace(&format!("${}", i + 1), arg);
+        } else {
+            after.push(arg.clone());
+        }
+    }
+    let mut words = split_shell_words(&text);
+    words.extend(after);
+    words
 }
 
-/// `args` with an ordinary gh alias in the command's place replaced by its
-/// expansion; `expansion` looks an alias up. Shell aliases (`!...`) run
-/// commands no first word can police, and are left as they are.
-pub(crate) fn expand_alias(
+/// How many aliases may stand for one another before fob gives up; gh itself
+/// has no limit.
+const MAX_ALIASES: usize = 10;
+
+/// The longest name an alias can have, in words: gh lets one sit under a
+/// command, as in `gh alias set 'issue mine' ...`.
+const MAX_ALIAS_WORDS: usize = 4;
+
+/// `args` with a gh alias in the command's place replaced by what it runs;
+/// `expansion` looks one up. gh runs the result as a command line of its own,
+/// so an alias may stand for another. Shell aliases (`!...`) run commands no
+/// first word can police, and are left as they are.
+pub(crate) fn expand_aliases(
     args: &[String],
-    expansion: impl FnOnce(&str) -> Option<String>,
-) -> Vec<String> {
-    let Some(at) = command_index(args) else {
-        return args.to_vec();
-    };
-    // gh never lets an alias shadow a built-in command.
+    expansion: impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<Vec<String>> {
+    let mut args = args.to_vec();
+    for _ in 0..MAX_ALIASES {
+        match expand_alias(&args, &expansion) {
+            Some(expanded) => args = expanded,
+            None => return Ok(args),
+        }
+    }
+    bail!("gh's aliases stand for one another without end; see `gh alias list`")
+}
+
+fn expand_alias(
+    args: &[String],
+    expansion: impl Fn(&str) -> Option<String>,
+) -> Option<Vec<String>> {
+    let at = command_index(args)?;
+    // gh never lets an alias shadow a built-in command, and nothing but two
+    // of gh's own subcommands passes `check_auth`.
     if args[at] == "auth" {
-        return args.to_vec();
+        return None;
     }
-    let Some(expanded) = expansion(&args[at]) else {
-        return args.to_vec();
-    };
+    let (end, expanded) = (at + 1..=args.len().min(at + MAX_ALIAS_WORDS))
+        .take_while(|end| !args[end - 1].starts_with('-'))
+        .find_map(|end| Some((end, expansion(&args[at..end].join(" "))?)))?;
     if expanded.trim_start().starts_with('!') {
-        return args.to_vec();
+        return None;
     }
-    let words = split_shell_words(&expanded);
-    if words.is_empty() || words[0].starts_with('!') {
-        return args.to_vec();
+    let words = fill_alias(&expanded, &args[end..]);
+    // An alias that starts with its own name shadows a command: gh ignores it.
+    if words.is_empty() || words.starts_with(&args[at..end]) {
+        return None;
     }
-    let extra = &args[at + 1..];
-    let (words, consumed) = substitute_alias_placeholders(words, extra);
-    let mut out = args[..at].to_vec();
-    out.extend(words);
-    out.extend_from_slice(&extra[consumed..]);
-    out
+    Some(words)
 }
 
 /// Whether `args` is a local command (`gh`, `--version`, `--help`, `help`,
-/// `version`, `completion`, or `<cmd> --help`) that never talks to GitHub.
+/// `version`, `completion`, `alias`, `config`, or `<cmd> --help`), which gh
+/// runs without a sign-in.
 pub(crate) fn is_local_command(args: &[String]) -> bool {
     if args
         .iter()
@@ -210,7 +221,8 @@ pub(crate) fn is_local_command(args: &[String]) -> bool {
         return true;
     };
     match args[at].as_str() {
-        "help" | "version" | "completion" => true,
+        "accessibility" | "a11y" | "alias" | "completion" | "config" | "help" | "licenses"
+        | "version" => true,
         "auth" => matches!(
             args.get(at + 1).map(String::as_str),
             Some("help" | "--help" | "-h")
@@ -280,550 +292,24 @@ pub(crate) fn check_auth(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether `host` is github.com (ignoring case, optional `www.` and `:port`).
-fn is_github_dot_com(host: &str) -> bool {
-    let host = host.split(':').next().unwrap_or(host);
-    host.eq_ignore_ascii_case("github.com") || host.eq_ignore_ascii_case("www.github.com")
-}
-
-/// Parses a standalone URL (`https://...`, `http://...`, `ssh://...`,
-/// `git://...`) or SCP-style SSH repository (`git@host:owner/repo.git`) into
-/// `(host, owner)`. Prose containing `://` is rejected.
-fn parse_url_spec(spec: &str) -> Option<(String, Option<String>)> {
-    let lower = spec.to_ascii_lowercase();
-    for scheme in ["https://", "http://", "ssh://", "git://"] {
-        if lower.starts_with(scheme) {
-            let rest = &spec[scheme.len()..];
-            let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
-            let host_port = authority.rsplit('@').next().unwrap_or(authority);
-            let host = host_port.split(':').next().unwrap_or(host_port);
-            if host.is_empty() || host.chars().any(char::is_whitespace) {
-                return None;
-            }
-            if host.eq_ignore_ascii_case("api.github.com") {
-                let mut parts = path.trim_start_matches('/').split('/');
-                let owner = match (parts.next(), parts.next()) {
-                    (Some("repos" | "orgs" | "users"), Some(owner)) => {
-                        let owner = owner.split(['?', '#']).next().unwrap_or_default();
-                        omnifob_core::config::check_login(owner)
-                            .ok()
-                            .map(|()| owner.to_string())
-                    }
-                    _ => None,
-                };
-                return Some(("github.com".to_string(), owner));
-            }
-            let owner = path
-                .split('/')
-                .next()
-                .unwrap_or_default()
-                .split(['?', '#'])
-                .next()
-                .unwrap_or_default();
-            let owner = omnifob_core::config::check_login(owner)
-                .ok()
-                .map(|()| owner.to_string());
-            return Some((host.to_string(), owner));
-        }
-    }
-    // SCP-style SSH URL: `git@github.com:owner/repo.git`
-    if let Some((user_host, path)) = spec.split_once(':')
-        && user_host.contains('@')
-        && !user_host.contains('/')
-        && !user_host.chars().any(char::is_whitespace)
-        && path.contains('/')
-    {
-        let host = user_host.rsplit('@').next().unwrap_or_default();
-        if host.is_empty() {
-            return None;
-        }
-        let owner = path
-            .trim_start_matches('/')
-            .split('/')
-            .next()
-            .unwrap_or_default();
-        let owner = omnifob_core::config::check_login(owner)
-            .ok()
-            .map(|()| owner.to_string());
-        return Some((host.to_string(), owner));
-    }
-    None
-}
-
-/// Parses a repository argument (`OWNER/REPO`, `HOST/OWNER/REPO`, URL, or SCP
-/// SSH spec) into `(explicit_host, owner)`.
-fn parse_repo_spec(spec: &str) -> Option<(Option<String>, Option<String>)> {
-    if let Some((host, owner)) = parse_url_spec(spec) {
-        return Some((Some(host), owner));
-    }
-    let parts: Vec<&str> = spec.split('/').collect();
-    match parts.as_slice() {
-        [owner, repo] if !repo.is_empty() => {
-            omnifob_core::config::check_login(owner).ok()?;
-            Some((None, Some((*owner).to_string())))
-        }
-        [host, owner, repo] if !host.is_empty() && !repo.is_empty() => {
-            let owner = omnifob_core::config::check_login(owner)
-                .ok()
-                .map(|()| (*owner).to_string());
-            Some((Some((*host).to_string()), owner))
-        }
-        _ => None,
-    }
-}
-
-/// Which GitHub host and (for github.com) repository or account owners a `gh`
-/// command targets.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum TargetHost {
-    /// A github.com command naming one or more owners or organisations.
-    GitHubOwners(Vec<String>),
-    /// A github.com command naming no owner.
-    GitHub,
-    /// A non-github.com GitHub Enterprise host.
-    Enterprise(String),
-}
-
-/// Long flags across `gh` subcommands that consume the following argument when
-/// written without `=`.
-fn takes_value_long(flag: &str) -> bool {
-    matches!(
-        flag,
-        "--repo"
-            | "--hostname"
-            | "--jq"
-            | "--template"
-            | "--json"
-            | "--method"
-            | "--header"
-            | "--field"
-            | "--raw-field"
-            | "--input"
-            | "--cache"
-            | "--preview"
-            | "--body"
-            | "--body-file"
-            | "--title"
-            | "--base"
-            | "--head"
-            | "--label"
-            | "--assignee"
-            | "--reviewer"
-            | "--milestone"
-            | "--project"
-            | "--state"
-            | "--limit"
-            | "--author"
-            | "--search"
-            | "--app"
-            | "--org"
-            | "--owner"
-            | "--visibility"
-            | "--description"
-            | "--homepage"
-            | "--license"
-            | "--gitignore"
-            | "--source"
-            | "--team"
-            | "--remote"
-            | "--remote-name"
-            | "--branch"
-            | "--workflow"
-            | "--event"
-            | "--status"
-            | "--commit"
-            | "--user"
-            | "--comment"
-            | "--reason"
-            | "--format"
-            | "--output"
-            | "--dir"
-            | "--pattern"
-            | "--target"
-            | "--notes"
-            | "--notes-file"
-            | "--discussion-category"
-            | "--tag"
-            | "--file"
-            | "--filename"
-            | "--desc"
-            | "--env"
-            | "--type"
-            | "--sort"
-            | "--order"
-            | "--match"
-            | "--language"
-            | "--topic"
-            | "--updated"
-            | "--created"
-            | "--merged"
-            | "--closed"
-            | "--add-label"
-            | "--remove-label"
-            | "--add-assignee"
-            | "--remove-assignee"
-            | "--add-reviewer"
-            | "--remove-reviewer"
-            | "--add-project"
-            | "--remove-project"
-            | "--merge-method"
-            | "--resource"
-            | "--url"
-            | "--count"
-            | "--subscription"
-            | "--timeout"
-            | "--fork-name"
-            | "--ref"
-    )
-}
-
-/// Short flags that consume the following argument when written standalone
-/// (never overlapping with bool flags like `-w`, `-i`, `-d`, `-s`, `-p`, `-c`).
-fn takes_value_short(flag: &str, is_auth: bool) -> bool {
-    if is_auth && flag == "-h" {
-        return true;
-    }
-    matches!(
-        flag,
-        "-R" | "-X"
-            | "-H"
-            | "-f"
-            | "-F"
-            | "-q"
-            | "-t"
-            | "-b"
-            | "-B"
-            | "-L"
-            | "-A"
-            | "-S"
-            | "-m"
-            | "-l"
-            | "-r"
-    )
-}
-
-/// Normalises raw `--owner` / `--org` / `-o` flag values into distinct valid
-/// GitHub logins (case-insensitively, preserving first-seen order).
-///
-/// `--owner` accepts comma-separated lists (as in `gh search`), so `split_commas`
-/// splits on `,`. If any value is `@me`, returns empty so the current
-/// directory's account is not overridden.
-fn parse_owner_flags(flags: &[(&str, bool)]) -> Vec<String> {
-    let mut owners: Vec<String> = Vec::new();
-    for &(raw, split_commas) in flags {
-        let items: Vec<&str> = if split_commas {
-            raw.split(',').collect()
-        } else {
-            vec![raw]
-        };
-        for item in items {
-            let item = item.trim();
-            if item.is_empty() {
-                continue;
-            }
-            if item.eq_ignore_ascii_case("@me") {
-                return Vec::new();
-            }
-            if omnifob_core::config::check_login(item).is_ok()
-                && !owners.iter().any(|o| o.eq_ignore_ascii_case(item))
-            {
-                owners.push(item.to_string());
-            }
-        }
-    }
-    owners
-}
-
-/// Resolves which host and (for github.com) owners a `gh` command targets,
-/// inspecting `-R`/`--repo`, `--hostname`, `GH_REPO`, `GH_HOST`, `--resource`,
-/// `--owner`/`--org` (and `-o` on commands where it means org or owner),
-/// standalone URL arguments, `gh repo <subcmd>`, and `gh api` paths.
-pub(crate) fn resolve_target(
-    args: &[String],
-    gh_repo: Option<&str>,
-    gh_host: Option<&str>,
-) -> TargetHost {
-    let default_enterprise = gh_host
-        .map(str::trim)
-        .filter(|h| !h.is_empty() && !is_github_dot_com(h))
-        .map(str::to_string);
-    let cmd = command_index(args).map(|i| args[i].as_str());
-    let is_auth = cmd == Some("auth");
-    let short_o_is_org = matches!(
-        cmd,
-        Some("codespace" | "attestation" | "ruleset" | "rs" | "secret" | "status" | "variable")
-    );
-    let mut repo_flag: Option<&str> = None;
-    let mut host_flag: Option<&str> = None;
-    let mut resource_flag: Option<&str> = None;
-    let mut owner_flags: Vec<(&str, bool)> = Vec::new();
-    let mut positional: Vec<&str> = Vec::new();
-    let mut i = 0;
-    let mut after_double_dash = false;
-    while i < args.len() {
-        let arg = args[i].as_str();
-        if after_double_dash {
-            positional.push(arg);
-            i += 1;
-            continue;
-        }
-        if arg == "--" {
-            after_double_dash = true;
-            i += 1;
-            continue;
-        }
-        if arg == "-R" || arg == "--repo" {
-            if let Some(v) = args.get(i + 1) {
-                repo_flag = Some(v.as_str());
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(v) = arg
-            .strip_prefix("--repo=")
-            .or_else(|| arg.strip_prefix("-R").filter(|v| !v.is_empty()))
-        {
-            repo_flag = Some(v);
-            i += 1;
-            continue;
-        }
-        if arg == "--hostname" || (is_auth && arg == "-h") {
-            if let Some(v) = args.get(i + 1) {
-                host_flag = Some(v.as_str());
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--hostname=").or_else(|| {
-            if is_auth {
-                arg.strip_prefix("-h").filter(|v| !v.is_empty())
-            } else {
-                None
-            }
-        }) {
-            host_flag = Some(v);
-            i += 1;
-            continue;
-        }
-        if arg == "--resource" {
-            if let Some(v) = args.get(i + 1) {
-                resource_flag = Some(v.as_str());
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--resource=") {
-            resource_flag = Some(v);
-            i += 1;
-            continue;
-        }
-        if arg == "--owner" || arg == "--org" {
-            if let Some(v) = args.get(i + 1) {
-                owner_flags.push((v.as_str(), arg == "--owner"));
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--owner=") {
-            owner_flags.push((v, true));
-            i += 1;
-            continue;
-        }
-        if let Some(v) = arg.strip_prefix("--org=") {
-            owner_flags.push((v, false));
-            i += 1;
-            continue;
-        }
-        if short_o_is_org && arg == "-o" {
-            if let Some(v) = args.get(i + 1) {
-                owner_flags.push((v.as_str(), false));
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if short_o_is_org && let Some(v) = arg.strip_prefix("-o").filter(|v| !v.is_empty()) {
-            owner_flags.push((v.strip_prefix('=').unwrap_or(v), false));
-            i += 1;
-            continue;
-        }
-        if arg.starts_with("--") {
-            if !arg.contains('=') && takes_value_long(arg) {
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if arg.starts_with('-') && arg.len() > 1 {
-            if takes_value_short(arg, is_auth) {
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        positional.push(arg);
-        i += 1;
-    }
-
-    if let Some(host) = host_flag.filter(|h| !h.is_empty())
-        && !is_github_dot_com(host)
-    {
-        return TargetHost::Enterprise(host.to_string());
-    }
-
-    let flag_owners = parse_owner_flags(&owner_flags);
-
-    // Explicit `-R`/`--repo` takes precedence over `GH_REPO` (even when it
-    // targets a non-github.com host). When `--repo` carries only a repository
-    // name without an owner (as in `gh project link --owner OWNER --repo REPO`),
-    // fall through to `--owner` rather than ignoring it.
-    if let Some(spec) = repo_flag {
-        if let Some((explicit_host, owner)) = parse_repo_spec(spec) {
-            if let Some(host) = explicit_host {
-                if !is_github_dot_com(&host) {
-                    return TargetHost::Enterprise(host);
-                }
-                return owner.map_or(TargetHost::GitHub, |o| TargetHost::GitHubOwners(vec![o]));
-            }
-            if let Some(host) = default_enterprise {
-                return TargetHost::Enterprise(host);
-            }
-            return owner.map_or(TargetHost::GitHub, |o| TargetHost::GitHubOwners(vec![o]));
-        }
-        if let Some(host) = default_enterprise {
-            return TargetHost::Enterprise(host);
-        }
-        if !flag_owners.is_empty() {
-            return TargetHost::GitHubOwners(flag_owners);
-        }
-        return TargetHost::GitHub;
-    }
-
-    if let Some(spec) = gh_repo
-        && let Some((explicit_host, owner)) = parse_repo_spec(spec)
-    {
-        if let Some(host) = explicit_host {
-            if !is_github_dot_com(&host) {
-                return TargetHost::Enterprise(host);
-            }
-            return owner.map_or(TargetHost::GitHub, |o| TargetHost::GitHubOwners(vec![o]));
-        }
-        if let Some(host) = default_enterprise {
-            return TargetHost::Enterprise(host);
-        }
-        return owner.map_or(TargetHost::GitHub, |o| TargetHost::GitHubOwners(vec![o]));
-    }
-
-    // Explicit `--resource` URL (e.g., `gh event listen --resource <url>`).
-    if let Some(spec) = resource_flag
-        && let Some((host, owner)) = parse_url_spec(spec)
-    {
-        if !is_github_dot_com(&host) {
-            return TargetHost::Enterprise(host);
-        }
-        if let Some(owner) = owner {
-            return TargetHost::GitHubOwners(vec![owner]);
-        }
-    }
-
-    // Standalone URLs or SCP SSH URLs in positional arguments. When an
-    // explicit `--org`/`--owner` is also passed (e.g., `gh repo fork <url>
-    // --org my-org`), prefer the destination org/owner on github.com.
-    for arg in &positional {
-        if let Some((host, owner)) = parse_url_spec(arg) {
-            if !is_github_dot_com(&host) {
-                return TargetHost::Enterprise(host);
-            }
-            if !flag_owners.is_empty() {
-                return TargetHost::GitHubOwners(flag_owners);
-            }
-            if let Some(owner) = owner {
-                return TargetHost::GitHubOwners(vec![owner]);
-            }
-        }
-    }
-
-    if let Some(host) = default_enterprise {
-        return TargetHost::Enterprise(host);
-    }
-
-    if !flag_owners.is_empty() {
-        return TargetHost::GitHubOwners(flag_owners);
-    }
-
-    match positional.as_slice() {
-        [
-            "repo",
-            "create" | "new" | "clone" | "view" | "fork" | "edit" | "delete" | "archive"
-            | "unarchive" | "sync",
-            repo,
-            ..,
-        ] => match parse_repo_spec(repo) {
-            Some((Some(host), _)) if !is_github_dot_com(&host) => TargetHost::Enterprise(host),
-            Some((_, Some(owner))) => TargetHost::GitHubOwners(vec![owner]),
-            _ => TargetHost::GitHub,
-        },
-        ["repo", "list" | "ls", owner, ..] => {
-            if omnifob_core::config::check_login(owner).is_ok() {
-                TargetHost::GitHubOwners(vec![(*owner).to_string()])
-            } else {
-                TargetHost::GitHub
-            }
-        }
-        ["api", path, ..] => {
-            let path = path.trim_start_matches('/');
-            let mut parts = path.split('/');
-            match (parts.next(), parts.next()) {
-                (Some("repos" | "orgs" | "users"), Some(owner)) => {
-                    let owner = owner.split(['?', '#']).next().unwrap_or_default();
-                    if omnifob_core::config::check_login(owner).is_ok() {
-                        TargetHost::GitHubOwners(vec![owner.to_string()])
-                    } else {
-                        TargetHost::GitHub
-                    }
-                }
-                _ => TargetHost::GitHub,
-            }
-        }
-        _ => TargetHost::GitHub,
-    }
-}
-
-/// The single owner a gh command names on github.com, if it names exactly one.
-#[cfg(test)]
-pub(crate) fn named_owner(args: &[String], gh_repo: Option<&str>) -> Option<String> {
-    match resolve_target(args, gh_repo, None) {
-        TargetHost::GitHubOwners(mut owners) if owners.len() == 1 => owners.pop(),
-        TargetHost::GitHubOwners(_) | TargetHost::GitHub | TargetHost::Enterprise(_) => None,
-    }
-}
-
-/// All owners a gh command names on github.com.
-#[cfg(test)]
-pub(crate) fn named_owners(args: &[String], gh_repo: Option<&str>) -> Vec<String> {
-    match resolve_target(args, gh_repo, None) {
-        TargetHost::GitHubOwners(owners) => owners,
-        TargetHost::GitHub | TargetHost::Enterprise(_) => Vec::new(),
-    }
-}
-
-/// A signed-in GitHub account as the sync recorded it.
+/// A GitHub account in the config, with the organisations the last sync
+/// recorded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Account {
     pub(crate) profile: String,
+    pub(crate) integration: String,
     pub(crate) login: String,
     pub(crate) orgs: Vec<String>,
+    pub(crate) sign_in: SignIn,
+}
+
+/// Whether an account can be used, without reading its token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SignIn {
+    Ready,
+    SignedOut,
+    /// Its stored sign-in could not be read, and why.
+    Unreadable(String),
 }
 
 impl Account {
@@ -831,6 +317,34 @@ impl Account {
         self.login.eq_ignore_ascii_case(owner)
             || self.orgs.iter().any(|o| o.eq_ignore_ascii_case(owner))
     }
+
+    /// The profile to run gh as, or why this account cannot be used.
+    /// `because` says why it is this one.
+    fn chosen(&self, because: &str) -> anyhow::Result<String> {
+        let name = &self.integration;
+        let why = match &self.sign_in {
+            SignIn::Ready => return Ok(self.profile.clone()),
+            SignIn::SignedOut => {
+                format!(
+                    "'{name}' is signed out, and is the account for {because}; run `fob login {name}`"
+                )
+            }
+            SignIn::Unreadable(error) => {
+                format!("{} (the account for {because})", unreadable(name, error))
+            }
+        };
+        Err(Coded::new(Code::LoginRequired, why)
+            .with("integration", name.as_str())
+            .with("run", format!("fob login {name}"))
+            .into())
+    }
+}
+
+/// What is wrong with a sign-in that cannot be read, and what to do.
+fn unreadable(integration: &str, error: &str) -> String {
+    format!(
+        "could not read the sign-in of '{integration}': {error}; unlock the keychain or run `fob login {integration}`"
+    )
 }
 
 /// Which account the current repository uses, as git would choose it.
@@ -842,93 +356,54 @@ pub(crate) enum Here {
     None(String),
 }
 
-/// A cached GitHub account whose stored sign-in could not be loaded.
-#[derive(Debug, Clone)]
-pub(crate) struct FailedAccount {
-    pub(crate) account: Account,
-    pub(crate) integration: String,
-    pub(crate) error: String,
-}
-
 /// Picks the account for a gh command: the explicit profile, else the one
 /// account that owns or belongs to any named owner in `owners`, else the
 /// current repository's. Several accounts matching `owners` are narrowed to
 /// the current repository's.
 ///
-/// Accounts whose sign-in failed to load are skipped when another account
-/// handles the command, and fail with cause and fix only when the failed
-/// account is the one named or matched.
+/// A sign-in that cannot be read still counts as a match, so a locked
+/// keychain never changes which account is used. One that is signed out
+/// counts when no other matches: it was named, and nothing else is.
 pub(crate) fn pick(
     accounts: &[Account],
-    failed: &[FailedAccount],
     explicit: Option<&str>,
     owners: &[String],
     here: impl FnOnce() -> Here,
 ) -> anyhow::Result<String> {
-    if let Some(id) = explicit {
-        if accounts.iter().any(|a| a.profile == id) {
-            return Ok(id.to_string());
-        }
-        if let Some(bad) = failed.iter().find(|f| f.account.profile == id) {
-            bail!(
-                "could not read the sign-in of '{}': {}; unlock the keychain or run `fob login {}`",
-                bad.integration,
-                bad.error,
-                bad.integration
-            );
-        }
+    if let Some(account) = explicit.and_then(|id| accounts.iter().find(|a| a.profile == id)) {
+        return account.chosen("this shell or `fob exec`");
     }
-    let owning: Vec<&Account> = if owners.is_empty() {
-        Vec::new()
+    let (signed_out, matching): (Vec<&Account>, Vec<&Account>) = accounts
+        .iter()
+        .filter(|a| owners.iter().any(|o| a.owns(o)))
+        .partition(|a| a.sign_in == SignIn::SignedOut);
+    let matching = if matching.is_empty() {
+        signed_out
     } else {
-        accounts
-            .iter()
-            .filter(|a| owners.iter().any(|o| a.owns(o)))
-            .collect()
+        matching
     };
-    if let [one] = owning.as_slice() {
-        return Ok(one.profile.clone());
+    let named = owners.join(", ");
+    if let [one] = matching.as_slice() {
+        return one.chosen(&named);
     }
-    if owning.is_empty() && !owners.is_empty() {
-        let failed_owning: Vec<&FailedAccount> = failed
-            .iter()
-            .filter(|f| owners.iter().any(|o| f.account.owns(o)))
-            .collect();
-        if !failed_owning.is_empty() {
-            let details: Vec<String> = failed_owning
-                .iter()
-                .map(|f| {
-                    let matched = owners
-                        .iter()
-                        .find(|o| f.account.owns(o))
-                        .map(String::as_str)
-                        .unwrap_or_default();
-                    format!(
-                        "could not read the sign-in of '{}' (for {matched}): {}; unlock the keychain or run `fob login {}`",
-                        f.integration, f.error, f.integration
-                    )
-                })
-                .collect();
-            bail!("{}", details.join("; "));
+    match here() {
+        Here::Account(id) if matching.is_empty() || matching.iter().any(|a| a.profile == id) => {
+            Ok(id)
         }
-    }
-    let here = here();
-    if !owning.is_empty() {
-        if let Here::Account(id) = &here
-            && owning.iter().any(|a| &a.profile == id)
-        {
-            return Ok(id.clone());
+        Here::None(why) if matching.is_empty() => bail!("{why}"),
+        _ => {
+            let ids: Vec<&str> = matching.iter().map(|a| a.profile.as_str()).collect();
+            let mut message = format!(
+                "several of your GitHub accounts belong to {named}: {}; run gh in a repository of the one to use, or name it with `fob exec <profile> -- gh ...`",
+                ids.join(", ")
+            );
+            for account in &matching {
+                if let SignIn::Unreadable(error) = &account.sign_in {
+                    message = format!("{message}; {}", unreadable(&account.integration, error));
+                }
+            }
+            Err(Coded::new(Code::ProfileAmbiguous, message).into())
         }
-        let ids: Vec<&str> = owning.iter().map(|a| a.profile.as_str()).collect();
-        bail!(
-            "several of your GitHub accounts belong to {}: {}; run gh in a repository of the one to use, or name it with `fob exec <profile> -- gh ...`",
-            owners.join(", "),
-            ids.join(", ")
-        );
-    }
-    match here {
-        Here::Account(id) => Ok(id),
-        Here::None(why) => bail!("{why}"),
     }
 }
 
@@ -1215,30 +690,32 @@ pub(crate) fn shim(tool: &str, dir: Option<&Path>, force: bool) -> anyhow::Resul
 }
 
 impl App {
-    /// The signed-in GitHub accounts, from the last sync, and any whose
-    /// stored sign-in could not be read.
-    fn github_accounts(&self) -> (Vec<Account>, Vec<FailedAccount>) {
-        let mut accounts = Vec::new();
-        let mut failed = Vec::new();
-        for profile in self.cache.all() {
-            if let Target::GitHub { login, orgs } = &profile.target {
-                let account = Account {
-                    profile: profile.id.clone(),
-                    login: login.clone(),
-                    orgs: orgs.clone(),
-                };
-                match github::is_signed_in(&profile.integration) {
-                    Ok(true) => accounts.push(account),
-                    Ok(false) => {}
-                    Err(e) => failed.push(FailedAccount {
-                        account,
-                        integration: profile.integration.clone(),
-                        error: format!("{e:#}"),
-                    }),
-                }
-            }
-        }
-        (accounts, failed)
+    /// The GitHub accounts in the config, signed in or not. One that has not
+    /// been synced since it was added is known by its login alone.
+    fn github_accounts(&self) -> Vec<Account> {
+        let github = |(name, integration): (&String, &Integration)| {
+            let Integration::GitHub(c) = integration else {
+                return None;
+            };
+            let profile = github::profile_id(name, &c.username);
+            let orgs = self.cache.all().find(|p| p.id == profile);
+            let orgs = match orgs.map(|p| &p.target) {
+                Some(Target::GitHub { orgs, .. }) => orgs.clone(),
+                _ => Vec::new(),
+            };
+            Some(Account {
+                profile,
+                integration: name.clone(),
+                login: c.username.clone(),
+                orgs,
+                sign_in: match github::is_signed_in(name) {
+                    Ok(true) => SignIn::Ready,
+                    Ok(false) => SignIn::SignedOut,
+                    Err(e) => SignIn::Unreadable(format!("{e:#}")),
+                },
+            })
+        };
+        self.config.integrations.iter().filter_map(github).collect()
     }
 
     /// The account gh uses here, as git chooses it for `git push`: the one
@@ -1294,7 +771,7 @@ impl App {
         }
         let next_depth = (depth + 1).to_string();
         let gh = real_gh()?;
-        let checked = expand_alias(args, |name| alias_expansion(&gh, name));
+        let checked = expand_aliases(args, |name| alias_expansion(&gh, name))?;
         check_auth(&checked)?;
         if is_local_command(&checked) {
             let mut cmd = Command::new(&gh);
@@ -1333,21 +810,20 @@ impl App {
                 "fob: ignoring GH_TOKEN/GITHUB_TOKEN from the environment; gh gets the token of this repository's account"
             );
         }
-        let (accounts, failed) = self.github_accounts();
+        let accounts = self.github_accounts();
         let explicit = std::env::var("OMNIFOB_PROFILE").ok();
-        let mut skipped: Vec<UnreadableSignIn> = failed
+        let mut skipped: Vec<UnreadableSignIn> = accounts
             .iter()
-            .map(|f| UnreadableSignIn {
-                integration: f.integration.clone(),
-                error: f.error.clone(),
+            .filter_map(|a| match &a.sign_in {
+                SignIn::Unreadable(error) => Some(UnreadableSignIn {
+                    integration: a.integration.clone(),
+                    error: error.clone(),
+                }),
+                _ => None,
             })
             .collect();
-        let picked = pick(
-            &accounts,
-            &failed,
-            explicit.as_deref(),
-            &owners,
-            || match self.account_here() {
+        let picked = pick(&accounts, explicit.as_deref(), &owners, || {
+            match self.account_here() {
                 Ok((here, more)) => {
                     for u in more {
                         if !skipped.iter().any(|s| s.integration == u.integration) {
@@ -1360,8 +836,8 @@ impl App {
                     tracing::debug!("finding this repository's account: {e:#}");
                     Here::None(format!("{e:#}"))
                 }
-            },
-        )?;
+            }
+        })?;
         for u in &skipped {
             eprintln!(
                 "fob: warning: skipping '{}': could not read its sign-in ({}); unlock the keychain or run `fob login {}`",
@@ -1500,6 +976,8 @@ mod tests {
             "auth help",
             "auth --help",
             "auth -h",
+            "alias set co https://example.com",
+            "config get editor",
         ] {
             assert!(is_local_command(&args(local)), "{local}");
         }
@@ -1515,35 +993,57 @@ mod tests {
 
     #[test]
     fn aliases_are_checked_as_what_they_run() {
-        let aliases = |name: &str| match name {
-            "li" => Some("auth login".to_string()),
-            "co" => Some("pr checkout".to_string()),
-            "sh" => Some("!gh auth token".to_string()),
-            "pulls" => Some("api repos/$1/pulls --jq '.[].title'".to_string()),
-            "mine" => Some("pr list --search \"is:open author:@me\"".to_string()),
-            _ => None,
+        let aliases = |name: &str| {
+            let expansion = match name {
+                "li" => "auth login",
+                "co" => "pr checkout",
+                "sh" => "!gh auth token",
+                "pulls" => "api repos/$1/pulls --jq '.[].title'",
+                "mine" => "pr list --search \"is:open author:@me\"",
+                "in" => "pr list $1",
+                // gh runs an alias's command as its own, aliases included.
+                "log" => "li --web",
+                "repo tok" => "auth token",
+                "issue mine" => "in",
+                "loop" => "pool",
+                "pool" => "loop",
+                // Shadows a command, so gh leaves it out.
+                "pr list" => "pr list --limit 5",
+                _ => return None,
+            };
+            Some(expansion.to_string())
         };
-        let expanded = expand_alias(&args("li --web"), aliases);
-        assert_eq!(expanded, args("auth login --web"));
-        assert!(check_auth(&expanded).is_err());
+        let expanded = |text: &str| expand_aliases(&args(text), aliases).unwrap();
+        for (text, runs) in [
+            ("li --web", "auth login --web"),
+            ("log", "auth login --web"),
+            ("repo tok", "auth token"),
+            ("co 12", "pr checkout 12"),
+            ("issue mine -R acme/web", "pr list -R acme/web"),
+            // Shell aliases, commands and flags stay as they are.
+            ("sh", "sh"),
+            ("auth status", "auth status"),
+            ("repo --tok", "repo --tok"),
+            ("pr list", "pr list"),
+        ] {
+            assert_eq!(expanded(text), args(runs), "{text}");
+        }
+        for text in ["li", "log", "repo tok"] {
+            assert!(check_auth(&expanded(text)).is_err(), "{text}");
+        }
         assert_eq!(
-            expand_alias(&args("co 12"), aliases),
-            args("pr checkout 12")
+            expanded("pulls acme/web"),
+            ["api", "repos/acme/web/pulls", "--jq", ".[].title"]
         );
         assert_eq!(
-            expand_alias(&args("pulls acme/web"), aliases),
-            vec!["api", "repos/acme/web/pulls", "--jq", ".[].title"]
+            expanded("mine"),
+            ["pr", "list", "--search", "is:open author:@me"]
         );
-        assert_eq!(
-            expand_alias(&args("mine"), aliases),
-            vec!["pr", "list", "--search", "is:open author:@me"]
-        );
-        // Shell aliases and built-ins stay as they are.
-        assert_eq!(expand_alias(&args("sh"), aliases), args("sh"));
-        assert_eq!(
-            expand_alias(&args("auth status"), |_| unreachable!()),
-            args("auth status")
-        );
+        // An argument is split with the text it goes into.
+        let words = expand_aliases(&["in".into(), "-R acme/web".into()], aliases).unwrap();
+        assert_eq!(words, args("pr list -R acme/web"));
+        let error = expand_aliases(&args("loop"), aliases).unwrap_err();
+        assert!(error.to_string().contains("without end"), "{error}");
     }
 
     #[test]
@@ -1577,402 +1077,144 @@ quoted: \"pr list --search \\\"is:open\\\"\"
         assert!(!config_mentions_alias("aliases:\n  col: pr list\n", "co"));
     }
 
-    #[test]
-    fn the_repository_a_command_names_gives_the_owner() {
-        let owner = |text: &str| named_owner(&args(text), None);
-        assert_eq!(owner("pr list -R acme/web").as_deref(), Some("acme"));
-        assert_eq!(owner("pr list --repo=acme/web").as_deref(), Some("acme"));
-        assert_eq!(owner("pr list -Racme/web").as_deref(), Some("acme"));
-        assert_eq!(
-            owner("issue list --repo github.com/acme/web").as_deref(),
-            Some("acme")
-        );
-        assert_eq!(
-            owner("pr view https://github.com/Acme/web/pull/3").as_deref(),
-            Some("Acme")
-        );
-        assert_eq!(
-            owner("pr view -w https://github.com/Acme/web/pull/3").as_deref(),
-            Some("Acme")
-        );
-        assert_eq!(owner("repo clone acme/web").as_deref(), Some("acme"));
-        assert_eq!(
-            owner("repo clone git@github.com:acme/web.git").as_deref(),
-            Some("acme")
-        );
-        assert_eq!(owner("api repos/acme/web/pulls").as_deref(), Some("acme"));
-        assert_eq!(
-            owner("api -X POST repos/acme/web/issues").as_deref(),
-            Some("acme")
-        );
-        assert_eq!(
-            owner("api https://api.github.com/repos/acme/web/pulls").as_deref(),
-            Some("acme")
-        );
-        assert_eq!(owner("api /orgs/acme/teams").as_deref(), Some("acme"));
-        // Flag values and prose URLs are not mistaken for the target repository.
-        let prose_args: Vec<String> = [
-            "pr",
-            "create",
-            "--title",
-            "Fix",
-            "--body",
-            "See https://github.com/other/repo/issues/1",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        assert_eq!(named_owner(&prose_args, None), None);
-        assert_eq!(
-            owner("pr create --body https://github.com/other/repo"),
-            None
-        );
-        assert_eq!(owner("pr list -- --repo acme/web"), None);
-        // Nothing named, another host, or not a repository.
-        for none in [
-            "pr list",
-            "api user",
-            "api users",
-            "repo list",
-            "repo list -L 50",
-            "repo create my-repo --public",
-            "pr list -R ghe.example.com/acme/web",
-            "pr view 12",
-            "project list --owner @me",
-            "search repos --owner @me --owner acme",
-            "repo read-file README.md -o acme",
-            "search repos -- --owner acme",
-        ] {
-            assert_eq!(owner(none), None, "{none}");
-        }
-        assert_eq!(
-            named_owner(&args("pr list"), Some("acme/web")).as_deref(),
-            Some("acme")
-        );
-        // Explicit -R on an Enterprise host does not fall through to GH_REPO.
-        assert_eq!(
-            resolve_target(
-                &args("pr list -R ghe.example.com/acme/web"),
-                Some("personal/app"),
-                None
-            ),
-            TargetHost::Enterprise("ghe.example.com".to_string())
-        );
-        assert_eq!(
-            resolve_target(&args("auth status --hostname ghe.example.com"), None, None),
-            TargetHost::Enterprise("ghe.example.com".to_string())
-        );
-        assert_eq!(
-            resolve_target(&args("auth status -hghe.example.com"), None, None),
-            TargetHost::Enterprise("ghe.example.com".to_string())
-        );
-        assert_eq!(
-            resolve_target(&args("pr list"), None, Some("ghe.example.com")),
-            TargetHost::Enterprise("ghe.example.com".to_string())
-        );
-        assert_eq!(
-            resolve_target(&args("pr list -R acme/web"), None, Some("ghe.example.com")),
-            TargetHost::Enterprise("ghe.example.com".to_string())
-        );
-        assert_eq!(
-            resolve_target(
-                &args("pr list -R github.com/acme/web"),
-                None,
-                Some("ghe.example.com")
-            ),
-            TargetHost::GitHubOwners(vec!["acme".to_string()])
-        );
-    }
-
-    #[test]
-    fn owner_only_commands_and_resource_urls_give_the_owner() {
-        let owner = |text: &str| named_owner(&args(text), None);
-        // `gh api users/OWNER/...` and `https://api.github.com/users/OWNER/...`
-        for cmd in [
-            "api users/acme/repos",
-            "api /users/acme",
-            "api users/acme?per_page=100",
-            "api https://api.github.com/users/acme/repos",
-            "api https://api.github.com/users/acme?foo=1",
-        ] {
-            assert_eq!(owner(cmd).as_deref(), Some("acme"), "{cmd}");
-        }
-        // `gh repo list OWNER` (and `ls`) and `gh repo create OWNER/REPO` (and `new`)
-        for cmd in [
-            "repo list acme",
-            "repo ls acme --limit 100",
-            "repo list -L 50 acme",
-            "repo list --visibility public acme",
-            "repo create acme/web --public",
-            "repo new acme/web --private",
-            "repo create --template other/tpl acme/web --public",
-        ] {
-            assert_eq!(owner(cmd).as_deref(), Some("acme"), "{cmd}");
-        }
-        // `--owner` / `--org` and `-o` where it means org or owner
-        for cmd in [
-            "search repos --owner acme",
-            "search repos --owner=acme --visibility=public",
-            "search issues --owner acme bug",
-            "search prs --owner=acme",
-            "search code --owner acme foo",
-            "search commits --owner acme fix",
-            "project list --owner acme",
-            "project view 1 --owner=acme",
-            "project item-add 1 --owner acme --url https://github.com/other/repo/issues/5",
-            "project link 1 --owner acme --repo my_repo",
-            "secret list --org acme",
-            "secret set TOKEN --org=acme",
-            "secret list -o acme",
-            "secret list -oacme",
-            "variable list --org acme",
-            "variable get VAR -o acme",
-            "ruleset list --org acme",
-            "rs ls -o acme",
-            "attestation verify foo.tar.gz --owner acme",
-            "attestation download foo.tar.gz -o acme",
-            "codespace list -o acme",
-            "status -o acme",
-            "repo fork upstream/project --org acme",
-            "repo fork https://github.com/upstream/project --org acme",
-        ] {
-            assert_eq!(owner(cmd).as_deref(), Some("acme"), "{cmd}");
-        }
-        // `--resource` URLs (both space-separated and `=`)
-        for cmd in [
-            "event listen --resource https://github.com/acme/web/pull/12 --event com.github.pull_request.state.changed.v1",
-            "event listen --resource=https://github.com/acme/web/pull/12 --timeout 5m",
-            "event subscription create --resource=https://github.com/acme/web/pull/12",
-            "event listen --resource=https://api.github.com/repos/acme/web/pulls/12",
-        ] {
-            assert_eq!(owner(cmd).as_deref(), Some("acme"), "{cmd}");
-        }
-        // Multiple `--owner` values (repeated and comma-separated), deduplicated case-insensitively.
-        assert_eq!(
-            named_owner(&args("search repos --owner acme --owner ACME"), None).as_deref(),
-            Some("acme")
-        );
-        assert_eq!(
-            named_owners(&args("search repos --owner acme --owner beta"), None),
-            vec!["acme", "beta"]
-        );
-        assert_eq!(
-            named_owners(&args("search repos --owner=acme,beta"), None),
-            vec!["acme", "beta"]
-        );
-        // Non-github.com hosts still resolve as Enterprise.
-        assert_eq!(
-            resolve_target(
-                &args("repo create ghe.example.com/acme/web --public"),
-                None,
-                None
-            ),
-            TargetHost::Enterprise("ghe.example.com".to_string())
-        );
-        assert_eq!(
-            resolve_target(
-                &args("event listen --resource=https://ghe.example.com/acme/web/pull/1"),
-                None,
-                None
-            ),
-            TargetHost::Enterprise("ghe.example.com".to_string())
-        );
-        assert_eq!(
-            resolve_target(
-                &args("search repos --owner acme"),
-                None,
-                Some("ghe.example.com")
-            ),
-            TargetHost::Enterprise("ghe.example.com".to_string())
-        );
-        assert_eq!(
-            resolve_target(&args("api users/acme/repos"), None, Some("ghe.example.com")),
-            TargetHost::Enterprise("ghe.example.com".to_string())
-        );
-        assert_eq!(
-            resolve_target(
-                &args("secret list --org acme --hostname ghe.example.com"),
-                None,
-                None
-            ),
-            TargetHost::Enterprise("ghe.example.com".to_string())
-        );
-        assert_eq!(
-            resolve_target(
-                &args("event listen --resource=https://github.com/acme/web/pull/1"),
-                None,
-                Some("ghe.example.com")
-            ),
-            TargetHost::GitHubOwners(vec!["acme".to_string()])
-        );
-    }
-
-    fn account(profile: &str, login: &str, orgs: &[&str]) -> Account {
+    fn account(name: &str, login: &str, orgs: &[&str], sign_in: SignIn) -> Account {
         Account {
-            profile: profile.into(),
+            profile: format!("{name}/{login}/github"),
+            integration: name.into(),
             login: login.into(),
-            orgs: orgs.iter().map(|o| o.to_string()).collect(),
+            orgs: orgs.iter().map(ToString::to_string).collect(),
+            sign_in,
         }
     }
 
-    fn owners(names: &[&str]) -> Vec<String> {
-        names.iter().map(|n| (*n).to_string()).collect()
-    }
-
+    /// Who gh runs as, or what the refusal says, by: the explicit profile,
+    /// the owners the command names, and the account git names here.
     #[test]
     fn the_account_follows_the_repository_not_the_directory() {
+        let locked = || SignIn::Unreadable("keychain locked".into());
         let accounts = [
-            account("me/octocat/github", "octocat", &["oss-club"]),
+            account("me", "octocat", &["oss-club"], SignIn::Ready),
             account(
-                "silver/jdoe-silver/github",
+                "silver",
                 "jdoe-silver",
                 &["silver", "oss-club"],
+                SignIn::Ready,
             ),
-            account("third/dys/github", "dys", &["dys-org"]),
+            account("third", "dys", &["dys-org"], SignIn::Ready),
+            account("broken", "work-user", &["work-org", "dys-org"], locked()),
+            account(
+                "old",
+                "past-user",
+                &["past-org", "silver"],
+                SignIn::SignedOut,
+            ),
         ];
-        let here_me = || Here::Account("me/octocat/github".into());
-        // -R silver/x from a repository of the other account: silver's.
-        assert_eq!(
-            pick(&accounts, &[], None, &owners(&["silver"]), here_me).unwrap(),
-            "silver/jdoe-silver/github"
+        let me = "me/octocat/github";
+        let silver = "silver/jdoe-silver/github";
+        let third = "third/dys/github";
+        let outside = "";
+        /// The explicit profile, the owners, the account here, and the one
+        /// chosen or what the error says.
+        type Case<'a> = (
+            &'a str,
+            &'a [&'a str],
+            &'a str,
+            Result<&'a str, &'a [&'a str]>,
         );
-        assert_eq!(
-            pick(&accounts, &[], None, &owners(&["OctoCat"]), here_me).unwrap(),
-            "me/octocat/github"
-        );
-        // An owner both belong to: the current repository's, if it is one.
-        assert_eq!(
-            pick(&accounts, &[], None, &owners(&["oss-club"]), here_me).unwrap(),
-            "me/octocat/github"
-        );
-        let error = pick(&accounts, &[], None, &owners(&["oss-club"]), || {
-            Here::None("outside".into())
-        })
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("several of your GitHub accounts belong to oss-club"),
-            "{error}"
-        );
-        // Multiple owners belonging to the same account route to that account.
-        assert_eq!(
-            pick(
-                &accounts,
+        let cases: &[Case] = &[
+            // The owner named: its account, whoever the directory is for.
+            ("", &["silver"], me, Ok(silver)),
+            ("", &["OctoCat"], me, Ok(me)),
+            ("", &["silver"], outside, Ok(silver)),
+            ("", &["jdoe-silver", "silver"], me, Ok(silver)),
+            // With an owner that is nobody's, as for an upstream repository.
+            ("", &["silver", "rust-lang"], me, Ok(silver)),
+            ("", &["rust-lang"], me, Ok(me)),
+            ("", &["rust-lang"], outside, Err(&["outside"])),
+            // Several accounts' owner: the directory's, if it is one of them.
+            ("", &["oss-club"], me, Ok(me)),
+            ("", &["octocat", "silver"], me, Ok(me)),
+            (
+                "",
+                &["octocat", "silver"],
+                third,
+                Err(&["several", "octocat, silver", me, silver]),
+            ),
+            (
+                "",
+                &["oss-club"],
+                outside,
+                Err(&["several", "oss-club", me, silver]),
+            ),
+            // Nobody named.
+            ("", &[], me, Ok(me)),
+            ("", &[], outside, Err(&["outside"])),
+            // A profile from `fob exec` or `fob use` comes first, unless it
+            // is no GitHub account.
+            (silver, &["octocat"], me, Ok(silver)),
+            ("aws/dev/Admin", &[], me, Ok(me)),
+            // A sign-in that cannot be read is nobody else's problem.
+            (
+                "",
+                &["work-org"],
+                me,
+                Err(&["'broken'", "keychain locked", "fob login broken"]),
+            ),
+            (
+                "broken/work-user/github",
                 &[],
-                None,
-                &owners(&["jdoe-silver", "silver"]),
-                here_me
-            )
-            .unwrap(),
-            "silver/jdoe-silver/github"
-        );
-        // One owned login plus an unrelated upstream login routes to the owning account.
-        assert_eq!(
-            pick(
-                &accounts,
-                &[],
-                None,
-                &owners(&["silver", "rust-lang"]),
-                here_me
-            )
-            .unwrap(),
-            "silver/jdoe-silver/github"
-        );
-        // Multiple owners belonging to different accounts narrow to `here` if it is one,
-        // and refuse from a third account or outside a repository.
-        assert_eq!(
-            pick(
-                &accounts,
-                &[],
-                None,
-                &owners(&["octocat", "silver"]),
-                here_me
-            )
-            .unwrap(),
-            "me/octocat/github"
-        );
-        let error = pick(
-            &accounts,
-            &[],
-            None,
-            &owners(&["octocat", "silver"]),
-            || Here::Account("third/dys/github".into()),
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(
-            error.contains("several of your GitHub accounts belong to octocat, silver"),
-            "{error}"
-        );
-        // An owner none belongs to (upstream), or none named: the repository's.
-        assert_eq!(
-            pick(&accounts, &[], None, &owners(&["rust-lang"]), here_me).unwrap(),
-            "me/octocat/github"
-        );
-        assert_eq!(
-            pick(&accounts, &[], None, &[], here_me).unwrap(),
-            "me/octocat/github"
-        );
-        let error = pick(&accounts, &[], None, &[], || {
-            Here::None("run gh in a repository".into())
-        })
-        .unwrap_err()
-        .to_string();
-        assert_eq!(error, "run gh in a repository");
-        // An owner fob knows still wins even when the current directory has no fob account.
-        assert_eq!(
-            pick(&accounts, &[], None, &owners(&["silver"]), || {
-                Here::None("not configured".into())
-            })
-            .unwrap(),
-            "silver/jdoe-silver/github"
-        );
-        // An explicit profile wins, without asking git.
-        assert_eq!(
-            pick(
-                &accounts,
-                &[],
-                Some("silver/jdoe-silver/github"),
-                &owners(&["octocat"]),
-                || unreachable!()
-            )
-            .unwrap(),
-            "silver/jdoe-silver/github"
-        );
-        // One that is not a GitHub account is ignored.
-        assert_eq!(
-            pick(&accounts, &[], Some("aws/dev/Admin"), &[], here_me).unwrap(),
-            "me/octocat/github"
-        );
+                me,
+                Err(&["keychain locked", "fob login broken"]),
+            ),
+            // Nor does it leave an owner to the other account it belongs to.
+            (
+                "",
+                &["dys-org"],
+                me,
+                Err(&["several", third, "keychain locked"]),
+            ),
+            ("", &["dys-org"], third, Ok(third)),
+            // A signed-out account is not replaced by the directory's.
+            (
+                "",
+                &["past-org"],
+                me,
+                Err(&["'old' is signed out", "past-org", "fob login old"]),
+            ),
+            (
+                "old/past-user/github",
+                &["silver"],
+                me,
+                Err(&["signed out", "fob login old"]),
+            ),
+        ];
+        for (explicit, owners, here, expected) in cases {
+            let case = format!("{explicit:?} {owners:?} {here:?}");
+            let owners: Vec<String> = owners.iter().map(ToString::to_string).collect();
+            let explicit = (!explicit.is_empty()).then_some(*explicit);
+            let picked = pick(&accounts, explicit, &owners, || match *here {
+                "" => Here::None("outside a repository".into()),
+                id => Here::Account(id.into()),
+            });
+            match (picked, expected) {
+                (Ok(id), Ok(expected)) => assert_eq!(id, *expected, "{case}"),
+                (Err(error), Err(says)) => {
+                    let error = error.to_string();
+                    for part in *says {
+                        assert!(error.contains(part), "{case}: {error}");
+                    }
+                }
+                (picked, _) => panic!("{case}: {picked:?}, not {expected:?}"),
+            }
+        }
+    }
 
-        // A failed account does not block picking a healthy one, but fails
-        // with cause and fix when it is the account named or matched.
-        let failed = vec![FailedAccount {
-            account: account("broken/work-user/github", "work-user", &["work-org"]),
-            integration: "broken".into(),
-            error: "keychain locked".into(),
-        }];
-        assert_eq!(
-            pick(&accounts, &failed, None, &owners(&["silver"]), here_me).unwrap(),
-            "silver/jdoe-silver/github"
-        );
-        let err = pick(&accounts, &failed, None, &owners(&["work-org"]), here_me)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("broken"), "{err}");
-        assert!(err.contains("keychain locked"), "{err}");
-        assert!(err.contains("fob login broken"), "{err}");
-        let err = pick(
-            &accounts,
-            &failed,
-            Some("broken/work-user/github"),
-            &[],
-            here_me,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("broken"), "{err}");
-        assert!(err.contains("keychain locked"), "{err}");
-        assert!(err.contains("fob login broken"), "{err}");
+    /// One account needs no question to git about the directory.
+    #[test]
+    fn git_is_asked_only_when_the_command_leaves_it_open() {
+        let accounts = [account("me", "octocat", &[], SignIn::Ready)];
+        let id = pick(&accounts, None, &["octocat".into()], || unreachable!()).unwrap();
+        let explicit = pick(&accounts, Some(&id), &["acme".into()], || unreachable!());
+        assert_eq!(explicit.unwrap(), id);
     }
 }

@@ -7550,6 +7550,217 @@ fn newly_audited(fob: &Fob, seen: &mut usize) -> Vec<String> {
     new
 }
 
+/// gh and git get the same account for the same identity, however it is
+/// named. A refusal comes before gh runs or any token is handed out, so
+/// the audit log has nothing of it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn gh_and_git_answer_as_the_same_account() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let server = MockServer::start().await;
+    for (token, login, orgs) in [
+        ("tok-me", "octocat", json!([])),
+        ("tok-client", "jdoe-client", json!([{ "login": "acme" }])),
+    ] {
+        let auth = format!("Bearer {token}");
+        for (at, body) in [("/user", json!({ "login": login })), ("/user/orgs", orgs)] {
+            Mock::given(method("GET"))
+                .and(path(at))
+                .and(wiremock::matchers::header("Authorization", auth.as_str()))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server)
+                .await;
+        }
+    }
+    let fob = Fob::new("github-same-account").with_var("OMNIFOB_GITHUB_API", &server.uri());
+    let integration = |name: &str, login: &str| {
+        format!("[integrations.{name}]\ntype = \"github\"\nusername = \"{login}\"\n\n")
+    };
+    fob.write_config(&format!(
+        "[audit]\nenabled = true\n\n{}{}{}",
+        integration("me", "octocat"),
+        integration("client", "jdoe-client"),
+        integration("old", "past-user"),
+    ));
+    for (name, token) in [("me", "tok-me"), ("client", "tok-client")] {
+        let output = fob.run_with_stdin(&["login", name, "--token-stdin"], token);
+        assert!(output.status.success(), "{}", texts(&output).1);
+    }
+
+    // A fake gh that says which token it has, and one alias behind another.
+    let bin = fob.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("gh");
+    let aliases = "repo tok: hush\nhush: auth token\nmine: pr list -R $1\n";
+    std::fs::write(
+        &fake,
+        format!("#!/bin/sh\nif [ \"$1 $2\" = 'alias list' ]; then printf '{}'; exit; fi\necho \"$GH_TOKEN\"\n", aliases.replace('\n', "\\n")),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let gh_config = fob.root.join("gh-config");
+    std::fs::create_dir_all(&gh_config).unwrap();
+    std::fs::write(
+        gh_config.join("config.yml"),
+        format!("aliases:\n    {}", aliases.replace('\n', "\n    ")),
+    )
+    .unwrap();
+    let path_var = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+
+    let profile = |account: &str| match account {
+        "me" => "me/octocat/github",
+        "client" => "client/jdoe-client/github",
+        "old" => "old/past-user/github",
+        _ => "",
+    };
+    let mut seen = 0;
+    newly_audited(&fob, &mut seen);
+    let mut check = |entry: &str,
+                     active: &str,
+                     var: (&str, &str),
+                     words: &str,
+                     expected: Result<&str, &str>| {
+        let mut command = match entry {
+            "gh" => fob.command(&[&["gh"][..], &words.split(' ').collect::<Vec<_>>()].concat()),
+            _ => fob.command(&["git-credential", "get"]),
+        };
+        command
+            .current_dir(&fob.root)
+            .env("PATH", &path_var)
+            .env("GH_CONFIG_DIR", &gh_config);
+        if !active.is_empty() {
+            command.env("OMNIFOB_PROFILE", profile(active));
+        }
+        if !var.0.is_empty() {
+            command.env(var.0, var.1);
+        }
+        let request = fob.root.join("request");
+        std::fs::write(&request, words.replace(' ', "\n") + "\n\n").unwrap();
+        let output = command
+            .stdin(std::fs::File::open(&request).unwrap())
+            .output()
+            .unwrap();
+        let (stdout, stderr) = texts(&output);
+        let case =
+            format!("{entry} {words} as {active:?} {var:?}\nstdout: {stdout}\nstderr: {stderr}");
+        let audited = newly_audited(&fob, &mut seen);
+        match expected {
+            Ok("nobody") => assert!(
+                output.status.success() && stdout.is_empty() && audited.is_empty(),
+                "{case}"
+            ),
+            Ok(account) => {
+                let token = match entry {
+                    "gh" => format!("tok-{account}\n"),
+                    _ => format!("password=tok-{account}\n"),
+                };
+                assert!(output.status.success() && stdout.contains(&token), "{case}");
+                // gh is started with the token; git is handed it.
+                let event = if entry == "gh" {
+                    "launch gh"
+                } else {
+                    "handed git-credential"
+                };
+                assert_eq!(audited, [format!("{event} {}", profile(account))], "{case}");
+            }
+            Err(says) => {
+                let silent = if entry == "gh" { "" } else { "quit=1\n" };
+                assert_eq!(stdout, silent, "{case}");
+                assert_eq!(output.status.success(), entry != "gh", "{case}");
+                assert!(stderr.contains(says), "{case}");
+                assert!(audited.is_empty(), "{audited:?}\n{case}");
+            }
+        }
+    };
+    let none = ("", "");
+    let git = "protocol=https host=github.com";
+
+    // The account's own login.
+    check("gh", "", none, "pr list -R jdoe-client/app", Ok("client"));
+    check(
+        "git",
+        "",
+        none,
+        &format!("{git} username=jdoe-client"),
+        Ok("client"),
+    );
+    // The profile `fob exec` or `fob use` named, when nothing else is.
+    check("gh", "client", none, "pr list", Ok("client"));
+    check("git", "client", none, git, Ok("client"));
+    // git's own username for the directory or URL comes before it.
+    check(
+        "git",
+        "client",
+        none,
+        &format!("{git} username=octocat"),
+        Ok("me"),
+    );
+    // An account that is signed out is never replaced by another.
+    check(
+        "gh",
+        "",
+        none,
+        "pr list -R past-user/app",
+        Err("fob login old"),
+    );
+    check(
+        "git",
+        "",
+        none,
+        &format!("{git} username=past-user"),
+        Err("fob login old"),
+    );
+    check("gh", "old", none, "pr list", Err("fob login old"));
+    check("git", "old", none, git, Err("fob login old"));
+    // Two accounts, and nothing says which.
+    check("gh", "", none, "pr list", Err("outside a repository"));
+    check("git", "", none, git, Err("several GitHub accounts"));
+    // A profile of another provider names no GitHub account.
+    let aws = ("OMNIFOB_PROFILE", "acme/dev/Admin");
+    check("gh", "", aws, "pr list", Err("outside a repository"));
+    check("git", "", aws, git, Err("several GitHub accounts"));
+    // Hosts that are not GitHub's go on to git's next helper.
+    check(
+        "git",
+        "client",
+        none,
+        "protocol=https host=gitlab.com",
+        Ok("nobody"),
+    );
+    check(
+        "git",
+        "client",
+        none,
+        "protocol=https host=ghe.example.com username=jdoe-client",
+        Ok("nobody"),
+    );
+    // What gh is told to act on comes before GH_REPO.
+    let gh_repo = ("GH_REPO", "octocat/app");
+    check("gh", "", gh_repo, "pr list", Ok("me"));
+    check("gh", "", gh_repo, "repo view acme/web", Ok("client"));
+    // Aliases, one behind another and under a command, are followed.
+    check("gh", "", none, "mine acme/web", Ok("client"));
+    check(
+        "gh",
+        "client",
+        none,
+        "repo tok",
+        Err("only `gh auth status`"),
+    );
+
+    // Neither needs a sync to know an account by its login.
+    std::fs::remove_file(fob.root.join("state/omnifob/profiles.json")).unwrap();
+    check("gh", "", none, "pr list -R jdoe-client/app", Ok("client"));
+    check(
+        "git",
+        "",
+        none,
+        &format!("{git} username=jdoe-client"),
+        Ok("client"),
+    );
+}
+
 /// A registry gets the token exported for it or none, through Cargo's own
 /// protocol. Where the config already says that there is none, neither the
 /// keychain nor a helper is asked.
