@@ -3,17 +3,31 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::IsTerminal;
+use std::path::PathBuf;
 
 use anyhow::{Context, bail};
 use dialoguer::console::style;
 use jiff::Timestamp;
 use omnifob_core::history::{self, History};
-use omnifob_core::profile::SyncedProfiles;
+use omnifob_core::profile::{ProfileCache, SyncedProfiles};
 use omnifob_core::{Code, Coded, Error, Integration, Profile, Target, labels, paths, providers};
 
 use crate::login::provider_tint;
 use crate::picker::{Choice, Picker, Sort, Tone};
 use crate::{App, agent, interactive, profiles_file, ui};
+
+/// How often a sync discovers an integration that other commands sync at the
+/// same time before it gives up.
+const PUBLISH_ATTEMPTS: usize = 3;
+
+/// The config file in use, spelled one way however it was named.
+fn active_config_file() -> anyhow::Result<PathBuf> {
+    let file = paths::config_file()?;
+    Ok(file.canonicalize().unwrap_or(file))
+}
+
+/// The integrations that did not sync, and why.
+type Failures = Vec<(String, anyhow::Error)>;
 
 impl App {
     pub(crate) async fn sync(
@@ -25,12 +39,15 @@ impl App {
         if dry_run {
             return self.sync_dry_run(names, json);
         }
-        let names: Vec<String> = if names.is_empty() {
+        // Naming integrations leaves the others alone, also those that are
+        // gone from the config.
+        let everything = names.is_empty();
+        let names: Vec<String> = if everything {
             self.config.integrations.keys().cloned().collect()
         } else {
             names.to_vec()
         };
-        if names.is_empty() {
+        if names.is_empty() && self.gone()?.is_empty() {
             bail!(
                 "no integrations configured in {}",
                 paths::config_file()?.display()
@@ -40,12 +57,6 @@ impl App {
             .iter()
             .map(|name| Ok((name.clone(), self.config.integration(name)?.clone())))
             .collect::<anyhow::Result<Vec<(String, Integration)>>>()?;
-        let before: Vec<Profile> = self
-            .cache
-            .integrations
-            .values()
-            .flat_map(|synced| synced.profiles.iter().cloned())
-            .collect();
         // Every integration is discovered at once. The ones that need a new
         // sign-in then sign in one at a time, since each may open a browser
         // or ask in the terminal.
@@ -63,8 +74,8 @@ impl App {
         } else {
             discover_all.await
         };
-        let mut synced_summary: Vec<serde_json::Value> = Vec::new();
-        let mut failures: Vec<(String, anyhow::Error)> = Vec::new();
+        let mut found: Vec<(String, Vec<Profile>)> = Vec::new();
+        let mut failures: Failures = Vec::new();
         for ((name, integration), result) in integrations.iter().zip(discovered) {
             let result = match result {
                 Err(Error::NeedsLogin {
@@ -89,36 +100,25 @@ impl App {
                 other => other.map_err(anyhow::Error::from),
             };
             match result {
-                Ok(profiles) => {
-                    let count = profiles.len();
-                    if !json {
-                        crate::login_ui::print_synced(name, count);
-                    }
-                    synced_summary.push(serde_json::json!({
-                        "name": name,
-                        "profiles": count,
-                    }));
-                    self.cache.integrations.insert(
-                        name.clone(),
-                        SyncedProfiles {
-                            synced_at: Timestamp::now(),
-                            profiles,
-                        },
-                    );
-                }
+                Ok(profiles) => found.push((name.clone(), profiles)),
                 Err(e) => failures.push((name.clone(), e)),
             }
         }
-        // Drop profiles of integrations removed from the config.
-        self.cache
-            .integrations
-            .retain(|name, _| self.config.integrations.contains_key(name));
-        self.cache.save(&profiles_file()?)?;
-        // Profiles that went away leave no cached credentials behind.
-        providers::forget_removed_credentials(
-            &before,
-            self.cache.integrations.values().flat_map(|s| &s.profiles),
-        );
+        if names.is_empty() {
+            eprintln!(
+                "fob: no integrations configured; dropping the profiles of {}",
+                self.gone()?.join(", ")
+            );
+        }
+        let (synced, outrun) = self.publish(found, everything).await?;
+        failures.extend(outrun);
+        let mut synced_summary: Vec<serde_json::Value> = Vec::new();
+        for (name, count) in &synced {
+            if !json {
+                crate::login_ui::print_synced(name, *count);
+            }
+            synced_summary.push(serde_json::json!({ "name": name, "profiles": count }));
+        }
         // The integrations that synced are saved; the others keep their old
         // profiles and are reported last, so none of them scrolls away.
         if failures.len() == 1 {
@@ -150,6 +150,76 @@ impl App {
         }
     }
 
+    /// The synced integrations a full sync drops, as the config no longer
+    /// has them.
+    fn gone(&self) -> anyhow::Result<Vec<&str>> {
+        let mut kept = self.stored.clone();
+        kept.prune(&self.config, &active_config_file()?);
+        let names = self.stored.integrations.keys().map(String::as_str);
+        Ok(names
+            .filter(|name| !kept.integrations.contains_key(*name))
+            .collect())
+    }
+
+    /// Writes what the discoveries that began with `self.stored` found, and
+    /// with `prune` drops the integrations removed from the config. One that
+    /// another command synced meanwhile is discovered again, as there is no
+    /// telling whose result is the newer. Returns the profile count of those
+    /// written and the errors of the others.
+    async fn publish(
+        &mut self,
+        mut found: Vec<(String, Vec<Profile>)>,
+        prune: bool,
+    ) -> anyhow::Result<(Vec<(String, usize)>, Failures)> {
+        let file = profiles_file()?;
+        let config_file = active_config_file()?;
+        let mut synced = Vec::new();
+        let mut failures = Vec::new();
+        for attempt in 1.. {
+            let (config, since) = (&self.config, &self.stored);
+            let update = ProfileCache::update(&file, |cache| {
+                if prune {
+                    cache.prune(config, &config_file);
+                }
+                let mut outrun = Vec::new();
+                for (name, profiles) in found {
+                    let count = profiles.len();
+                    let found =
+                        SyncedProfiles::now(profiles).of(&config.integrations[&name], &config_file);
+                    if cache.publish(&name, since.revision_of(&name), found) {
+                        synced.push((name, count));
+                    } else {
+                        outrun.push(name);
+                    }
+                }
+                outrun
+            })?;
+            // Profiles that went away leave no cached credentials behind.
+            providers::forget_removed_credentials(update.before.all(), update.after.all());
+            self.reload(update.after);
+            found = Vec::new();
+            for name in update.value {
+                if attempt == PUBLISH_ATTEMPTS {
+                    let busy = Coded::new(
+                        Code::Busy,
+                        "other commands keep syncing it at the same time; try again",
+                    )
+                    .with("integration", name.as_str());
+                    failures.push((name, busy.into()));
+                    continue;
+                }
+                match providers::discover(&name, self.config.integration(&name)?).await {
+                    Ok(profiles) => found.push((name, profiles)),
+                    Err(e) => failures.push((name, e.into())),
+                }
+            }
+            if found.is_empty() {
+                break;
+            }
+        }
+        Ok((synced, failures))
+    }
+
     /// Evaluates the configured rules offline against cached discovery results
     /// and prints the resulting profiles and diff against the current cache.
     fn sync_dry_run(&self, names: &[String], json: bool) -> anyhow::Result<()> {
@@ -159,7 +229,7 @@ impl App {
         } else {
             names.to_vec()
         };
-        if target_names.is_empty() && (!all || self.cache.integrations.is_empty()) {
+        if target_names.is_empty() && self.gone()?.is_empty() {
             bail!(
                 "no integrations configured in {}",
                 paths::config_file()?.display()
@@ -175,32 +245,38 @@ impl App {
         let mut unsynced: Vec<String> = Vec::new();
 
         for (name, integration) in &integrations {
-            let cached = self
-                .cache
-                .integrations
-                .get(name)
-                .map(|s| s.profiles.as_slice())
-                .unwrap_or(&[]);
-            for profile in cached {
-                before_map.insert(profile.id.clone(), profile.clone());
-            }
-            let offline = providers::discover_offline(name, integration, cached)
-                .with_context(|| format!("evaluating '{name}'"))?;
-            if offline.needs_sync {
-                unsynced.push(name.clone());
-            }
-            for profile in offline.profiles {
-                after_map.insert(profile.id.clone(), profile);
+            let evaluating = || format!("evaluating '{name}'");
+            let after = match self.stored.integrations.get(name) {
+                Some(synced) => {
+                    let after =
+                        providers::active(name, integration, synced).with_context(evaluating)?;
+                    // What it has now is unknown, and so is what went away.
+                    if after.is_some() {
+                        for profile in &synced.profiles {
+                            before_map.insert(profile.id.clone(), profile.clone());
+                        }
+                    }
+                    after
+                }
+                None => {
+                    let offline = providers::discover_offline(name, integration, &[])
+                        .with_context(evaluating)?;
+                    (!offline.needs_sync).then_some(offline.profiles)
+                }
+            };
+            match after {
+                Some(profiles) => {
+                    after_map.extend(profiles.into_iter().map(|p| (p.id.clone(), p)));
+                }
+                None => unsynced.push(name.clone()),
             }
         }
         // When syncing everything, integrations removed from the config drop
         // their cached profiles, so mark them as removed too.
         if all {
-            for (name, synced) in &self.cache.integrations {
-                if !self.config.integrations.contains_key(name) {
-                    for profile in &synced.profiles {
-                        before_map.insert(profile.id.clone(), profile.clone());
-                    }
+            for name in self.gone()? {
+                for profile in &self.stored.integrations[name].profiles {
+                    before_map.insert(profile.id.clone(), profile.clone());
                 }
             }
         }
@@ -271,7 +347,7 @@ impl App {
         }
         for name in &unsynced {
             eprintln!(
-                "fob: '{name}' has not been synced yet; run `fob sync {name}` first for cached discovery results"
+                "fob: '{name}' has not been synced the way it signs in now; only `fob sync {name}` can tell its profiles"
             );
         }
         for (marker, id) in lines {
@@ -283,7 +359,8 @@ impl App {
         Ok(())
     }
 
-    /// Discovers the profiles of integrations never synced. One that cannot
+    /// Discovers the profiles of integrations never synced, or not since they
+    /// sign in elsewhere. One that cannot
     /// be synced (not signed in, offline) is skipped rather than failing a
     /// command that may not need it, and is tried again next time; the
     /// caller decides whether the skips are worth a note.
@@ -310,17 +387,12 @@ impl App {
                 .map(|(name, integration)| providers::discover(name, integration)),
         )
         .await;
+        let mut found = Vec::new();
         for (name, result) in missing.iter().zip(discovered) {
             match result {
                 Ok(profiles) => {
                     eprintln!("fob: {name}: {}", crate::profiles_count(profiles.len()));
-                    self.cache.integrations.insert(
-                        name.clone(),
-                        SyncedProfiles {
-                            synced_at: Timestamp::now(),
-                            profiles,
-                        },
-                    );
+                    found.push((name, profiles));
                 }
                 Err(Error::NeedsLogin { .. }) => skipped.0.push(SkippedEntry {
                     integration: name.clone(),
@@ -334,7 +406,19 @@ impl App {
                 }),
             }
         }
-        self.cache.save(&profiles_file()?)?;
+        if !found.is_empty() {
+            let config_file = active_config_file()?;
+            let (config, since) = (&self.config, &self.stored);
+            let update = ProfileCache::update(&profiles_file()?, |cache| {
+                for (name, profiles) in found {
+                    let found =
+                        SyncedProfiles::now(profiles).of(&config.integrations[name], &config_file);
+                    // One synced by another command meanwhile is as good.
+                    cache.publish(name, since.revision_of(name), found);
+                }
+            })?;
+            self.reload(update.after);
+        }
         Ok(skipped)
     }
 

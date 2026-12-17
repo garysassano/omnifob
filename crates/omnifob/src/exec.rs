@@ -433,7 +433,7 @@ impl App {
         }
         // Again, for a token minted and cached since and then deleted.
         invalidated = invalidated.and(providers::invalidate_cached_credentials());
-        let forgotten = providers::forget_credentials(self.cache.all());
+        let forgotten = providers::forget_credentials(self.stored.all());
         if forgotten.failed > 0 {
             tracing::warn!(
                 "the keychain could not delete {} cached credential(s)",

@@ -94,6 +94,33 @@ impl Integration {
         }
     }
 
+    /// Where its profiles are discovered: the part of the config that, once
+    /// edited, makes what an earlier sync found someone else's. Everything
+    /// else (filters, roles, templates) can be applied to those profiles
+    /// again ([`crate::providers::active`]).
+    pub fn source(&self) -> String {
+        let mut parts = vec![self.kind()];
+        match self {
+            Integration::AwsSso(c) => {
+                parts.extend([c.start_url.trim_end_matches('/'), &c.sso_region]);
+            }
+            Integration::Azure(c) => {
+                parts.extend([c.cloud.login_host(), c.tenant.as_deref().unwrap_or("any")]);
+            }
+            Integration::Cloudflare(c) => {
+                parts.push(if c.uses_oauth() { "oauth" } else { "token" });
+                parts.extend(c.account_id.as_deref());
+            }
+            Integration::GitHub(c) => parts.push(&c.username),
+            Integration::AwsIam(_)
+            | Integration::AwsLogin(_)
+            | Integration::Gcp(_)
+            | Integration::Token(_)
+            | Integration::Command(_) => {}
+        }
+        parts.join(" ")
+    }
+
     /// The name of the browser this integration opens in, if it sets one.
     pub fn browser(&self) -> Option<&str> {
         match self {

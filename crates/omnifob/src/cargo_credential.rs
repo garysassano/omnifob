@@ -276,6 +276,9 @@ fn select_profile(
             .entry(p.integration.clone())
             .or_insert_with(|| omnifob_core::profile::SyncedProfiles {
                 synced_at: Timestamp::UNIX_EPOCH,
+                revision: 0,
+                source: None,
+                config_file: None,
                 profiles: Vec::new(),
             })
             .profiles
@@ -370,6 +373,7 @@ pub(crate) async fn handle_request(
         Some(query) => {
             let cache = profiles_file()
                 .and_then(|file| ProfileCache::load(&file))
+                .map(|stored| providers::active_profiles(&config, &stored))
                 .unwrap_or_default();
             select_profile(&config, &cache, &query, agent)?
         }

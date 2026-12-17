@@ -4842,6 +4842,222 @@ permissions = ["Workers Scripts Write"]
     );
 }
 
+/// Syncs that overlap: each loads the profiles before the other writes them.
+#[tokio::test(flavor = "multi_thread")]
+async fn syncs_at_the_same_time_keep_each_others_profiles() {
+    let server = MockServer::start().await;
+    mount_cloudflare(&server).await;
+    let fob = cloudflare_fob("sync-overlap", &server);
+    let cloudflare = std::fs::read_to_string(fob.config_file()).unwrap();
+    let mut config = cloudflare.clone();
+    for i in 0..60 {
+        config.push_str(&format!(
+            "\n[integrations.t{i}]\ntype = \"token\"\npreset = \"hetzner\"\n"
+        ));
+    }
+    fob.write_config(&config);
+    fob.put_secret("cloudflare/cf/bootstrap", &json!("boot-secret"));
+    // The next answer about accounts names `account` and takes a while.
+    let slow_accounts = async |account: &str| {
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(1500))
+                    .set_body_json(json!({
+                        "success": true,
+                        "errors": [],
+                        "result": [{ "id": CF_ACCOUNT, "name": account }],
+                        "result_info": { "page": 1, "total_pages": 1 },
+                    })),
+            )
+            .up_to_n_times(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    };
+    let accounts_asked = async || {
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/accounts")
+            .count()
+    };
+    let start_slow_sync = async |names: &[&str]| {
+        let before = accounts_asked().await;
+        let mut child = fob
+            .command(&[&["sync"], names].concat())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        while accounts_asked().await == before {
+            if child.try_wait().unwrap().is_some() {
+                panic!("{:?}", texts(&child.wait_with_output().unwrap()));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        child
+    };
+
+    let tokens = |listed: &str| listed.matches("/default/hetzner").count();
+
+    // Different integrations: both loaded none, and all are kept.
+    slow_accounts("Acme").await;
+    let names: Vec<String> = (0..60).map(|i| format!("t{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let slow = start_slow_sync(&[&["cf"], &names[..30]].concat()).await;
+    fob.ok(&[&["sync"], &names[30..]].concat());
+    assert!(slow.wait_with_output().unwrap().status.success());
+    let (listed, _) = fob.ok(&["list"]);
+    assert_eq!(tokens(&listed), 60, "{listed}");
+
+    assert!(listed.contains("cf/acme/dev"), "{listed}");
+
+    // The same one: what the sync that began first found is out of date, so
+    // it looks again.
+    slow_accounts("Before").await;
+    let slow = start_slow_sync(&["cf"]).await;
+    fob.ok(&["sync", "cf"]);
+    let asked = accounts_asked().await;
+    assert!(slow.wait_with_output().unwrap().status.success());
+    assert_eq!(accounts_asked().await, asked + 1);
+    let (listed, _) = fob.ok(&["list", "cf", "dev"]);
+    assert_eq!(lines(&listed), ["cf/acme/dev"]);
+
+    // Renamed meanwhile: the old name does not come back.
+    slow_accounts("Before").await;
+    let slow = start_slow_sync(&["cf"]).await;
+    fob.ok(&["rename", "cf", "cloud"]);
+    let (_, stderr) = texts(&slow.wait_with_output().unwrap());
+    assert!(stderr.contains("not signed in"), "{stderr}");
+    let (listed, _) = fob.ok(&["list"]);
+    assert_eq!(tokens(&listed), 60, "{listed}");
+    assert!(
+        listed.contains("cloud/acme/dev") && !listed.contains("cf/"),
+        "{listed}"
+    );
+}
+
+/// What was synced is read as the config has it now: edits apply at once
+/// where they can, and what they removed is not offered, though the file
+/// keeps it until a full sync.
+#[tokio::test(flavor = "multi_thread")]
+async fn profiles_follow_the_config_without_a_sync() {
+    let server = MockServer::start().await;
+    mount_portal(&server, &[("111111111111", "Dev")]).await;
+    let fob = Fob::new("active").with_server(&server);
+    let token = "[integrations.tok]\ntype = \"token\"\npreset = \"hetzner\"\n";
+    fob.write_config(&format!("{}{token}", portal_config("acme")));
+    fob.sign_in("acme");
+    fob.ok(&["sync"]);
+    let listed = || fob.ok(&["list"]).0;
+    let synced = || {
+        let file = fob.root.join("state/omnifob/profiles.json");
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        let synced = file["integrations"].as_object().unwrap();
+        let mut ids = Vec::new();
+        for integration in synced.values() {
+            for profile in integration["profiles"].as_array().unwrap() {
+                ids.push(profile["id"].as_str().unwrap().to_string());
+            }
+        }
+        ids.sort();
+        ids
+    };
+    assert_eq!(lines(&listed()), ["acme/dev/Admin", "tok/default/hetzner"]);
+    let asked = server.received_requests().await.unwrap().len();
+
+    // A role added and an integration removed.
+    let edited = format!(
+        "{}[integrations.acme.chained.ro]\nvia_role = \"Admin\"\nrole_name = \"ReadOnly\"\n",
+        portal_config("acme")
+    );
+    fob.write_config(&edited);
+    assert_eq!(lines(&listed()), ["acme/dev/Admin", "acme/dev/ReadOnly"]);
+    for query in ["tok/default/hetzner", "hetzner"] {
+        let stderr = fob.fails(&["exec", query, "--", "true"]);
+        assert!(stderr.contains("no profile matches"), "{stderr}");
+    }
+    let (status, _) = fob.ok(&["status"]);
+    assert!(!status.contains("tok"), "{status}");
+    let (exported, _) = fob.ok(&["export", "aws-config"]);
+    assert!(exported.contains("acme/dev/ReadOnly"), "{exported}");
+    assert_eq!(synced(), ["acme/dev/Admin", "tok/default/hetzner"]);
+    assert_eq!(server.received_requests().await.unwrap().len(), asked);
+
+    // The preview of a sync is what it then does: a targeted one leaves the
+    // other integration, a full one drops it.
+    let preview = |args: &[&str]| -> Vec<String> {
+        let (stdout, _) = fob.ok(args);
+        let mut ids: Vec<String> = stdout
+            .lines()
+            .filter_map(|l| l.strip_prefix("+ ").or(l.strip_prefix("  ")))
+            .map(str::to_string)
+            .collect();
+        ids.sort();
+        ids
+    };
+    let planned = preview(&["sync", "acme", "--dry-run"]);
+    fob.ok(&["sync", "acme"]);
+    assert_eq!(planned, ["acme/dev/Admin", "acme/dev/ReadOnly"]);
+    assert_eq!(
+        synced(),
+        [&planned[..], &["tok/default/hetzner".into()]].concat()
+    );
+    let planned = preview(&["sync", "--dry-run"]);
+    fob.ok(&["sync"]);
+    assert_eq!(synced(), planned);
+
+    // Signing in elsewhere: whose profiles those were no longer matters.
+    fob.write_config(&edited.replace("acme.awsapps.com", "other.awsapps.com"));
+    assert_eq!(listed(), "");
+    let (stdout, stderr) = fob.ok(&["sync", "--dry-run"]);
+    assert!(
+        stdout.is_empty() && stderr.contains("only `fob sync acme`"),
+        "{stderr}"
+    );
+    fob.write_config(&edited);
+    assert_eq!(lines(&listed()).len(), 2);
+
+    // Nothing left at all.
+    fob.write_config("");
+    let (_, stderr) = fob.ok(&["sync"]);
+    assert!(stderr.contains("dropping the profiles of acme"), "{stderr}");
+    assert!(synced().is_empty());
+    assert!(fob.fails(&["sync"]).contains("no integrations configured"));
+}
+
+/// Two config files can share the state directory: using one does not drop
+/// what the other synced.
+#[test]
+fn another_config_file_keeps_its_profiles() {
+    let fob = Fob::new("two-configs");
+    let token =
+        |name: &str| format!("[integrations.{name}]\ntype = \"token\"\npreset = \"hetzner\"\n");
+    fob.write_config(&token("one"));
+    let other = fob.root.join("other.toml");
+    std::fs::write(&other, token("two")).unwrap();
+    let other_arg = other.to_str().unwrap();
+    let stored = |name: &str| {
+        let file = fob.root.join("state/omnifob/profiles.json");
+        std::fs::read_to_string(file)
+            .unwrap()
+            .contains(&format!("{name}/default/hetzner"))
+    };
+    fob.ok(&["sync"]);
+    fob.ok(&["--config", other_arg, "sync"]);
+    assert!(stored("one") && stored("two"));
+    let (listed, _) = fob.ok(&["--config", other_arg, "list"]);
+    assert_eq!(lines(&listed), ["two/default/hetzner"]);
+    let (listed, _) = fob.ok(&["list"]);
+    assert_eq!(lines(&listed), ["one/default/hetzner"]);
+    // Until that file is gone.
+    std::fs::remove_file(&other).unwrap();
+    fob.ok(&["sync"]);
+    assert!(stored("one") && !stored("two"));
+}
+
 /// A token integration checked at a mock of its provider.
 fn token_fob(name: &str, server: &MockServer) -> Fob {
     let fob = Fob::new(name);

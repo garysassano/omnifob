@@ -2,7 +2,7 @@
 //! AWS role in one account, or one Cloudflare token template in one account.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -224,32 +224,166 @@ pub fn check_unique_ids(integration: &str, profiles: &[Profile]) -> anyhow::Resu
 
 /// Profiles discovered by `sync`, kept on disk per integration. Contains no
 /// secrets.
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProfileCache {
+    /// Counts the changes written to the file.
+    #[serde(default)]
+    revision: u64,
     #[serde(default)]
     pub integrations: BTreeMap<String, SyncedProfiles>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SyncedProfiles {
     pub synced_at: Timestamp,
+    /// The change to the file that wrote this, set by
+    /// [`ProfileCache::update`].
+    #[serde(default)]
+    pub revision: u64,
+    /// [`Integration::source`](crate::Integration::source) as it was then;
+    /// files written before 0.29 have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// The config file the integration was in, as several can share a state
+    /// directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_file: Option<PathBuf>,
     pub profiles: Vec<Profile>,
 }
 
+impl SyncedProfiles {
+    /// `profiles`, discovered just now.
+    pub fn now(profiles: Vec<Profile>) -> Self {
+        Self {
+            synced_at: Timestamp::now(),
+            revision: 0,
+            source: None,
+            config_file: None,
+            profiles,
+        }
+    }
+
+    /// Notes that they came from `integration` of `config_file`.
+    pub fn of(mut self, integration: &crate::Integration, config_file: &Path) -> Self {
+        self.source = Some(integration.source());
+        self.config_file = Some(config_file.to_path_buf());
+        self
+    }
+}
+
+/// What [`ProfileCache::update`] did.
+pub struct Update<T> {
+    /// The file before and after the change. Both include what other
+    /// commands wrote since this one read it.
+    pub before: ProfileCache,
+    pub after: ProfileCache,
+    /// What the change returned.
+    pub value: T,
+}
+
+/// How long to wait for another command to read and write the file.
+const UPDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl ProfileCache {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
+        Self::read(path)?
+    }
+
+    /// Reads the file. The inner error is of one that can be read but makes
+    /// no sense.
+    fn read(path: &Path) -> anyhow::Result<anyhow::Result<Self>> {
         match crate::files::retry_busy(|| std::fs::read_to_string(path)) {
-            Ok(text) => crate::redact::from_json(&text).with_context(|| {
+            Ok(text) => Ok(crate::redact::from_json(&text).with_context(|| {
                 format!("parsing {}; delete it and run `fob sync`", path.display())
-            }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Ok(Self::default())),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
         }
     }
 
-    /// Writes the cache atomically, readable by the user only.
-    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        crate::files::write_private(path, serde_json::to_string_pretty(self)?)
+    /// Changes the file as it is now, not as this command read it earlier,
+    /// so commands running at the same time keep each other's changes.
+    /// `change` runs under a lock every omnifob process takes: it must not
+    /// wait for a provider, the keychain or a person. A damaged file starts
+    /// over, and one that stays as it was is not written.
+    pub fn update<T>(
+        path: &Path,
+        change: impl FnOnce(&mut Self) -> T,
+    ) -> anyhow::Result<Update<T>> {
+        let _lock =
+            crate::store::try_lock_blocking("profiles", UPDATE_TIMEOUT)?.ok_or_else(|| {
+                crate::Coded::new(
+                    crate::Code::Busy,
+                    format!(
+                        "another command has been writing {} for {} s; try again",
+                        path.display(),
+                        UPDATE_TIMEOUT.as_secs()
+                    ),
+                )
+            })?;
+        let before = Self::read(path)?.unwrap_or_else(|e| {
+            tracing::debug!("starting over from no profiles: {e:#}");
+            Self::default()
+        });
+        let mut after = before.clone();
+        let value = change(&mut after);
+        if after != before {
+            after.revision = before.revision.checked_add(1).with_context(|| {
+                format!(
+                    "revision limit reached in {}; rebuild the profile cache",
+                    path.display()
+                )
+            })?;
+            for (name, synced) in &mut after.integrations {
+                if before.integrations.get(name) != Some(synced) {
+                    synced.revision = after.revision;
+                }
+            }
+            crate::files::write_private(path, serde_json::to_string_pretty(&after)?)?;
+        }
+        Ok(Update {
+            before,
+            after,
+            value,
+        })
+    }
+
+    /// The revision of an integration's profiles: what a discovery notes
+    /// when it starts, for [`Self::publish`].
+    pub fn revision_of(&self, integration: &str) -> Option<u64> {
+        self.integrations.get(integration).map(|s| s.revision)
+    }
+
+    /// Puts in what a discovery that started at revision `since` found;
+    /// `false` when another command has written other profiles since. Either
+    /// may be the newer one, so the caller discovers again.
+    pub fn publish(
+        &mut self,
+        integration: &str,
+        since: Option<u64>,
+        found: SyncedProfiles,
+    ) -> bool {
+        match self.integrations.get(integration) {
+            current if current.map(|s| s.revision) == since => {
+                self.integrations.insert(integration.to_string(), found);
+                true
+            }
+            Some(current) => current.profiles == found.profiles && current.source == found.source,
+            None => false,
+        }
+    }
+
+    /// Drops the integrations that the config, read from `config_file`, no
+    /// longer has. Those that came from another config file stay for as long
+    /// as that file may still exist. A failed lookup cannot establish removal.
+    pub fn prune(&mut self, config: &crate::Config, config_file: &Path) {
+        self.integrations.retain(|name, synced| {
+            config.integrations.contains_key(name)
+                || synced
+                    .config_file
+                    .as_deref()
+                    .is_some_and(|other| other != config_file && other.try_exists().unwrap_or(true))
+        });
     }
 
     /// Moves an integration's discovered profiles to a new name, rewriting
@@ -297,14 +431,11 @@ impl ProfileCache {
     /// let mut cache = ProfileCache::default();
     /// cache.integrations.insert(
     ///     "acme".into(),
-    ///     SyncedProfiles {
-    ///         synced_at: jiff::Timestamp::now(),
-    ///         profiles: vec![
-    ///             role("dev", "111111111111", "Admin"),
-    ///             role("prod", "222222222222", "Admin"),
-    ///             role("prod", "222222222222", "ReadOnly"),
-    ///         ],
-    ///     },
+    ///     SyncedProfiles::now(vec![
+    ///         role("dev", "111111111111", "Admin"),
+    ///         role("prod", "222222222222", "Admin"),
+    ///         role("prod", "222222222222", "ReadOnly"),
+    ///     ]),
     /// );
     /// let ids = |query| -> Vec<&str> {
     ///     cache.find(query).iter().map(|p| p.id.as_str()).collect()
@@ -406,6 +537,121 @@ mod tests {
         assert_eq!(slug("  !!  "), "unnamed");
     }
 
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("omnifob-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("profiles.json")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pruning_distinguishes_a_missing_config_from_a_failed_lookup() {
+        let config = scratch("prune");
+        let other = config.with_file_name("other.toml");
+        // Even a privileged process cannot resolve a symlink loop.
+        std::os::unix::fs::symlink(&other, &other).unwrap();
+        let mut cache = ProfileCache::default();
+        let mut found = SyncedProfiles::now(vec![aws("work", "Prod", "Admin")]);
+        found.config_file = Some(other.clone());
+        assert!(cache.publish("work", None, found));
+        cache.prune(&crate::Config::default(), &config);
+        assert!(cache.integrations.contains_key("work"));
+
+        std::fs::remove_file(other).unwrap();
+        cache.prune(&crate::Config::default(), &config);
+        assert!(cache.integrations.is_empty());
+        std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_exhausted_revision_leaves_the_cache_intact() {
+        let file = scratch("revision-limit");
+        let _cx = crate::Context::builder()
+            .keychain(crate::store::Keychain::Memory)
+            .build()
+            .enter();
+        let original = ProfileCache {
+            revision: u64::MAX,
+            ..Default::default()
+        };
+        std::fs::write(&file, serde_json::to_vec(&original).unwrap()).unwrap();
+        let result = ProfileCache::update(&file, |cache| {
+            cache.publish("acme", None, SyncedProfiles::now(Vec::new()))
+        });
+        assert!(result.is_err());
+        assert_eq!(ProfileCache::load(&file).unwrap(), original);
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn changes_made_at_the_same_time_are_all_kept() {
+        let file = scratch("updates");
+        let context = crate::Context::builder()
+            .keychain(crate::store::Keychain::Memory)
+            .build();
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let (file, context) = (&file, context.clone());
+                scope.spawn(move || {
+                    let _cx = context.enter();
+                    for i in 0..25 {
+                        let name = format!("i{thread}-{i}");
+                        let found = SyncedProfiles::now(vec![aws(&name, "Prod", "Admin")]);
+                        ProfileCache::update(file, |c| assert!(c.publish(&name, None, found)))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let cache = ProfileCache::load(&file).unwrap();
+        assert_eq!((cache.integrations.len(), cache.revision), (100, 100));
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn only_a_discovery_nobody_outran_is_published() {
+        let file = scratch("publish");
+        let _cx = crate::Context::builder()
+            .keychain(crate::store::Keychain::Memory)
+            .build()
+            .enter();
+        let found = |account: &str| SyncedProfiles::now(vec![aws("acme", account, "Admin")]);
+        let publish = |since, account: &str| {
+            ProfileCache::update(&file, |c| c.publish("acme", since, found(account))).unwrap()
+        };
+        let first = publish(None, "One");
+        let since = first.after.revision_of("acme");
+        assert!(first.value && since.is_some());
+        let second = publish(since, "Two");
+        assert!(second.value);
+        assert_eq!(second.before, first.after);
+        // Started before the second, finished after it.
+        let late = publish(since, "One");
+        assert!(!late.value);
+        assert_eq!(late.after, second.after);
+        assert!(
+            publish(since, "Two").value,
+            "the same result is no conflict"
+        );
+        assert_eq!(ProfileCache::load(&file).unwrap(), second.after);
+        // Gone and back again is a change too.
+        let since = second.after.revision_of("acme");
+        ProfileCache::update(&file, |c| c.rename_integration("acme", "other")).unwrap();
+        assert!(!publish(since, "One").value);
+        assert!(publish(None, "One").value);
+        assert!(!publish(since, "Two").value);
+
+        // A damaged file starts over; what cannot be read is left alone.
+        std::fs::write(&file, "{").unwrap();
+        assert!(ProfileCache::load(&file).is_err());
+        assert!(publish(None, "One").value);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(ProfileCache::update(&file, |_| ()).is_err());
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
     #[test]
     fn find_prefers_exact_then_all_words() {
         let mut cache = ProfileCache::default();
@@ -413,6 +659,9 @@ mod tests {
             "acme".into(),
             SyncedProfiles {
                 synced_at: Timestamp::UNIX_EPOCH,
+                revision: 0,
+                source: None,
+                config_file: None,
                 profiles: vec![
                     aws("acme", "Prod", "AdministratorAccess"),
                     aws("acme", "Prod", "ReadOnly"),
@@ -442,6 +691,9 @@ mod tests {
             "org".into(),
             SyncedProfiles {
                 synced_at: Timestamp::UNIX_EPOCH,
+                revision: 0,
+                source: None,
+                config_file: None,
                 profiles: vec![
                     aws("org", "org-brdcst-cs-dev", "ReadOnly"),
                     aws("org", "org-brdcst-ac-dev", "ReadOnly"),
@@ -497,6 +749,9 @@ mod tests {
             "acme".into(),
             SyncedProfiles {
                 synced_at: Timestamp::UNIX_EPOCH,
+                revision: 0,
+                source: None,
+                config_file: None,
                 profiles: vec![
                     role("prod", "111122223333", "Admin"),
                     role("prod", "111122223333", "ReadOnly"),
@@ -538,6 +793,9 @@ mod tests {
             "az".into(),
             SyncedProfiles {
                 synced_at: Timestamp::UNIX_EPOCH,
+                revision: 0,
+                source: None,
+                config_file: None,
                 profiles: vec![Profile::new(
                     "az",
                     "Prod",
@@ -562,6 +820,9 @@ mod tests {
                 integration.into(),
                 SyncedProfiles {
                     synced_at: Timestamp::UNIX_EPOCH,
+                    revision: 0,
+                    source: None,
+                    config_file: None,
                     profiles: vec![aws(integration, "test", "AdministratorAccess")],
                 },
             );

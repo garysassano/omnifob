@@ -301,7 +301,11 @@ fn interactive() -> bool {
 
 struct App {
     config: Config,
+    /// The profiles there are: what was synced, as the config has it now.
     cache: ProfileCache,
+    /// What was synced, as `profiles.json` has it, for writing it and for
+    /// cleaning up after profiles that are gone.
+    stored: ProfileCache,
     /// The command's name, for the audit log.
     command: &'static str,
 }
@@ -532,7 +536,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     if config.agent.mark {
         omnifob_core::Context::current().set_agent_mark(true);
     }
-    let cache = load_profiles(&command)?;
+    let stored = load_profiles(&command)?;
     let command_name = match &command {
         Command::Exec { .. } => "exec",
         Command::Creds { .. } => "creds",
@@ -543,8 +547,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         _ => "other",
     };
     let mut app = App {
+        cache: omnifob_core::providers::active_profiles(&config, &stored),
         config,
-        cache,
+        stored,
         command: command_name,
     };
 
@@ -991,12 +996,9 @@ fn query(words: &[String]) -> Option<String> {
 
 /// Remembers that a profile was used, for the picker's ordering.
 pub(crate) fn record_use(profile_id: &str) {
-    let Ok(path) = history::file() else {
-        return;
-    };
-    let mut history = History::load(&path);
-    history.record(profile_id, Timestamp::now());
-    if let Err(e) = history.save(&path) {
+    let recorded =
+        history::file().and_then(|path| History::record(&path, profile_id, Timestamp::now()));
+    if let Err(e) = recorded {
         tracing::debug!("could not save the usage history: {e:#}");
     }
 }
@@ -1006,6 +1008,12 @@ fn profiles_file() -> anyhow::Result<std::path::PathBuf> {
 }
 
 impl App {
+    /// Goes on with the profiles `profiles.json` now has.
+    pub(crate) fn reload(&mut self, stored: ProfileCache) {
+        self.cache = omnifob_core::providers::active_profiles(&self.config, &stored);
+        self.stored = stored;
+    }
+
     /// Runs `f`, signing in first and retrying once if the integration needs it.
     pub(crate) async fn with_login<T, F, Fut>(&self, f: F) -> anyhow::Result<T>
     where
