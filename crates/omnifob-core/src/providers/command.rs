@@ -170,18 +170,6 @@ async fn run(
 /// What the program printed as credentials, by `format`. Errors name the
 /// place and kind of a problem, never a value.
 fn parse(config: &CommandConfig, stdout: &[u8]) -> anyhow::Result<Credentials> {
-    let json = |e: serde_json::Error| {
-        anyhow!(
-            "{} at line {}, column {}",
-            match e.classify() {
-                serde_json::error::Category::Data => "unexpected keys or types",
-                serde_json::error::Category::Eof => "it ends early",
-                _ => "not JSON",
-            },
-            e.line(),
-            e.column()
-        )
-    };
     match config.format {
         CommandFormat::Omnifob => {
             #[derive(Deserialize)]
@@ -190,7 +178,7 @@ fn parse(config: &CommandConfig, stdout: &[u8]) -> anyhow::Result<Credentials> {
                 #[serde(default)]
                 expires_at: Option<Timestamp>,
             }
-            let output: Output = serde_json::from_slice(stdout).map_err(json)?;
+            let output: Output = crate::redact::from_json(stdout)?;
             if output.env.is_empty() {
                 bail!("`env` is empty");
             }
@@ -221,7 +209,7 @@ fn parse(config: &CommandConfig, stdout: &[u8]) -> anyhow::Result<Credentials> {
                 #[serde(default)]
                 account_id: Option<String>,
             }
-            let output: Output = serde_json::from_slice(stdout).map_err(json)?;
+            let output: Output = crate::redact::from_json(stdout)?;
             if output.version != 1 {
                 bail!("credential_process Version {} is not 1", output.version);
             }

@@ -19,6 +19,7 @@ mod import_export;
 mod logging;
 mod login;
 mod login_ui;
+mod passphrase;
 mod picker;
 mod rename;
 mod renew;
@@ -70,6 +71,9 @@ pub fn main() -> ExitCode {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    // Before anything fob runs could inherit it.
+    // SAFETY: no thread exists yet.
+    unsafe { passphrase::take() };
     // Answers the shell's completion requests (COMPLETE=<shell>) and exits.
     config_for_completion();
     clap_complete::CompleteEnv::with_factory(command).complete();
@@ -302,13 +306,18 @@ struct App {
     command: &'static str,
 }
 
+/// The library's context as the environment describes it, with the
+/// passphrase that is no longer in the environment.
+fn context_builder() -> omnifob_core::context::ContextBuilder {
+    omnifob_core::Context::builder_from_env()
+        .vault_passphrase(passphrase::get().map(str::to_string))
+        .agent(agent::context_agent())
+}
+
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     if cli.cargo_plugin {
         // Cargo owns stdin and stdout for its JSON protocol; never prompt.
-        let context = omnifob_core::Context::builder_from_env()
-            .agent(agent::context_agent())
-            .build();
-        if context.install().is_err() {
+        if context_builder().build().install().is_err() {
             tracing::debug!("the library's context was already chosen");
         }
         return cargo_credential::run(cli.config.as_deref()).await;
@@ -318,7 +327,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     // keychain and endpoints from the environment, one HTTP client for
     // this runtime, and a terminal prompt for MFA codes when someone can
     // answer. Nothing has used the library yet, so the install takes.
-    let mut context = omnifob_core::Context::builder_from_env().agent(agent::context_agent());
+    let mut context = context_builder();
     if interactive() {
         context = context
             .mfa_prompt(|serial| {
@@ -408,7 +417,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                         dir.display(),
                         rekeyed.iterations
                     );
-                    if std::env::var_os("OMNIFOB_VAULT_PASSPHRASE").is_some() {
+                    if passphrase::get().is_some() {
                         eprintln!(
                             "fob: OMNIFOB_VAULT_PASSPHRASE still holds the old passphrase; update it"
                         );

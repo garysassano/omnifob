@@ -101,7 +101,7 @@ pub async fn caller_identity(creds: &Credentials, region: &str) -> anyhow::Resul
         .get_caller_identity()
         .send()
         .await
-        .map_err(|e| anyhow!("{}", aws_sdk_sts::error::DisplayErrorContext(&e)))?;
+        .map_err(|e| anyhow!(super::describe_error(&e)))?;
     Ok(CallerIdentity {
         arn: identity.arn().unwrap_or("unknown").to_string(),
         account: identity
@@ -143,7 +143,7 @@ pub(crate) async fn assume_role(
             .token_code(crate::prompt::mfa_code(serial, request.profile_id)?);
     }
     let assumed = call.send().await.map_err(|e| {
-        let detail = aws_sdk_sts::error::DisplayErrorContext(&e);
+        let detail = super::describe_error(&e);
         let message = format!("assuming {}: {detail}", request.role_arn);
         if matches!(
             sts_code(e.code()),
@@ -190,7 +190,7 @@ pub(crate) async fn scoped_credentials(
         .send()
         .await
         .map_err(|e| {
-            let detail = aws_sdk_sts::error::DisplayErrorContext(&e).to_string();
+            let detail = super::describe_error(&e);
             match sts_code(e.code()) {
                 Some("AccessDenied") if duration_seconds.is_some() => anyhow!(
                     "scoping the credentials needs sts:GetScopedCredentials, which the role may \

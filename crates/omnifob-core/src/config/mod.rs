@@ -233,18 +233,23 @@ pub(crate) fn check_not_blank(key: &str, value: Option<&str>) -> Result<(), Stri
 pub(crate) fn check_https_url(key: &str, value: &str) -> Result<(), String> {
     let url = parse_url(key, value)?;
     if url.scheme() != "https" {
-        return Err(format!("{key} '{value}' must be an https:// URL"));
+        return Err(format!(
+            "{key} '{}' must be an https:// URL",
+            crate::redact::url(value)
+        ));
     }
     Ok(())
 }
 
-/// `value` as an absolute `http(s)://` URL with a host, naming the key.
+/// `value` as an absolute `http(s)://` URL with a host, naming the key and
+/// the URL without the parts that may hold a secret.
 fn parse_url(key: &str, value: &str) -> Result<reqwest::Url, String> {
+    let shown = crate::redact::url(value);
     let url =
-        reqwest::Url::parse(value).map_err(|e| format!("{key} '{value}' is not a URL: {e}"))?;
+        reqwest::Url::parse(value).map_err(|e| format!("{key} '{shown}' is not a URL: {e}"))?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none_or(str::is_empty) {
         return Err(format!(
-            "{key} '{value}' must be an http:// or https:// URL"
+            "{key} '{shown}' must be an http:// or https:// URL"
         ));
     }
     Ok(url)
@@ -302,7 +307,8 @@ impl Config {
     /// # anyhow::Ok(())
     /// ```
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        let mut config: Self = toml::from_str(text)?;
+        let mut config: Self = toml::from_str(text)
+            .map_err(|e| crate::redact::toml_error(text, e.message(), e.span()))?;
         for name in config.integrations.keys() {
             check_name("integration name", name)?;
         }
@@ -549,6 +555,30 @@ mod opt_duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn debug_output_leaves_out_what_may_be_secret() {
+        let config = Config::parse(
+            r#"
+            [integrations.g]
+            type = "gcp"
+            client_id = "shown-id"
+            client_secret = "sentinel-7f3a"
+
+            [integrations.c]
+            type = "command"
+            command = ["shown-program", "--password=sentinel-7f3a"]
+            console = "https://u:sentinel-7f3a@shown.test/?k=sentinel-7f3a"
+            "#,
+        )
+        .unwrap();
+        for debug in [format!("{config:?}"), format!("{config:#?}")] {
+            for shown in ["shown-id", "shown-program", "https://shown.test/"] {
+                assert!(debug.contains(shown), "{shown}");
+            }
+            assert!(!debug.contains("sentinel"));
+        }
+    }
 
     #[test]
     fn parses_both_integration_kinds() {

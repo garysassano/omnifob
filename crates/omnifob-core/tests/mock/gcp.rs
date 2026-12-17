@@ -856,3 +856,42 @@ async fn quota_project_exports_vars_and_sends_user_project_header() {
         .unwrap();
     assert_eq!(sa_creds.env["GOOGLE_CLOUD_QUOTA_PROJECT"], "billing-1");
 }
+
+#[tokio::test]
+async fn a_malformed_token_answer_does_not_show_the_token() {
+    let (_guard, server) = setup().await;
+    let config = gcp_config("");
+    browser_login(&server, "g", &config).await;
+    let endpoint =
+        "/v1/projects/-/serviceAccounts/deploy@proj-b.iam.gserviceaccount.com:generateAccessToken";
+    for (status, body, says) in [
+        (
+            200,
+            json!({ "accessToken": ["sentinel-7f3a"], "expireTime": "2100-01-01T00:00:00Z" }),
+            "unexpected answer",
+        ),
+        (
+            200,
+            json!({ "accessToken": "a", "expireTime": "sentinel-7f3a" }),
+            "unexpected answer",
+        ),
+        (
+            400,
+            json!({ "accessToken": "sentinel-7f3a" }),
+            "JSON of an unexpected shape",
+        ),
+    ] {
+        let answer = Mock::given(method("POST"))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(status).set_body_json(body))
+            .mount_as_scoped(&server)
+            .await;
+        let err = gcp::service_account_credentials("g", &config, "deploy", None)
+            .await
+            .unwrap_err();
+        let msg = format!("{:#}", anyhow::Error::from(err));
+        assert!(!msg.contains("sentinel"), "the token is in the error");
+        assert!(msg.contains(says), "{says}");
+        drop(answer);
+    }
+}

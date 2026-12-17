@@ -73,12 +73,21 @@ impl TokenConfig {
                     "secrets.{name} must list the environment variables that receive it"
                 ));
             }
-            for var in vars {
-                check_var_name(&format!("secrets.{name}"), var)?;
+            // Not quoted: a token written here by mistake would be printed.
+            if let Some(i) = vars
+                .iter()
+                .position(|v| !crate::credentials::is_var_name(v))
+            {
+                return Err(format!(
+                    "secrets.{name}[{i}] is {NOT_A_VAR_NAME}; the secret itself goes into \
+                     `fob login`, not the config"
+                ));
             }
         }
         for var in self.vars.keys() {
-            check_var_name("vars", var)?;
+            if !crate::credentials::is_var_name(var) {
+                return Err(format!("vars: '{var}' is {NOT_A_VAR_NAME}"));
+            }
         }
         // One variable can hold one value: two secrets, or a secret (from
         // `secrets` or a `preset`) and a fixed variable, set to the same one
@@ -158,7 +167,8 @@ impl TokenConfig {
                     .is_ok_and(|ip| ip.is_loopback());
             if parsed.scheme() != "https" && !loopback {
                 return Err(format!(
-                    "verify_url '{url}' must be an https:// URL: the token is sent to it"
+                    "verify_url '{}' must be an https:// URL: the token is sent to it",
+                    crate::redact::url(url)
                 ));
             }
             let secrets = if self.secrets.is_empty() {
@@ -182,17 +192,9 @@ impl TokenConfig {
     }
 }
 
-/// Fails unless `var` is an environment variable name a shell can set,
-/// naming the key it is under.
-fn check_var_name(key: &str, var: &str) -> Result<(), String> {
-    if !crate::credentials::is_var_name(var) {
-        return Err(format!(
-            "{key}: '{var}' is not an environment variable name (letters, digits and _, not \
-             starting with a digit)"
-        ));
-    }
-    Ok(())
-}
+/// Why a name a shell cannot set is refused.
+const NOT_A_VAR_NAME: &str =
+    "not an environment variable name (letters, digits and _, not starting with a digit)";
 
 #[cfg(test)]
 mod tests {
@@ -220,7 +222,7 @@ mod tests {
             ),
             (
                 "[integrations.t.secrets]\nkey = [\"MY-KEY\"]",
-                "secrets.key: 'MY-KEY' is not an environment variable name",
+                "secrets.key[0] is not an environment variable name",
             ),
             (
                 "[integrations.t.secrets]\na = [\"MY_KEY\"]\nb = [\"OTHER\", \"MY_KEY\"]",

@@ -473,7 +473,8 @@ pub fn check_web_url(url: &str) -> anyhow::Result<()> {
     if url.chars().any(|c| c.is_control()) {
         anyhow::bail!("refusing to open a URL with control characters");
     }
-    let parsed = reqwest::Url::parse(url).with_context(|| format!("invalid URL '{url}'"))?;
+    let parsed = reqwest::Url::parse(url)
+        .with_context(|| format!("invalid URL '{}'", crate::redact::url(url)))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
         anyhow::bail!(
             "refusing to open '{}': only http:// and https:// URLs may be opened in a browser",
@@ -944,14 +945,14 @@ fn automount_root(conf: &str) -> Option<String> {
 /// The folder a Windows environment variable such as `LOCALAPPDATA` names,
 /// as WSL sees it.
 fn wsl_windows_folder(var: &str) -> Option<PathBuf> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     if !crate::platform::wsl_interop() {
         return None;
     }
     // cmd.exe warns about a Linux working directory, so start it in C:.
     // `/u` writes UTF-16LE stdout, preserving non-ASCII Windows usernames
     // regardless of the OEM code page.
-    let output = Command::new("cmd.exe")
+    let output = crate::platform::command("cmd.exe")
         .args(["/d", "/u", "/c", &format!("echo %{var}%")])
         .current_dir(wsl_c_drive())
         .stdin(Stdio::null())
@@ -983,8 +984,8 @@ fn decode_utf16le(bytes: &[u8]) -> Option<String> {
 
 /// A Windows path such as `C:\Users\me`, as WSL sees it.
 pub(super) fn wsl_linux_path(windows: &str) -> Option<PathBuf> {
-    use std::process::{Command, Stdio};
-    let output = Command::new("wslpath")
+    use std::process::Stdio;
+    let output = crate::platform::command("wslpath")
         .args(["-u", windows])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -1386,8 +1387,11 @@ mod tests {
             error("type = \"command\"\ncommand = [\"b\", \"{url}\"]\nengine = \"chromium\"\nisolate = \"container\"")
                 .contains("engine \"chromium\" keeps consoles apart with isolate = \"profile\"")
         );
-        assert!(error("type = \"firefox\"\nisolate = \"tabs\"").contains("unknown variant `tabs`"));
-        assert!(error("type = \"netscape\"").contains("unknown variant `netscape`"));
+        assert!(
+            error("type = \"firefox\"\nisolate = \"tabs\"")
+                .contains("`isolate`: unknown variant, expected")
+        );
+        assert!(error("type = \"netscape\"").contains("`type`: unknown variant, expected"));
     }
 
     #[test]
@@ -1590,7 +1594,7 @@ mod tests {
             ),
             (
                 "type = \"firefox\"\n[[browsers.b.containers]]\nprofiles = [\"*\"]\nicon = \"fence\"",
-                "unknown variant `fence`",
+                "`icon`: unknown variant, expected",
             ),
         ] {
             let text = format!("[browsers.b]\n{extra}\n");

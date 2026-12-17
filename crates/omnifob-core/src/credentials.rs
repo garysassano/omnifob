@@ -60,7 +60,7 @@ pub fn is_var_name(name: &str) -> bool {
 }
 
 /// Stands in for a secret value in `Debug` output.
-struct Redacted;
+pub(crate) struct Redacted;
 
 impl std::fmt::Debug for Redacted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

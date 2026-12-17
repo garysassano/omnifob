@@ -20,7 +20,7 @@ use anyhow::{Context, anyhow, bail};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
 use aws_sdk_signin::config::http::HttpResponse;
-use aws_sdk_signin::error::{DisplayErrorContext, SdkError};
+use aws_sdk_signin::error::SdkError;
 use aws_sdk_signin::operation::create_o_auth2_token::CreateOAuth2TokenError;
 use aws_sdk_signin::types::{
     CreateOAuth2TokenRequestBody, CreateOAuth2TokenResponseBody, OAuth2ErrorCode,
@@ -286,7 +286,7 @@ pub async fn login(
                 anyhow!("the sign-in code expired before it was redeemed; sign in again")
             }
             Some(OAuth2ErrorCode::InsufficientPermissions) => anyhow!("{INSUFFICIENT_PERMISSIONS}"),
-            _ => anyhow!("exchanging the sign-in code: {}", DisplayErrorContext(&e)),
+            _ => anyhow!("exchanging the sign-in code: {}", super::describe_error(&e)),
         })?;
     let id_token = token
         .id_token()
@@ -496,7 +496,10 @@ async fn current(integration: &str, renew: bool) -> Result<Session> {
                 _ => None,
             };
             if let Some(reason) = ended {
-                tracing::debug!("AWS Sign-In refused to renew: {}", DisplayErrorContext(&e));
+                tracing::debug!(
+                    "AWS Sign-In refused to renew: {}",
+                    super::describe_error(&e)
+                );
                 drop_if_current(integration, &session.refresh_token, &reason);
                 return Err(Error::needs_login(integration, reason));
             }
@@ -514,14 +517,14 @@ async fn current(integration: &str, renew: bool) -> Result<Session> {
                 // Still valid for a while; renewal is tried again on the next use.
                 tracing::debug!(
                     "renewing the console sign-in failed: {}",
-                    DisplayErrorContext(&e)
+                    super::describe_error(&e)
                 );
                 return Ok(session);
             }
             // The session at AWS may well be intact, so it is kept.
             Err(anyhow!(
                 "could not renew the sign-in for '{integration}' with AWS Sign-In: {}; run `fob login {integration}` if this persists",
-                DisplayErrorContext(&e)
+                super::describe_error(&e)
             )
             .into())
         }

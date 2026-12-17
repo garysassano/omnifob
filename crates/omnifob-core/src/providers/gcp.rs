@@ -305,11 +305,11 @@ async fn exchange(form: &[(&str, &str)]) -> std::result::Result<TokenResponse, E
             }),
             Err(_) => ExchangeError::Other(anyhow!(
                 "token endpoint answered {status}: {}",
-                text.chars().take(200).collect::<String>()
+                crate::redact::provider_error(&text)
             )),
         });
     }
-    serde_json::from_str(&text)
+    crate::redact::from_json(&text)
         .context("unexpected token response")
         .map_err(ExchangeError::Other)
 }
@@ -545,7 +545,7 @@ async fn token_info(access_token: &str) -> anyhow::Result<TokenInfo> {
     if !response.status().is_success() {
         bail!("Google does not accept the token ({})", response.status());
     }
-    Ok(response.json().await?)
+    crate::http::json(response).await
 }
 
 /// Checks the stored sign-in by renewing it.
@@ -619,13 +619,12 @@ async fn list_projects_with(
             return Err(Unauthorized.into());
         }
         if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
             bail!(
                 "listing projects failed ({status}): {}",
-                body.chars().take(300).collect::<String>()
+                crate::http::error_text(response).await
             );
         }
-        let page: Page = response.json().await?;
+        let page: Page = crate::http::json(response).await?;
         projects.extend(page.projects);
         match page.next_page_token.filter(|t| !t.is_empty()) {
             Some(t) => page_token = Some(t),
@@ -886,7 +885,6 @@ async fn impersonate(
         return Err(Unauthorized.into());
     }
     if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
         let hint = if status == reqwest::StatusCode::FORBIDDEN {
             " (impersonating needs the Service Account Token Creator role on it)"
         } else if status == reqwest::StatusCode::BAD_REQUEST && lifetime > DEFAULT_LIFETIME {
@@ -897,10 +895,10 @@ async fn impersonate(
         bail!(
             "impersonating {} failed ({status}){hint}: {}",
             sa.email,
-            body.chars().take(300).collect::<String>()
+            crate::http::error_text(response).await
         );
     }
-    let response: Response = response.json().await?;
+    let response: Response = crate::http::json(response).await?;
     Ok((response.access_token, response.expire_time))
 }
 

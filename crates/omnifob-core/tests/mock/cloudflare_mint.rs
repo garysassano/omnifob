@@ -1251,7 +1251,7 @@ async fn each_account_keeps_its_own_permission_groups() {
 }
 
 #[tokio::test]
-async fn an_answer_that_is_not_json_is_quoted() {
+async fn an_answer_that_is_not_json_is_described() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/user/tokens/permission_groups"))
@@ -1267,10 +1267,42 @@ async fn an_answer_that_is_not_json_is_quoted() {
         .unwrap_err();
     let msg = format!("{err:#}");
     assert!(msg.contains("502"), "{msg}");
-    assert!(
-        msg.contains("<html> <title>502 Bad Gateway</title> </html>"),
-        "{msg}"
-    );
+    assert!(msg.contains("an HTML page of 45 bytes"), "{msg}");
+    assert!(!msg.contains("<title>"), "{msg}");
+}
+
+/// The answer to a mint holds the new token even when omnifob cannot read it.
+#[tokio::test]
+async fn a_malformed_mint_answer_does_not_show_the_token() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/accounts/acct/tokens/permission_groups"))
+        .respond_with(ok(permission_groups()))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/accounts/acct/tokens"))
+        .respond_with(ok(
+            json!({ "id": "new", "value": { "token": "sentinel-7f3a" } }),
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let err = mint(
+        &Client::new(server.uri(), "bootstrap"),
+        &config("account", r#""Zone Read""#),
+        "p",
+        "acct",
+        "t",
+        now(),
+        &mut Catalog::default(),
+    )
+    .await
+    .unwrap_err();
+    let msg = format!("{err:#} {err:?}");
+    // Not printed on failure: the message may hold the token.
+    assert!(!msg.contains("sentinel"), "the token is in the error");
+    assert!(msg.contains("invalid type, expected a string"));
 }
 
 #[tokio::test]

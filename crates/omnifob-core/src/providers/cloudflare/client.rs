@@ -179,10 +179,10 @@ impl Client {
             }
             break (status, text);
         };
-        let envelope: Envelope<T> = serde_json::from_str(&text).with_context(|| {
+        let envelope: Envelope<T> = crate::redact::from_json(&text).with_context(|| {
             format!(
-                "{method} {path}: unexpected response ({status}): {}",
-                snippet(&text)
+                "{method} {path}: unexpected response ({status}), {}",
+                crate::redact::describe_body(&text)
             )
         })?;
         if !envelope.success {
@@ -277,17 +277,6 @@ fn rejects_token(status: reqwest::StatusCode, body: &str) -> bool {
         || status == reqwest::StatusCode::FORBIDDEN
             && serde_json::from_str::<Errors>(body)
                 .is_ok_and(|b| b.errors.iter().any(|e| e.code == 10000))
-}
-
-/// The start of a response body that is not the API's JSON, such as an
-/// HTML error page from a proxy or the WAF, on one line.
-fn snippet(text: &str) -> String {
-    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    match flat.char_indices().nth(200) {
-        Some((at, _)) => format!("{}...", &flat[..at]),
-        None if flat.is_empty() => "(empty body)".to_string(),
-        None => flat,
-    }
 }
 
 #[cfg(test)]

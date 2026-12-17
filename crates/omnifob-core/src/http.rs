@@ -2,6 +2,8 @@
 
 use std::time::Duration;
 
+use anyhow::Context;
+
 /// How long to wait for a connection before giving up.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -48,7 +50,7 @@ pub(crate) async fn send_with_retry(
 ) -> reqwest::Result<reqwest::Response> {
     let mut attempt = 0;
     loop {
-        let response = make().send().await?;
+        let response = make().send().await.map_err(without_query)?;
         let status = response.status();
         let transient = status == reqwest::StatusCode::TOO_MANY_REQUESTS
             || matches!(status.as_u16(), 502..=504)
@@ -69,6 +71,29 @@ pub(crate) async fn send_with_retry(
         tokio::time::sleep(delay).await;
         attempt += 1;
     }
+}
+
+/// An error that names its URL without the query, where a page's
+/// continuation token or a session goes.
+fn without_query(mut e: reqwest::Error) -> reqwest::Error {
+    if let Some(url) = e.url_mut() {
+        url.set_query(None);
+    }
+    e
+}
+
+/// The JSON of an answer that may hold a token. Unlike
+/// `reqwest::Response::json`, its error never quotes the body.
+pub(crate) async fn json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+) -> anyhow::Result<T> {
+    crate::redact::from_json(response.bytes().await.map_err(without_query)?)
+        .context("unexpected answer")
+}
+
+/// What an error answer says, as [`crate::redact::provider_error`] shows it.
+pub(crate) async fn error_text(response: reqwest::Response) -> String {
+    crate::redact::provider_error(&response.text().await.unwrap_or_default())
 }
 
 /// Parses a `Retry-After` header value as delta-seconds or an RFC 2822 /
