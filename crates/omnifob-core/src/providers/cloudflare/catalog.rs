@@ -208,7 +208,7 @@ pub(super) fn read_catalog(integration: &str) -> anyhow::Result<Catalog> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Catalog::default()),
         Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
     };
-    serde_json::from_str(&text).with_context(|| {
+    crate::redact::from_json(&text).with_context(|| {
         format!(
             "{} is not a Cloudflare catalog omnifob can read; delete it to start over (tokens it tracks are then no longer cleaned up)",
             file.display()

@@ -239,7 +239,7 @@ pub struct SyncedProfiles {
 impl ProfileCache {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         match crate::files::retry_busy(|| std::fs::read_to_string(path)) {
-            Ok(text) => serde_json::from_str(&text).with_context(|| {
+            Ok(text) => crate::redact::from_json(&text).with_context(|| {
                 format!("parsing {}; delete it and run `fob sync`", path.display())
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),

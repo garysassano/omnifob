@@ -881,3 +881,30 @@ async fn discovery_evaluates_principal_org_id_via_describe_organization() {
         discovery.found[0].conditions
     );
 }
+
+/// The SDK's own error for an answer it cannot read holds the whole answer,
+/// which here is a set of credentials.
+#[tokio::test]
+async fn an_unreadable_sts_answer_does_not_show_the_credentials() {
+    let (_guard, server) = setup().await;
+    let config = config("");
+    login(&server, "broken", &config).await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetSessionToken"))
+        .respond_with(sts(
+            "GetSessionToken",
+            "<Credentials><AccessKeyId>ASIASENTINEL</AccessKeyId><SecretAccessKey>sentinel-7f3a</SecretAccessKey><SessionToken>sentinel-7f3a</SessionToken><Expiration>sentinel-7f3a</Expiration></Credentials>",
+        ))
+        .mount(&server)
+        .await;
+    let err = aws::iam::session_credentials("broken", &config, "broken/x/session", None, false)
+        .await
+        .unwrap_err();
+    let msg = format!("{:#}", anyhow::Error::from(err)).to_lowercase();
+    assert!(
+        !msg.contains("sentinel"),
+        "the credentials are in the error"
+    );
+    assert!(msg.contains("could not be read (http 200"), "{msg}");
+}

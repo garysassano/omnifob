@@ -158,7 +158,7 @@ pub fn decode_jwt_payload<T: serde::de::DeserializeOwned>(token: &str) -> anyhow
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload.trim_end_matches('='))
         .context("the token's payload is not base64url")?;
-    serde_json::from_slice(&bytes).context("the token's payload is not the expected JSON")
+    crate::redact::from_json(&bytes).context("the token's payload is not the expected JSON")
 }
 
 /// How long a connection may take to send its request. Browsers open

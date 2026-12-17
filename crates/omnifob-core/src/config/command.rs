@@ -13,7 +13,7 @@ use super::{opt_duration, parse_url};
 /// (`{"env": {...}, "expires_at": "<RFC 3339>"}`, as `fob creds` prints)
 /// or the AWS `credential_process` format. Credentials with an expiry are
 /// cached until then; credentials without one are fetched for each use.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CommandConfig {
@@ -57,6 +57,36 @@ pub struct CommandConfig {
     /// by default the system's.
     #[serde(default)]
     pub browser: Option<String>,
+}
+
+/// Without the program's arguments, which may hold a password or a key.
+impl std::fmt::Debug for CommandConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Taken apart, so a new key cannot be left out or shown unseen.
+        let Self {
+            command,
+            format,
+            account,
+            name,
+            timeout,
+            ttl,
+            region,
+            console,
+            browser,
+        } = self;
+        f.debug_struct("CommandConfig")
+            .field("program", &command.first())
+            .field("arguments", &command.len().saturating_sub(1))
+            .field("format", format)
+            .field("account", account)
+            .field("name", name)
+            .field("timeout", timeout)
+            .field("ttl", ttl)
+            .field("region", region)
+            .field("console", &console.as_deref().map(crate::redact::url))
+            .field("browser", browser)
+            .finish()
+    }
 }
 
 /// What a `command` integration's program prints.
@@ -222,13 +252,16 @@ mod tests {
             ),
             (
                 "command = [\"x\"]\nformat = \"yaml\"",
-                "unknown variant `yaml`",
+                "`format` in [integrations.c]: unknown variant, expected `omnifob` or `credential-process`",
             ),
             (
                 "command = [\"x\"]\nconsole = \"ftp://x\"",
                 "must be an http:// or https:// URL",
             ),
-            ("command = \"saml2aws script\"", "invalid type: string"),
+            (
+                "command = \"saml2aws script\"",
+                "`command` in [integrations.c]: invalid type, expected a sequence",
+            ),
         ] {
             let error = command(extra).unwrap_err();
             assert!(error.contains(message), "{extra}: {error}");

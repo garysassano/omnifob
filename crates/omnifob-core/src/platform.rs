@@ -2,6 +2,15 @@
 
 use std::sync::OnceLock;
 
+/// A command for a program of the system's that omnifob runs for itself,
+/// such as `powershell.exe`, without the vault's passphrase in its
+/// environment.
+pub(crate) fn command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.env_remove(crate::context::VAULT_PASSPHRASE_VAR);
+    command
+}
+
 /// Whether this is Linux under WSL, where Windows programs such as
 /// `powershell.exe` can be run. WSL's kernel names Microsoft in
 /// `/proc/version`; checked once per process.
@@ -87,6 +96,14 @@ fn is_executable(path: &std::path::Path) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn system_programs_do_not_get_the_passphrase() {
+        let removed = command("sh")
+            .get_envs()
+            .any(|(name, value)| name == crate::context::VAULT_PASSPHRASE_VAR && value.is_none());
+        assert!(removed);
+    }
 
     #[test]
     fn programs_are_found_on_path_without_running_them() {

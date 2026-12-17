@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
@@ -2312,8 +2313,10 @@ fn browser_child_records_its_url() {
     let Some(out) = std::env::var_os("OMNIFOB_E2E_BROWSER_OUT") else {
         return;
     };
+    // Whether it is there, never what it is.
+    let passphrase = std::env::var_os("OMNIFOB_VAULT_PASSPHRASE").is_some();
     let url = std::env::args().next_back().unwrap();
-    std::fs::write(out, url).unwrap();
+    std::fs::write(out, format!("{url} passphrase={passphrase}")).unwrap();
 }
 
 #[test]
@@ -2341,6 +2344,7 @@ token = ["STATUS_TOKEN"]
     let output = fob
         .command(&["console", "status"])
         .env("OMNIFOB_E2E_BROWSER_OUT", &out)
+        .env("OMNIFOB_VAULT_PASSPHRASE", "a vault passphrase")
         .output()
         .unwrap();
     let (stdout, stderr) = texts(&output);
@@ -2352,8 +2356,166 @@ token = ["STATUS_TOKEN"]
     }
     assert_eq!(
         std::fs::read_to_string(&out).unwrap(),
-        "https://console.example.test/home?a=1&b=two words"
+        "https://console.example.test/home?a=1&b=two words passphrase=false"
     );
+}
+
+/// No program fob starts is given the vault's passphrase: git, the
+/// clipboard tools, what finds the default browser and the system's opener
+/// are stand-ins here that record whether they got it, and fail the first
+/// time, so the ones fob falls back to run too.
+#[cfg(unix)]
+#[test]
+fn programs_fob_starts_do_not_get_the_vault_passphrase() {
+    use std::os::unix::fs::PermissionsExt;
+    let fob = Fob::new("passphrase-env");
+    fob.write_config(
+        "[integrations.t]\ntype = \"token\"\nconsole = \"https://console.example.test/\"\n[integrations.t.secrets]\ntoken = [\"T_TOKEN\"]\n",
+    );
+    fob.ok(&["sync"]);
+    let bin = fob.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = fob.root.join("log");
+    let readers = ["pbpaste", "powershell.exe", "wl-paste", "xclip", "xsel"];
+    let writers = ["pbcopy", "clip.exe", "wl-copy", "xclip", "xsel"];
+    let openers = ["xdg-open", "wslview"];
+    let others = [
+        "git",
+        "plutil",
+        "reg.exe",
+        "cmd.exe",
+        "wslpath",
+        "xdg-settings",
+    ];
+    for tool in readers
+        .iter()
+        .chain(&writers)
+        .chain(&openers)
+        .chain(&others)
+    {
+        let path = bin.join(tool);
+        let exit = u8::from(!openers.contains(tool));
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho \"{tool} ${{OMNIFOB_VAULT_PASSPHRASE+given}}\" >> '{}'\nexit {exit}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |args: &[&str]| -> Vec<String> {
+        let _ = std::fs::remove_file(&log);
+        // Only the stand-ins: nothing real may open.
+        fob.command(args)
+            .env("PATH", &bin)
+            .env_remove("BROWSER")
+            .env("OMNIFOB_VAULT_PASSPHRASE", "a vault passphrase")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        // The opener is not waited for.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let text = std::fs::read_to_string(&log).unwrap_or_default();
+            let opened = text
+                .lines()
+                .any(|l| openers.iter().any(|o| l.starts_with(o)));
+            let opens = args == ["console", "t"];
+            if !opens || opened || std::time::Instant::now() > deadline {
+                return text.lines().map(str::to_string).collect();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let mut cases = vec![
+        (vec!["add", "github"], vec!["git"]),
+        (
+            vec!["login", "t", "--from-clipboard"],
+            if cfg!(target_os = "macos") {
+                vec!["pbpaste"]
+            } else {
+                vec!["wl-paste", "xclip", "xsel"]
+            },
+        ),
+        (
+            vec!["console", "t", "--copy"],
+            if cfg!(target_os = "macos") {
+                vec!["pbcopy"]
+            } else {
+                vec!["wl-copy", "xclip", "xsel"]
+            },
+        ),
+    ];
+    // macOS's opener is found by its absolute path, so it has no stand-in.
+    if cfg!(target_os = "linux") {
+        cases.push((vec!["console", "t"], vec![]));
+    }
+    for (args, expected) in cases {
+        let ran = run(&args);
+        assert!(!ran.is_empty(), "fob {args:?} started nothing");
+        for tool in expected {
+            assert!(ran.contains(&format!("{tool} ")), "fob {args:?}: {ran:?}");
+        }
+        assert!(
+            !ran.iter().any(|line| line.ends_with("given")),
+            "fob {args:?}: {ran:?}"
+        );
+    }
+}
+
+/// The renewal fob starts in the background opens an encrypted vault whose
+/// passphrase came from the environment, while the helper it runs does not
+/// get the passphrase.
+#[cfg(unix)]
+#[test]
+fn a_background_renewal_opens_the_vault_and_its_helper_does_not_get_the_passphrase() {
+    use std::os::unix::fs::PermissionsExt;
+    let fob = Fob::new("renew-vault");
+    let log = fob.root.join("log");
+    let helper = fob.root.join("helper");
+    // Old enough to renew at the next use, and still handed out until then.
+    let expires = Timestamp::now() + SignedDuration::from_secs(6 * 60 + 20);
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\necho \"${{OMNIFOB_VAULT_PASSPHRASE+given}}\" >> '{}'\necho '{{\"env\":{{\"T\":\"x\"}},\"expires_at\":\"{expires}\"}}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fob.write_config(&format!(
+        "[integrations.c]\ntype = \"command\"\ncommand = ['{}']\n",
+        helper.display()
+    ));
+    let runs = || std::fs::read_to_string(&log).unwrap_or_default();
+    let exec = || {
+        let output = fob
+            .command(&["exec", "c/default/helper", "--", "/bin/sh", "-c", ":"])
+            .env(
+                "OMNIFOB_KEYRING",
+                format!("encrypted-file:{}", fob.root.join("vault").display()),
+            )
+            .env("OMNIFOB_VAULT_KEY_CACHE", "0")
+            .env("OMNIFOB_VAULT_PASSPHRASE", "a vault passphrase")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", texts(&output));
+    };
+    let wait_for = |count: usize| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while runs().lines().count() < count && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(runs().lines().count() >= count, "{:?}", runs());
+    };
+    exec();
+    exec();
+    // The second fetch can only be a renewal's: the command had one cached.
+    wait_for(2);
+    assert!(!runs().contains("given"), "{:?}", runs());
 }
 
 /// A broken config.toml or profiles.json must not break the shell's
@@ -5758,4 +5920,94 @@ fn cargo_credential_provider_serves_crates_io_and_custom_registries() {
             .contains("several crates.io profiles"),
         "{responses:?}"
     );
+}
+
+/// A config that does not load is reported by place and key, never by
+/// quoting the line, whatever the output: it may hold a client secret.
+#[test]
+fn a_broken_config_is_reported_without_its_values() {
+    let fob = Fob::new("config-redacted");
+    let gcp = |secret: &str| {
+        format!("[integrations.g]\ntype = \"gcp\"\nclient_id = \"id\"\nclient_secret = {secret}\n")
+    };
+    for (config, says) in [
+        // Broken syntax, a value of the wrong type, and one that is refused.
+        (gcp("sentinel-7f3a"), "line 4, column 17, `client_secret`: "),
+        (
+            gcp("\"sentinel-7f3a"),
+            "line 4, column ",
+        ),
+        (
+            gcp("[\"sentinel-7f3a\"]"),
+            "`client_secret` in [integrations.g]: invalid type, expected a string",
+        ),
+        (
+            "[integrations.t]\ntype = \"token\"\nsecrets = { key = \"sentinel-7f3a\" }\n".to_string(),
+            "`secrets.key` in [integrations.t]: invalid type, expected a sequence",
+        ),
+        (
+            "[integrations.t]\ntype = \"token\"\nsecrets = { key = [\"sentinel-7f3a\"] }\n".to_string(),
+            "secrets.key[0] is not an environment variable name",
+        ),
+        (
+            "[integrations.t]\ntype = \"token\"\npreset = \"hetzner\"\nverify_url = \"http://u:sentinel-7f3a@x.test/me?k=sentinel-7f3a\"\n".to_string(),
+            "verify_url 'http://x.test/me' must be an https:// URL",
+        ),
+    ] {
+        fob.write_config(&config);
+        let outputs = [
+            fob.run(&["config", "check"]),
+            fob.run(&["config", "check", "--json"]),
+            fob.run_as_agent(&["config", "check"]),
+            fob.run_as_agent(&["exec", "g/x/y", "--", "true"]),
+            fob.run(&["rename", "g", "h"]),
+            fob.command(&["status", "--json"])
+                .env("OMNIFOB_LOG", "trace")
+                .output()
+                .unwrap(),
+        ];
+        for (i, output) in outputs.iter().enumerate() {
+            let (stdout, stderr) = texts(output);
+            let all = format!("{stdout}{stderr}");
+            // Neither assertion prints the output, which may hold the value.
+            assert!(!all.contains("sentinel"), "output {i} for {says}");
+            if i < 3 {
+                assert!(!output.status.success(), "output {i} for {says}");
+                assert!(all.contains(says), "output {i} lacks {says}");
+            }
+        }
+    }
+}
+
+/// A stored sign-in that cannot be read is warned about without its value.
+#[test]
+fn an_unreadable_sign_in_is_reported_without_its_values() {
+    let fob = Fob::new("stored-redacted");
+    fob.write_config("[integrations.t]\ntype = \"token\"\npreset = \"hetzner\"\n");
+    for stored in [
+        json!("sentinel-7f3a"),
+        json!({ "token": ["sentinel-7f3a"] }),
+    ] {
+        fob.put_secret("token/t/secrets", &stored);
+        for args in [
+            &["status", "--json"][..],
+            &["creds", "t/default/hetzner"],
+            &["check", "--json"],
+        ] {
+            let output = fob
+                .command(args)
+                .env("OMNIFOB_ERROR_FORMAT", "json")
+                .output()
+                .unwrap();
+            let (stdout, stderr) = texts(&output);
+            assert!(
+                !format!("{stdout}{stderr}").contains("sentinel"),
+                "fob {args:?}"
+            );
+            if args[0] == "creds" {
+                assert!(stderr.contains("ignoring keychain entry 'token/t/secrets'"));
+                assert!(stderr.contains("invalid type, expected a "));
+            }
+        }
+    }
 }

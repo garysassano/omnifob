@@ -355,3 +355,26 @@ async fn a_sign_in_belongs_to_the_client_it_went_through() {
         .await;
     assert!(cloudflare_oauth::revoke("cf").await.unwrap());
 }
+
+#[tokio::test]
+async fn a_malformed_token_answer_does_not_show_the_token() {
+    let (_scratch, _serial, server) = setup().await;
+    for body in [
+        json!({ "access_token": ["sentinel-7f3a"], "expires_in": 3600 }),
+        json!({ "access_token": "a", "expires_in": "sentinel-7f3a" }),
+    ] {
+        server.reset().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        signed_in("access-1", "refresh-1", SignedDuration::from_secs(-30));
+        let err = cloudflare_oauth::access_token("cf", &config())
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#} {err:?}");
+        assert!(!msg.contains("sentinel"), "the token is in the error");
+        assert!(msg.contains("unexpected token response"));
+    }
+}

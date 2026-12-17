@@ -318,7 +318,10 @@ mod tests {
         assert!(github("sign_in = \"token\"\ntoken = \"classic\"").is_ok());
         assert!(github("sign_in = \"token\"").is_ok());
         let error = github("sign_in = \"app\"").unwrap_err();
-        assert!(error.contains("unknown variant `app`"), "{error}");
+        assert!(
+            error.contains("`sign_in` in [integrations.g]: unknown variant, expected"),
+            "{error}"
+        );
         let parsed = Config::parse(
             "[integrations.g]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"token\"\n",
         )
@@ -356,7 +359,10 @@ mod tests {
             );
         }
         let error = github("sign_in = \"token\"\ntoken = \"oauth\"").unwrap_err();
-        assert!(error.contains("unknown variant `oauth`"), "{error}");
+        assert!(
+            error.contains("`token` in [integrations.g]: unknown variant, expected"),
+            "{error}"
+        );
         let error = github("oauth_app = \"own\"\nclient_id = \"a b\"").unwrap_err();
         assert!(error.contains("is not an OAuth app's client ID"), "{error}");
         let error = github("host = \"ghe.example.com\"").unwrap_err();
@@ -446,7 +452,10 @@ mod tests {
             "{error}"
         );
         let error = app("oauth_app = \"gh\"").unwrap_err();
-        assert!(error.contains("unknown variant `gh`"), "{error}");
+        assert!(
+            error.contains("`oauth_app` in [integrations.g]: unknown variant, expected"),
+            "{error}"
+        );
     }
 
     #[test]

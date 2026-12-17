@@ -184,8 +184,7 @@ pub async fn console_url(
         };
         bail!("the AWS federation endpoint refused a console sign-in token (HTTP {status}){hint}");
     }
-    let token: SigninToken = response
-        .json()
+    let token: SigninToken = crate::http::json(response)
         .await
         .context("reading the console sign-in token")?;
 
