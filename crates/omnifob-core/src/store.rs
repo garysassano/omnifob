@@ -10,10 +10,13 @@
 //! (see `wsl`), so they survive reboots; keyutils stays the fast cache.
 //! `OMNIFOB_KEYRING` forces a store: `keychain`, `windows`, `secret-service`
 //! or `keyutils`, or `encrypted-file` for files encrypted with a passphrase
-//! (see [`vault`]), which survive reboots where no keychain does. For tests
-//! of the command line only,
-//! `test-plaintext-files:<absolute dir>` keeps secrets unencrypted in files
-//! (see [`test_files`]).
+//! (see [`vault`]), which survive reboots where no keychain does. Any other
+//! name is an error, never the platform's store.
+//!
+//! The end-to-end tests keep secrets unencrypted in files, with
+//! `test-plaintext-files:<absolute dir>`. Only builds with the
+//! `test-plaintext-store` feature have that store: those that also build
+//! omnifob's own tests.
 
 use std::sync::{Arc, OnceLock};
 
@@ -24,7 +27,13 @@ use serde::de::DeserializeOwned;
 
 use crate::Context;
 
+#[cfg(any(test, feature = "test-plaintext-store"))]
+pub mod test_files;
 pub mod vault;
+
+/// What the name of the plaintext store for tests starts with. Every build
+/// knows it, so that one without the store can say so.
+const TEST_FILES: &str = "test-plaintext-files";
 
 const SERVICE: &str = "omnifob";
 
@@ -35,9 +44,8 @@ pub enum Keychain {
     /// else the Secret Service, falling back to keyutils on Linux.
     Native,
     /// A store by the name `OMNIFOB_KEYRING` gives it: `keychain`,
-    /// `windows`, `secret-service`, `keyutils`, `encrypted-file` (see
-    /// [`vault`]), or, for tests of the command
-    /// line only, `test-plaintext-files:<absolute dir>` ([`test_files`]).
+    /// `windows`, `secret-service`, `keyutils` or `encrypted-file` (see
+    /// [`vault`]).
     Named(String),
     /// In memory, for tests: never touches the real keychain, and forgets
     /// everything with the context.
@@ -52,8 +60,14 @@ pub enum Keychain {
 impl Keychain {
     /// The store `OMNIFOB_KEYRING` names, else the platform's.
     pub fn from_env() -> Self {
-        match std::env::var("OMNIFOB_KEYRING") {
-            Ok(name) if !name.is_empty() => Self::Named(name),
+        Self::from_value(std::env::var_os("OMNIFOB_KEYRING").as_deref())
+    }
+
+    /// Anything but an empty value names a store, also what is not Unicode
+    /// and so names none: the platform's is not a substitute.
+    fn from_value(value: Option<&std::ffi::OsStr>) -> Self {
+        match value {
+            Some(name) if !name.is_empty() => Self::Named(name.to_string_lossy().into_owned()),
             _ => Self::Native,
         }
     }
@@ -167,14 +181,8 @@ fn use_named_store(cx: &Context, name: &str) -> anyhow::Result<Arc<CredentialSto
 }
 
 fn use_store(name: &str) -> anyhow::Result<Arc<CredentialStore>> {
-    if let Some(rest) = name.strip_prefix(test_files::NAME) {
-        let dir = test_files::dir(rest)?;
-        let store = test_files::Store::new(&dir)?;
-        tracing::warn!(
-            "OMNIFOB_KEYRING keeps secrets UNENCRYPTED in {}; it is for tests only",
-            dir.display()
-        );
-        return Ok(store as Arc<CredentialStore>);
+    if let Some(rest) = name.strip_prefix(TEST_FILES) {
+        return open_test_files(rest);
     }
     Ok(match name {
         #[cfg(target_os = "macos")]
@@ -195,6 +203,25 @@ fn use_store(name: &str) -> anyhow::Result<Arc<CredentialStore>> {
         "keyutils" => linux_keyutils_keyring_store::Store::new()? as Arc<CredentialStore>,
         other => bail!("keychain store '{other}' is not available on this platform"),
     })
+}
+
+#[cfg(any(test, feature = "test-plaintext-store"))]
+fn open_test_files(rest: &str) -> anyhow::Result<Arc<CredentialStore>> {
+    let dir = test_files::dir(rest)?;
+    let store = test_files::Store::new(&dir)?;
+    tracing::warn!(
+        "OMNIFOB_KEYRING keeps secrets UNENCRYPTED in {}; it is for tests only",
+        dir.display()
+    );
+    Ok(store as Arc<CredentialStore>)
+}
+
+#[cfg(not(any(test, feature = "test-plaintext-store")))]
+fn open_test_files(_: &str) -> anyhow::Result<Arc<CredentialStore>> {
+    bail!(
+        "OMNIFOB_KEYRING={TEST_FILES} keeps secrets unencrypted, and only omnifob's own test builds have it; for files encrypted with a passphrase, use {}",
+        vault::NAME
+    )
 }
 
 fn entry(store: &Selected, key: &str) -> anyhow::Result<Entry> {
@@ -389,11 +416,9 @@ pub fn delete_original(old: &str, copy: &str) -> anyhow::Result<()> {
 pub fn description() -> anyhow::Result<String> {
     let cx = Context::current();
     let store = &cx.store()?.name;
-    if let Some(rest) = store.strip_prefix(test_files::NAME) {
-        return Ok(format!(
-            "unencrypted files in {} (tests only)",
-            test_files::dir(rest)?.display()
-        ));
+    if let Some(rest) = store.strip_prefix(TEST_FILES) {
+        let dir = rest.trim_start_matches(':');
+        return Ok(format!("unencrypted files in {dir} (tests only)"));
     }
     if let Some(rest) = store.strip_prefix(vault::NAME) {
         return Ok(format!(
@@ -799,187 +824,6 @@ mod wsl {
     }
 }
 
-/// A store of plaintext files, for end-to-end tests of the command line
-/// only: `OMNIFOB_KEYRING=test-plaintext-files:<absolute dir>`.
-///
-/// Tests run the `fob` binary, so each command is a new process and the
-/// in-memory store ([`Keychain::Memory`]) would forget everything between
-/// commands; this store keeps secrets where the next command finds them,
-/// without touching the real keychain. It does not protect them at all:
-/// every secret is written unencrypted, one file per key, named by
-/// [`crate::files::key_file`] (so `aws-sso/acme/token` is
-/// `aws-sso%2Facme%2Ftoken`). To keep it from being
-/// chosen by accident, it needs an absolute directory, says so on stderr
-/// whenever it is used, and on Unix creates the directory `0700` and the
-/// files `0600`. Never use it for real credentials.
-pub mod test_files {
-    use std::any::Any;
-    use std::collections::HashMap;
-    use std::path::{Path, PathBuf};
-    use std::sync::Arc;
-
-    use anyhow::bail;
-    use keyring_core::api::{CredentialApi, CredentialStoreApi};
-    use keyring_core::{Credential, Entry, Error, Result};
-
-    /// What `OMNIFOB_KEYRING` starts with to choose this store.
-    pub const NAME: &str = "test-plaintext-files";
-
-    /// The directory from what follows [`NAME`] in `OMNIFOB_KEYRING`, which
-    /// must be `:<absolute dir>`.
-    pub fn dir(rest: &str) -> anyhow::Result<PathBuf> {
-        let Some(dir) = rest.strip_prefix(':').filter(|d| !d.is_empty()) else {
-            bail!(
-                "OMNIFOB_KEYRING={NAME}{rest} needs a directory: {NAME}:<absolute dir> (for tests only; it stores secrets unencrypted)"
-            );
-        };
-        let dir = PathBuf::from(dir);
-        if !dir.is_absolute() {
-            bail!(
-                "OMNIFOB_KEYRING={NAME}:{} needs an absolute directory",
-                dir.display()
-            );
-        }
-        Ok(dir)
-    }
-
-    #[derive(Debug)]
-    pub struct Store {
-        dir: PathBuf,
-    }
-
-    impl Store {
-        pub fn new(dir: &Path) -> anyhow::Result<Arc<Self>> {
-            crate::files::create_private_dir(dir)?;
-            Ok(Arc::new(Self {
-                dir: dir.to_path_buf(),
-            }))
-        }
-    }
-
-    impl CredentialStoreApi for Store {
-        fn vendor(&self) -> String {
-            "omnifob test-plaintext-files".to_string()
-        }
-
-        fn id(&self) -> String {
-            self.dir.display().to_string()
-        }
-
-        fn build(
-            &self,
-            service: &str,
-            user: &str,
-            _modifiers: Option<&HashMap<&str, &str>>,
-        ) -> Result<Entry> {
-            Ok(Entry::new_with_credential(Arc::new(File {
-                service: service.to_string(),
-                user: user.to_string(),
-                path: crate::files::key_file(&self.dir, user, ""),
-            })))
-        }
-
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-    }
-
-    #[derive(Debug)]
-    struct File {
-        service: String,
-        user: String,
-        path: PathBuf,
-    }
-
-    fn platform(e: std::io::Error) -> Error {
-        Error::PlatformFailure(Box::new(e))
-    }
-
-    impl CredentialApi for File {
-        /// Writes a temporary file and renames it over the old one, so a
-        /// command reading at the same time never sees half a secret.
-        fn set_secret(&self, secret: &[u8]) -> Result<()> {
-            crate::files::write_private(&self.path, secret)
-                .map_err(|e| Error::PlatformFailure(e.into()))
-        }
-
-        fn get_secret(&self) -> Result<Vec<u8>> {
-            match std::fs::read(&self.path) {
-                Ok(secret) => Ok(secret),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::NoEntry),
-                Err(e) => Err(platform(e)),
-            }
-        }
-
-        fn delete_credential(&self) -> Result<()> {
-            match std::fs::remove_file(&self.path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::NoEntry),
-                Err(e) => Err(platform(e)),
-            }
-        }
-
-        fn get_credential(&self) -> Result<Option<Arc<Credential>>> {
-            self.get_secret().map(|_| None)
-        }
-
-        fn get_specifiers(&self) -> Option<(String, String)> {
-            Some((self.service.clone(), self.user.clone()))
-        }
-
-        fn as_any(&self) -> &dyn Any {
-            self
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-
-        #[test]
-        fn the_directory_must_be_given_and_absolute() {
-            for rest in ["", ":", "x", ":relative/dir"] {
-                assert!(dir(rest).is_err(), "{rest:?}");
-            }
-            let absolute = std::env::temp_dir().join("omnifob-test-files");
-            let rest = format!(":{}", absolute.display());
-            assert_eq!(dir(&rest).unwrap(), absolute);
-        }
-
-        #[test]
-        fn secrets_are_kept_in_private_files() {
-            let root =
-                std::env::temp_dir().join(format!("omnifob-test-files-{}", std::process::id()));
-            let _ = std::fs::remove_dir_all(&root);
-            let dir = root.join("keyring");
-            let store = Store::new(&dir).unwrap();
-            let entry = store.build("omnifob", "aws-sso/acme/token", None).unwrap();
-            assert!(matches!(entry.get_password(), Err(Error::NoEntry)));
-            entry.set_password("{\"a\":1}").unwrap();
-            entry.set_password("{\"a\":2}").unwrap();
-            assert_eq!(entry.get_password().unwrap(), "{\"a\":2}");
-            let path = dir.join("aws-sso%2Facme%2Ftoken");
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"a\":2}");
-            let names: Vec<_> = std::fs::read_dir(&dir)
-                .unwrap()
-                .map(|e| e.unwrap().file_name())
-                .collect();
-            assert_eq!(names, ["aws-sso%2Facme%2Ftoken"], "no temporary files");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-                assert_eq!(mode(&dir), 0o700);
-                assert_eq!(mode(&path), 0o600);
-            }
-            entry.delete_credential().unwrap();
-            assert!(matches!(entry.delete_credential(), Err(Error::NoEntry)));
-            assert!(!path.exists());
-            std::fs::remove_dir_all(&root).unwrap();
-        }
-    }
-}
-
 /// An exclusive lock shared by every omnifob process on this machine,
 /// released when dropped. It guards read-modify-write of a stored value, such
 /// as renewing a session with a refresh token that only works once.
@@ -1150,6 +994,56 @@ pub fn credentials_key(profile_id: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A name that is no store's is an error: secrets never go to the
+    /// platform's store instead, nor anywhere else.
+    #[test]
+    fn a_store_is_the_one_named_or_an_error() {
+        use super::Keychain;
+        use std::ffi::OsStr;
+
+        let state = std::env::temp_dir().join(format!("omnifob-named-{}", std::process::id()));
+        let opens = |keychain: Keychain| {
+            let cx = crate::Context::builder()
+                .keychain(keychain)
+                .state_dir(&state)
+                .build();
+            cx.store().map(|store| store.name().to_string())
+        };
+        for name in [
+            "keychan",
+            "Keychain",
+            "keyutils ",
+            "memory",
+            "plaintext",
+            "test-plaintext-files",
+            "test-plaintext-files:relative",
+            "encrypted-files",
+            "encrypted-file:relative",
+        ] {
+            let keychain = Keychain::from_value(Some(OsStr::new(name)));
+            let opened = opens(keychain);
+            assert!(opened.is_err(), "{name}: {opened:?}");
+            assert!(!state.exists(), "{name}");
+        }
+        assert_eq!(opens(Keychain::Memory).unwrap(), "memory");
+        let custom = Keychain::Custom {
+            name: "mine".into(),
+            store: keyring_core::mock::Store::new().unwrap(),
+        };
+        assert_eq!(opens(custom).unwrap(), "mine");
+
+        // Only nothing at all means the platform's store.
+        for nothing in [None, Some(OsStr::new(""))] {
+            assert!(matches!(Keychain::from_value(nothing), Keychain::Native));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let name = Keychain::from_value(Some(OsStr::from_bytes(b"key\xff")));
+            assert!(opens(name).is_err());
+        }
+    }
+
     #[test]
     #[cfg(target_os = "linux")]
     fn the_secret_service_is_skipped_only_without_a_bus_socket() {

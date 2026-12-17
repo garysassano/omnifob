@@ -30,6 +30,10 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [dev-dependencies]
+# The tests run the `fob` that Cargo builds with them, which gets the
+# plaintext store this way; no other build does. Without a version, the entry
+# is left out of the published crate.
+omnifob-core = { path = "../omnifob-core", features = ["test-plaintext-store"] }
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 wiremock.workspace = true
 

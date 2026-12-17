@@ -80,8 +80,19 @@ jobs:
           dir="target/$TARGET/release"
           ext=""
           [[ "$TARGET" == *windows* ]] && ext=".exe"
+          # Only test builds may have the store that keeps secrets unencrypted.
+          scratch=$(mktemp -d)
+          plain="$scratch/plain"
+          [[ "$TARGET" == *windows* ]] && plain=$(cygpath -m "$plain")
+          touch "$scratch/config.toml"
           for bin in fob omnifob; do
             "$dir/$bin$ext" --version
+            if output=$(OMNIFOB_CONFIG="$scratch/config.toml" XDG_STATE_HOME="$scratch/state" \
+              OMNIFOB_KEYRING="test-plaintext-files:$plain" "$dir/$bin$ext" status 2>&1) ||
+              [[ "$output" != *"only omnifob's own test builds have it"* || -e "$scratch/plain" ]]; then
+              echo "::error::$TARGET $bin does not refuse the plaintext test store: $output"
+              exit 1
+            fi
             if [[ "$TARGET" == *musl* ]]; then
               # Captured first, so a readelf failure stops the step.
               headers=$(readelf -l "$dir/$bin")
