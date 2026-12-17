@@ -33,32 +33,6 @@ use tokio::sync::oneshot;
 
 use crate::{agent, browser, clipboard, interactive, logging};
 
-/// Header style for interactive sign-in screens.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LoginStyle {
-    /// Small gradient half-block key-fob mark + title line.
-    Pixel,
-    /// Single crisp header line (`◆ fob · Sign in to ...`).
-    Compact,
-    /// No header — go straight to the prompt.
-    Minimal,
-}
-
-impl LoginStyle {
-    /// Reads the preview override `OMNIFOB_LOGIN_STYLE`, defaulting to `Compact`.
-    pub(crate) fn current() -> Self {
-        match std::env::var("OMNIFOB_LOGIN_STYLE")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some(s) if s.eq_ignore_ascii_case("pixel") => Self::Pixel,
-            Some(s) if s.eq_ignore_ascii_case("minimal") => Self::Minimal,
-            _ => Self::Compact,
-        }
-    }
-}
-
 /// How `fob login` opens sign-in URLs on this machine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OpenMode {
@@ -382,107 +356,27 @@ fn pad_to(text: &str, width: usize) -> String {
     }
 }
 
-fn render_pixel_logo(p: Palette) -> String {
-    const GRID: [&str; 10] = [
-        "   ████   ",
-        "  ██  ██  ",
-        "  ██  ██  ",
-        " ████████ ",
-        "██████████",
-        "████  ████",
-        "████  ████",
-        "██████████",
-        " ████████ ",
-        "  ██████  ",
-    ];
-    const PALETTE: [(u8, u8, u8); 10] = [
-        (251, 191, 36),
-        (251, 146, 60),
-        (244, 114, 182),
-        (192, 132, 252),
-        (129, 140, 248),
-        (96, 165, 250),
-        (56, 189, 248),
-        (34, 211, 238),
-        (45, 212, 191),
-        (52, 211, 153),
-    ];
-
-    let mut out = String::new();
-    for y in (0..GRID.len()).step_by(2) {
-        let top: Vec<char> = GRID[y].chars().collect();
-        let bot: Vec<char> = GRID[y + 1].chars().collect();
-        let (tr, tg, tb) = PALETTE[y];
-        let (br, bg, bb) = PALETTE[y + 1];
-        out.push(' ');
-        for x in 0..top.len() {
-            let t_on = top[x] == '█';
-            let b_on = bot[x] == '█';
-            match (t_on, b_on) {
-                (true, true) if p.truecolor => {
-                    out.push_str(&format!(
-                        "\x1b[38;2;{tr};{tg};{tb};48;2;{br};{bg};{bb}m▀\x1b[0m"
-                    ));
-                }
-                (true, false) if p.truecolor => {
-                    out.push_str(&format!("\x1b[38;2;{tr};{tg};{tb}m▀\x1b[0m"));
-                }
-                (false, true) if p.truecolor => {
-                    out.push_str(&format!("\x1b[38;2;{br};{bg};{bb}m▄\x1b[0m"));
-                }
-                (true, true) => out.push_str(&format!("{}█{}", p.accent(), p.reset())),
-                (true, false) => out.push_str(&format!("{}▀{}", p.accent(), p.reset())),
-                (false, true) => out.push_str(&format!("{}▄{}", p.accent(), p.reset())),
-                (false, false) => out.push(' '),
-            }
-        }
-        out.push('\n');
-    }
-    out
-}
-
+/// The line above a sign-in screen: `◆ fob · Sign in to acme (GitHub)`.
 pub(crate) fn render_header(header: &ScreenHeader) -> String {
     let p = Palette::detect();
     let step_suffix = match &header.step {
         Some(step) => format!("  {}({step}){}", p.muted(), p.reset()),
         None => String::new(),
     };
-    match LoginStyle::current() {
-        LoginStyle::Pixel => {
-            let logo = render_pixel_logo(p);
-            format!(
-                "\n{logo}\n{}fob{} {}·{} Sign in to {}{}{} {}({}){}{step_suffix}\n\n",
-                p.bold(),
-                p.reset(),
-                p.muted(),
-                p.reset(),
-                p.bold(),
-                header.integration,
-                p.reset(),
-                p.muted(),
-                header.provider,
-                p.reset(),
-            )
-        }
-        LoginStyle::Compact => format!(
-            "\n{}{}◆ fob{} {}·{} Sign in to {}{}{} {}({}){}{step_suffix}\n\n",
-            p.bold(),
-            p.accent(),
-            p.reset(),
-            p.muted(),
-            p.reset(),
-            p.bold(),
-            header.integration,
-            p.reset(),
-            p.muted(),
-            header.provider,
-            p.reset(),
-        ),
-        LoginStyle::Minimal => match &header.step {
-            Some(step) => format!("\n{}{step}{}\n\n", p.muted(), p.reset()),
-            None => "\n".to_string(),
-        },
-    }
+    format!(
+        "\n{}{}◆ fob{} {}·{} Sign in to {}{}{} {}({}){}{step_suffix}\n\n",
+        p.bold(),
+        p.accent(),
+        p.reset(),
+        p.muted(),
+        p.reset(),
+        p.bold(),
+        header.integration,
+        p.reset(),
+        p.muted(),
+        header.provider,
+        p.reset(),
+    )
 }
 
 /// Live state for rendering the compact Link / Code / Browser card.
