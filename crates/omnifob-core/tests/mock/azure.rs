@@ -51,7 +51,7 @@ fn id_token() -> String {
     format!("h.{payload}.s")
 }
 
-fn tokens(access: &str, refresh: &str) -> ResponseTemplate {
+pub fn tokens(access: &str, refresh: &str) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(json!({
         "token_type": "Bearer",
         "access_token": access,
@@ -249,7 +249,9 @@ async fn discovery_walks_tenants_and_skips_refusing_ones() {
         .mount(&server)
         .await;
 
-    let profiles = azure::discover("work", &azure_config("")).await.unwrap();
+    let profiles = azure::discover("work", &azure_config(""), &[])
+        .await
+        .unwrap();
     let ids: Vec<_> = profiles.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(
         ids,
@@ -270,7 +272,7 @@ async fn discovery_walks_tenants_and_skips_refusing_ones() {
     );
 
     // A config now naming another tenant needs a new sign-in.
-    let err = azure::discover("work", &azure_config("tenant = \"contoso.example\""))
+    let err = azure::discover("work", &azure_config("tenant = \"contoso.example\""), &[])
         .await
         .unwrap_err();
     assert!(
@@ -280,16 +282,21 @@ async fn discovery_walks_tenants_and_skips_refusing_ones() {
 }
 
 /// Subscription lists overlap, merge in tenant order, and a guest tenant
-/// whose list fails is skipped rather than failing the whole discovery.
+/// whose list fails for now keeps what was known of it rather than failing
+/// the whole discovery. One that refuses the listing is skipped.
 #[tokio::test]
-async fn discovery_lists_tenants_together_and_skips_failing_lists() {
+async fn discovery_lists_tenants_together_and_keeps_those_that_fail_for_now() {
     const FAILING: &str = "44444444-4444-4444-4444-444444444444";
+    const MALFORMED: &str = "55555555-5555-5555-5555-555555555555";
+    const EMPTY: &str = "66666666-6666-6666-6666-666666666666";
     let (_guard, server) = setup().await;
     device_login(&server).await;
     for (tenant, used, access, rotated) in [
         (HOME, "refresh-1", "home-2", "refresh-2"),
         (GUEST, "refresh-2", "guest-1", "refresh-3"),
         (FAILING, "refresh-3", "failing-1", "refresh-4"),
+        (MALFORMED, "refresh-4", "malformed-1", "refresh-5"),
+        (EMPTY, "refresh-5", "empty-1", "refresh-6"),
     ] {
         Mock::given(method("POST"))
             .and(path(format!("/{tenant}/oauth2/v2.0/token")))
@@ -302,12 +309,13 @@ async fn discovery_lists_tenants_together_and_skips_failing_lists() {
     Mock::given(method("GET"))
         .and(path("/tenants"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "value": [{ "tenantId": HOME }, { "tenantId": GUEST }, { "tenantId": FAILING }],
+            "value": [{ "tenantId": HOME }, { "tenantId": GUEST }, { "tenantId": FAILING }, { "tenantId": MALFORMED }, { "tenantId": EMPTY }],
         })))
         .mount(&server)
         .await;
     let delay = std::time::Duration::from_millis(1000);
     for (token, subs) in [
+        ("empty-1", json!([])),
         (
             "home-2",
             json!([{ "subscriptionId": "sub-a", "displayName": "Prod" }]),
@@ -336,8 +344,32 @@ async fn discovery_lists_tenants_together_and_skips_failing_lists() {
         .mount(&server)
         .await;
 
+    // A successful HTTP status with a missing list is not an empty list.
+    Mock::given(method("GET"))
+        .and(path("/subscriptions"))
+        .and(header("authorization", "Bearer malformed-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let known = [
+        ("Partner Three", MALFORMED),
+        ("Cleared", EMPTY),
+        ("Partner Two", FAILING),
+        ("Left Behind", GUEST),
+    ]
+    .map(|(name, tenant_id)| {
+        let target = Target::Azure {
+            subscription_id: format!("sub-{name}"),
+            subscription_name: name.into(),
+            tenant_id: tenant_id.into(),
+        };
+        omnifob_core::Profile::new("work", name, "user", target)
+    });
     let started = std::time::Instant::now();
-    let profiles = azure::discover("work", &azure_config("")).await.unwrap();
+    let profiles = azure::discover("work", &azure_config(""), &known)
+        .await
+        .unwrap();
     let elapsed = started.elapsed();
     let found: Vec<_> = profiles
         .iter()
@@ -348,12 +380,45 @@ async fn discovery_lists_tenants_together_and_skips_failing_lists() {
         .collect();
     assert_eq!(
         found,
-        [("work/prod/user", HOME), ("work/partner/user", GUEST)]
+        [
+            ("work/prod/user", HOME),
+            ("work/partner/user", GUEST),
+            ("work/partner-two/user", FAILING),
+            ("work/partner-three/user", MALFORMED)
+        ]
     );
     assert!(
         elapsed < delay * 2,
         "the lists did not overlap: {elapsed:?}"
     );
+}
+
+/// A `nextLink` back to a page already read fails the listing, and is not
+/// shown.
+#[tokio::test]
+async fn a_next_link_that_leads_back_is_not_followed() {
+    let (_guard, server) = setup().await;
+    device_login(&server).await;
+    Mock::given(method("POST"))
+        .and(path(format!("/{HOME}/oauth2/v2.0/token")))
+        .respond_with(tokens("home-2", "refresh-2"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/tenants"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "value": [{ "tenantId": HOME }],
+            "nextLink": format!("{}/tenants?$skiptoken=secret", server.uri()),
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let error = azure::discover("work", &azure_config(""), &[])
+        .await
+        .unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("did not finish"), "{error}");
+    assert!(!error.contains("secret"), "{error}");
 }
 
 #[tokio::test]
@@ -382,7 +447,7 @@ async fn a_next_link_to_another_host_is_not_followed() {
         .mount(&server)
         .await;
 
-    let err = azure::discover("work", &azure_config(""))
+    let err = azure::discover("work", &azure_config(""), &[])
         .await
         .unwrap_err()
         .to_string();
@@ -726,7 +791,9 @@ async fn discovery_follows_the_tenant_list_across_pages() {
             .mount(&server)
             .await;
     }
-    let profiles = azure::discover("work", &azure_config("")).await.unwrap();
+    let profiles = azure::discover("work", &azure_config(""), &[])
+        .await
+        .unwrap();
     let ids: Vec<_> = profiles.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(ids, ["work/prod/user", "work/partner/user"]);
 }
@@ -823,7 +890,7 @@ async fn exclude_tenants_and_sovereign_cloud_endpoints_work() {
         .mount(&server)
         .await;
     // GUEST is excluded so no token exchange happens for it.
-    let profiles = azure::discover("gov", &gov).await.unwrap();
+    let profiles = azure::discover("gov", &gov, &[]).await.unwrap();
     assert_eq!(profiles.len(), 1);
     assert_eq!(profiles[0].id, "gov/govsub/user");
 

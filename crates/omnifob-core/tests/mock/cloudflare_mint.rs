@@ -1746,6 +1746,87 @@ async fn discovery_reads_every_page_of_accounts() {
     }
 }
 
+/// Cloudflare's numbered pages end at the total, an empty page, or a page
+/// not full when there is no total. A server that ignores `page` is found
+/// out, and an account on two pages is listed once.
+#[tokio::test]
+async fn an_account_listing_ends_or_fails() {
+    let accounts = |ids: std::ops::Range<u32>| -> Vec<Value> {
+        ids.map(|i| json!({ "id": format!("acct-{i}"), "name": format!("acct-{i}") }))
+            .collect()
+    };
+    let total = |n: u32| json!({ "total_pages": n });
+    // The pages answered, the last one for every page after it, and how many
+    // accounts come of how many requests.
+    for (case, pages, found, requests) in [
+        (
+            "overlapping, with a growing total",
+            vec![
+                (accounts(0..50), total(2)),
+                (accounts(49..99), total(3)),
+                (accounts(99..100), total(3)),
+            ],
+            Some(100),
+            3,
+        ),
+        (
+            "fewer than the total says",
+            vec![(accounts(0..50), total(9)), (vec![], total(9))],
+            Some(50),
+            2,
+        ),
+        (
+            "no total",
+            vec![(accounts(0..50), json!({})), (accounts(50..60), json!({}))],
+            Some(60),
+            2,
+        ),
+        (
+            "no total, and no pages",
+            vec![(accounts(0..50), json!({}))],
+            Some(50),
+            2,
+        ),
+        (
+            "the same page for ever",
+            vec![(accounts(0..50), total(9))],
+            None,
+            2,
+        ),
+    ] {
+        let cf = SignedIn::new("account-listing").await;
+        for (i, (accounts, info)) in pages.iter().enumerate() {
+            let body = json!({
+                "success": true, "errors": [], "messages": [],
+                "result": accounts, "result_info": info,
+            });
+            let mock = Mock::given(method("GET"))
+                .and(path("/accounts"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .with_priority(i as u8 + 1);
+            match i + 1 == pages.len() {
+                true => mock.mount(&cf.server).await,
+                false => mock.up_to_n_times(1).mount(&cf.server).await,
+            }
+        }
+        let listed = cloudflare::discover("cf", cf.config()).await;
+        match found {
+            Some(count) => {
+                let reads = listed.unwrap();
+                let reads = reads.iter().filter(|p| p.id.ends_with("/read")).count();
+                assert_eq!(reads, count, "{case}");
+            }
+            None => {
+                let error = format!("{:#}", listed.unwrap_err());
+                assert!(error.contains("did not finish"), "{case}: {error}");
+            }
+        }
+        let asked = cf.server.received_requests().await.unwrap();
+        let asked = asked.iter().filter(|r| r.url.path() == "/accounts").count();
+        assert_eq!(asked, requests, "{case}");
+    }
+}
+
 /// Accounts whose names slug alike keep their profiles apart with their IDs,
 /// every template of an account moving together.
 #[tokio::test]

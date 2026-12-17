@@ -2951,6 +2951,40 @@ async fn discovery_follows_the_portals_pages() {
     );
 }
 
+/// A portal whose pages lead back to one already read fails the discovery.
+/// The SDK would take the repeated token for the end of the list, and the
+/// accounts after it would seem gone.
+#[tokio::test]
+async fn a_portal_listing_that_does_not_advance_fails() {
+    for (listing, name) in [("accounts", "stuck-accounts"), ("roles", "stuck-roles")] {
+        let (_guard, server) = setup().await;
+        device_login(&server, name, 3600).await;
+        let page = |stuck: bool, key: &str, entry: Value| {
+            let mut body = json!({ key: [entry] });
+            if stuck {
+                body["nextToken"] = json!("secret-page");
+            }
+            ResponseTemplate::new(200).set_body_json(body)
+        };
+        let account = json!({ "accountId": "111111111111", "accountName": "Prod" });
+        let role = json!({ "roleName": "Admin", "accountId": "111111111111" });
+        for (at, key, entry) in [
+            ("accounts", "accountList", account),
+            ("roles", "roleList", role),
+        ] {
+            Mock::given(method("GET"))
+                .and(path(format!("/assignment/{at}")))
+                .respond_with(page(at == listing, key, entry))
+                .mount(&server)
+                .await;
+        }
+        let error = aws::sso::discover(name, &config()).await.unwrap_err();
+        let error = format!("{error:#}");
+        assert!(error.contains("did not finish"), "{listing}: {error}");
+        assert!(!error.contains("secret-page"), "{error}");
+    }
+}
+
 /// The simulator takes at most 100 resources a call, so 150 candidate
 /// roles are asked about in two calls, and an allowed role in the second
 /// is found.

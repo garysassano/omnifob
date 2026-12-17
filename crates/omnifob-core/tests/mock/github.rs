@@ -448,7 +448,10 @@ async fn the_device_flow_runs_in_two_steps() {
 
     let start = github::start_device_login("gh", &gh).await.unwrap();
     assert_eq!(start.user_code, "ABCD-1234");
-    assert!(github::has_pending_login("gh").unwrap());
+    assert!(
+        omnifob_core::providers::has_started_sign_in("gh", config.integration("gh").unwrap())
+            .unwrap()
+    );
     // Another OAuth app in the config meanwhile: start again.
     let other = config_with_app("app-2");
     let error = github::finish_device_login("gh", &other).await.unwrap_err();
@@ -456,12 +459,18 @@ async fn the_device_flow_runs_in_two_steps() {
         error.to_string().contains("through another OAuth app"),
         "{error}"
     );
-    assert!(!github::has_pending_login("gh").unwrap());
+    assert!(
+        !omnifob_core::providers::has_started_sign_in("gh", config.integration("gh").unwrap())
+            .unwrap()
+    );
 
     github::start_device_login("gh", &gh).await.unwrap();
     let account = github::finish_device_login("gh", &gh).await.unwrap();
     assert_eq!(account.login, "octocat");
-    assert!(!github::has_pending_login("gh").unwrap());
+    assert!(
+        !omnifob_core::providers::has_started_sign_in("gh", config.integration("gh").unwrap())
+            .unwrap()
+    );
     assert!(github::is_signed_in("gh").unwrap());
 }
 

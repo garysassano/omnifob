@@ -11,7 +11,8 @@ use serde_json::Value;
 use super::Owner;
 use crate::Result;
 use crate::config::{CloudflareConfig, CloudflareTokenType};
-use crate::http::Retry;
+use crate::http::{Limit, Retry};
+use crate::listing::{Entries, Listed, MAX_PAGES, Pages};
 
 pub const API_BASE: &str = "https://api.cloudflare.com/client/v4";
 
@@ -71,6 +72,18 @@ pub struct PermissionGroup {
 pub(super) struct Account {
     pub(super) id: String,
     pub(super) name: String,
+}
+
+impl Listed for Account {
+    fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl Listed for PermissionGroup {
+    fn id(&self) -> &str {
+        &self.id
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,7 +206,7 @@ impl Client {
             .await
             .with_context(|| format!("{method} {path}"))?;
             let status = response.status();
-            let text = response.text().await?;
+            let text = crate::http::text(response, Limit::Listing).await?;
             if !renewed
                 && let Some(oauth) = &self.oauth
                 && rejects_token(status, &text)
@@ -240,24 +253,39 @@ impl Client {
         Ok(self.call(Method::GET, path, &[], None).await?.0)
     }
 
-    pub(super) async fn get_all<T: DeserializeOwned>(&self, path: &str) -> anyhow::Result<Vec<T>> {
-        let mut all = Vec::new();
-        let mut page = 1;
-        loop {
-            let query = [("page", page.to_string()), ("per_page", "50".to_string())];
+    /// Every entry of the listing at `path`, page by page.
+    pub(super) async fn get_all<T: DeserializeOwned + Listed>(
+        &self,
+        path: &str,
+    ) -> anyhow::Result<Vec<T>> {
+        const PER_PAGE: usize = 50;
+        let pages = Pages::new(format!("listing {path} at Cloudflare"));
+        let mut all = Entries::new();
+        for page in 1..=MAX_PAGES {
+            let query = [
+                ("page", page.to_string()),
+                ("per_page", PER_PAGE.to_string()),
+            ];
             let (items, info): (Vec<T>, _) = self.call(Method::GET, path, &query, None).await?;
+            let count = items.len();
+            let progress = all.add(items);
+            let total = info.and_then(|i| i.total_pages);
             // The page asked for, not the one echoed back, so an answer
-            // that echoes a wrong page cannot repeat or skip pages.
-            let done = items.is_empty()
-                || info
-                    .and_then(|i| i.total_pages)
-                    .is_none_or(|total| page >= total);
-            all.extend(items);
-            if done {
-                return Ok(all);
+            // that echoes a wrong page cannot repeat or skip pages. Without
+            // a total, a page exactly full may not be the last; one with
+            // more comes from a listing that has no pages.
+            let more = match total {
+                Some(total) => page < total as usize,
+                None => count == PER_PAGE,
+            };
+            if count == 0 || !more || (!progress && total.is_none()) {
+                return Ok(all.all);
             }
-            page += 1;
+            if !progress {
+                return Err(pages.unfinished("the provider gave the same page twice"));
+            }
         }
+        Err(pages.unfinished(&format!("it goes on after {MAX_PAGES} pages")))
     }
 
     /// Path prefix for the token endpoints of either ownership model.

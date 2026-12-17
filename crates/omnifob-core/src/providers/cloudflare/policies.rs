@@ -271,7 +271,10 @@ async fn current_ips(api_base: &str) -> Vec<std::net::IpAddr> {
                 .timeout(std::time::Duration::from_secs(5))
                 .build()
                 .ok()?;
-            let text = client.get(&trace).send().await.ok()?.text().await.ok()?;
+            let answer = client.get(&trace).send().await.ok()?;
+            let text = crate::http::text(answer, crate::http::Limit::Small)
+                .await
+                .ok()?;
             text.lines()
                 .find_map(|l| l.strip_prefix("ip="))
                 .and_then(|ip| ip.trim().parse::<IpAddr>().ok())

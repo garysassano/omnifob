@@ -1109,7 +1109,7 @@ impl App {
             bail!(two_step_only(name, integration));
         }
         if !force && self.keeps_sign_in(name, integration).await {
-            forget_pending_login(name, integration)?;
+            providers::forget_started_sign_in(name, integration).await?;
             if json {
                 let kept = serde_json::json!({ "integration": name, "status": "kept" });
                 println!("{}", serde_json::to_string_pretty(&kept)?);
@@ -1182,16 +1182,12 @@ impl App {
         if !is_two_step(integration) {
             bail!(two_step_only(name, integration));
         }
-        let pending = match integration {
-            Integration::AwsSso(_) => aws::sso::has_pending_login(name)?,
-            Integration::Azure(_) => azure::has_pending_login(name)?,
-            Integration::GitHub(_) => github::has_pending_login(name)?,
-            _ => unreachable!("checked above"),
-        };
-        // `--start` kept a sign-in that works, so there is nothing to wait
-        // for; a sign-in started before it, its code expired, goes too.
+        let pending = providers::has_started_sign_in(name, integration)?;
+        // `--start` kept a sign-in that works, or another `--wait` finished
+        // it, so there is nothing to wait for; a sign-in started before it,
+        // its code expired, goes too.
         if !pending && self.keeps_sign_in(name, integration).await {
-            forget_pending_login(name, integration)?;
+            providers::tidy_started_sign_in(name, integration).await?;
             return Ok(());
         }
         let mut detail: Option<String> = None;
@@ -1325,16 +1321,6 @@ pub(crate) fn is_two_step(integration: &Integration) -> bool {
         Integration::AwsSso(_) | Integration::Azure(_) => true,
         Integration::GitHub(c) => c.sign_in == GitHubSignIn::Oauth,
         _ => false,
-    }
-}
-
-/// Forgets the device sign-in `--start` began for `name`, if any.
-fn forget_pending_login(name: &str, integration: &Integration) -> anyhow::Result<()> {
-    match integration {
-        Integration::AwsSso(_) => aws::sso::forget_pending_login(name),
-        Integration::Azure(_) => azure::forget_pending_login(name),
-        Integration::GitHub(_) => github::forget_pending_login(name),
-        _ => Ok(()),
     }
 }
 

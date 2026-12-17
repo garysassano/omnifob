@@ -180,11 +180,10 @@ impl App {
             [(only, _)] => format!("Syncing profiles for '{only}'..."),
             _ => "Syncing profiles...".to_string(),
         };
-        let discover_all = futures_util::future::join_all(
-            integrations
-                .iter()
-                .map(|(name, integration)| providers::discover(name, integration)),
-        );
+        let discover_all =
+            futures_util::future::join_all(integrations.iter().map(|(name, integration)| {
+                providers::discover(name, integration, self.stored.integrations.get(name))
+            }));
         let discovered = if !json {
             crate::login_ui::with_spinner(&spinner_label, discover_all).await
         } else {
@@ -200,7 +199,8 @@ impl App {
                     reason,
                 }) if interactive() && !left => match self.sign_in_again(&login, &reason).await {
                     Ok(()) => {
-                        let discover = providers::discover(name, integration);
+                        let synced = self.stored.integrations.get(name);
+                        let discover = providers::discover(name, integration, synced);
                         if !json {
                             crate::login_ui::with_spinner(
                                 &format!("Syncing profiles for '{name}'..."),
@@ -322,7 +322,8 @@ impl App {
                     });
                     continue;
                 }
-                match providers::discover(&name, self.config.integration(&name)?).await {
+                let synced = self.stored.integrations.get(&name);
+                match providers::discover(&name, self.config.integration(&name)?, synced).await {
                     Ok(profiles) => found.push((name, profiles)),
                     Err(e) => report.fails(&name, e),
                 }
@@ -494,12 +495,11 @@ impl App {
             .iter()
             .map(|name| self.config.integration(name))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let discovered = futures_util::future::join_all(
-            missing
-                .iter()
-                .zip(&integrations)
-                .map(|(name, integration)| providers::discover(name, integration)),
-        )
+        let discovered = futures_util::future::join_all(missing.iter().zip(&integrations).map(
+            |(name, integration)| {
+                providers::discover(name, integration, self.stored.integrations.get(name))
+            },
+        ))
         .await;
         let mut found = Vec::new();
         for (name, result) in missing.iter().zip(discovered) {

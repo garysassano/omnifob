@@ -388,7 +388,9 @@ async fn exchange(form: &[(&str, &str)]) -> std::result::Result<TokenResponse, E
     .await
     .map_err(other)?;
     let status = response.status();
-    let text = response.text().await.map_err(other)?;
+    let text = crate::http::text(response, crate::http::Limit::Small)
+        .await
+        .map_err(ExchangeError::Other)?;
     if !status.is_success() {
         #[derive(Deserialize)]
         struct OauthError {

@@ -5,6 +5,7 @@ pub mod aws;
 pub mod azure;
 pub mod cloudflare;
 pub mod command;
+mod device;
 pub mod ended;
 pub mod gcp;
 pub mod github;
@@ -119,20 +120,33 @@ pub fn active_profiles(config: &Config, stored: &ProfileCache) -> ProfileCache {
     view
 }
 
-/// Discovers every profile an integration offers.
-pub async fn discover(name: &str, integration: &Integration) -> Result<Vec<Profile>> {
-    let profiles = discover_unchecked(name, integration).await?;
+/// Discovers every profile an integration offers. Those `synced` before
+/// stand in, with a warning, for a part of them that cannot be asked for
+/// now, such as one of several Azure tenants: left out, they would seem gone.
+pub async fn discover(
+    name: &str,
+    integration: &Integration,
+    synced: Option<&SyncedProfiles>,
+) -> Result<Vec<Profile>> {
+    let known = synced
+        .filter(|synced| synced.source.as_ref() == Some(&integration.source()))
+        .map_or(&[][..], |synced| &synced.profiles);
+    let profiles = discover_unchecked(name, integration, known).await?;
     crate::profile::check_unique_ids(name, &profiles)?;
     Ok(profiles)
 }
 
-async fn discover_unchecked(name: &str, integration: &Integration) -> Result<Vec<Profile>> {
+async fn discover_unchecked(
+    name: &str,
+    integration: &Integration,
+    known: &[Profile],
+) -> Result<Vec<Profile>> {
     match integration {
         Integration::AwsSso(config) => aws::sso::discover(name, config).await,
         Integration::AwsIam(config) => aws::iam::discover(name, config).await,
         Integration::AwsLogin(config) => aws::login::discover(name, config),
         Integration::Gcp(config) => gcp::discover(name, config).await,
-        Integration::Azure(config) => azure::discover(name, config).await,
+        Integration::Azure(config) => azure::discover(name, config, known).await,
         Integration::Cloudflare(config) => {
             let profiles = cloudflare::discover(name, config).await?;
             // A good moment to delete expired tokens omnifob minted.
@@ -190,6 +204,44 @@ pub async fn logout(name: &str, integration: &Integration) -> anyhow::Result<boo
         // Nothing is stored but cached credentials, which logout clears.
         Integration::Command(_) => Ok(false),
     })
+}
+
+/// Where `fob login --start` keeps a sign-in, for the integrations that have
+/// the device flow.
+fn device_key(name: &str, integration: &Integration) -> Option<String> {
+    match integration {
+        Integration::AwsSso(_) => Some(aws::sso::pending_key(name)),
+        Integration::Azure(_) => Some(azure::pending_key(name)),
+        Integration::GitHub(_) => Some(github::pending_key(name)),
+        _ => None,
+    }
+}
+
+/// Whether a device sign-in started in two steps waits for its approval. One
+/// whose code expired does not.
+pub fn has_started_sign_in(name: &str, integration: &Integration) -> anyhow::Result<bool> {
+    match device_key(name, integration) {
+        Some(key) => device::Slot::new(name, &key).is_waiting(),
+        None => Ok(false),
+    }
+}
+
+/// Forgets a device sign-in started in two steps, as when a sign-in that
+/// still works is kept instead.
+pub async fn forget_started_sign_in(name: &str, integration: &Integration) -> anyhow::Result<()> {
+    match device_key(name, integration) {
+        Some(key) => device::Slot::new(name, &key).forget().await,
+        None => Ok(()),
+    }
+}
+
+/// Removes a device sign-in started in two steps that is over or whose code
+/// expired, and leaves one that still waits.
+pub async fn tidy_started_sign_in(name: &str, integration: &Integration) -> anyhow::Result<()> {
+    match device_key(name, integration) {
+        Some(key) => device::Slot::new(name, &key).tidy().await,
+        None => Ok(()),
+    }
 }
 
 /// Why an integration has no usable sign-in stored.
