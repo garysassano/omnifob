@@ -872,3 +872,17 @@ Every request was sent again after 429 and 502–504, creating a token and spend
 `http::Retry` now names two kinds. What can be repeated (reads, deletes, impersonation, and refresh tokens that Google and Entra ID accept again) is, after 429 and any 5xx. What works once (creating a Cloudflare token, every authorization code, Cloudflare's refresh token) is sent again only after 429, which says it was turned away. None of these APIs documents an idempotency key that would make more possible. Waiting for a device sign-in goes on past a server error, as the next poll asks again anyway.
 
 `Retry-After` is kept to as given instead of being cut to 30 seconds, which asked again too early. No attempt starts more than a minute after the first; when the wait does not fit, the failure is returned at once. Jitter would need signs of many clients retrying in step, which a tool run by one person does not give.
+
+## 2026-12-17: Commands change `profiles.json` and `history.json` as they are now, not as they read them
+
+Each command loaded `profiles.json` at its start, waited for the providers and wrote the whole file back, so of two syncs at the same time the later one undid the other. Now every change goes through `ProfileCache::update`: under a lock held only for a read and a write, it reads the file again, applies the change and replaces the file if it differs. What a command then works with, and which cached credentials it deletes, comes from that same before and after. `history.json` is written the same way, keeping the later time of each profile.
+
+Two syncs of the same integration are different: one result has to win. Each write has a revision, and a discovery notes the one it started from. If it has changed by the end, fob discovers again, up to three times, rather than compare clocks, which say when a discovery ended and not how old its answers are. A sync that keeps being outrun fails as `busy`.
+
+## 2026-12-17: What was synced is read as the config has it now
+
+`profiles.json` was used as the last sync wrote it, so an integration removed from the config still showed up in lists, pickers, completions and exports, and a role added to it did not until the next sync. `fob sync --dry-run` already applied the config to the synced profiles offline; now every command reads them that way, and the file only says what the provider answered.
+
+- **Where an integration signs in is different**: a changed portal, tenant, account or username makes the synced profiles someone else's, so the file notes it (`source`) and fob discovers them again before offering any. Filters that were widened also need a sync, which nothing offline can tell.
+- **`fob sync <name>` changes that integration only.** A full sync drops the integrations the config no longer has, also when none are left.
+- **Config files can share a state directory**, so each synced integration notes which file it came from. A full sync leaves those of another file alone while that file exists.

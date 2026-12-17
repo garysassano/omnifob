@@ -1174,7 +1174,7 @@ impl App {
     /// The Cloudflare accounts integration `name`'s profiles are in.
     pub(crate) fn cloudflare_accounts(&self, name: &str) -> Vec<String> {
         let mut ids: Vec<String> = self
-            .cache
+            .stored
             .integrations
             .get(name)
             .into_iter()
@@ -1247,7 +1247,7 @@ impl App {
             }
         }
         let existed = providers::logout(name, &integration).await?;
-        if let Some(synced) = self.cache.integrations.get(name) {
+        if let Some(synced) = self.stored.integrations.get(name) {
             providers::forget_credentials(&synced.profiles);
         }
         if existed {

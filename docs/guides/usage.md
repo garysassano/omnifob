@@ -41,7 +41,7 @@ fob check --integration acme   # only this sign-in
 fob check prod admin      # do this profile's credentials work, and what do they act as?
 fob check acme/prod/Admin acme/dev/Admin   # several profiles, each by its full id
 fob config check          # validate config.toml offline without calling any provider (--json)
-fob sync --dry-run        # preview profiles and diff against the cache offline (--json)
+fob sync --dry-run        # what a sync would change, offline (--json)
 fob rename acme work      # rename an integration; keeps its sign-in, profiles and the config entries naming them
 fob revoke --all          # delete every minted token and clear every cached credential
 fob logout --all          # sign out of every integration
@@ -64,6 +64,8 @@ Under a coding agent, fob never guesses and takes only full ids; see [Coding age
 ## Listing profiles
 
 `fob list` shows each profile with its environment and access level ([how they are worked out](configuration.md#environments-and-access-levels)). Piped into another program, plain `fob list` prints only the ids.
+
+Edits to the config (a role, a template, an integration removed) apply to the synced profiles at once. `fob sync` is for what only the provider knows: new accounts and roles, and accounts a filter in the config left out before. `fob sync <integration>` touches that integration only; `fob sync` also drops those the config no longer has, unless they came from another config file (`--config`) that still exists.
 
 `fob list --json` returns `{ "profiles": [...], "warnings": [...] }`. Each profile gives `env`, `access`, where each came from (`env_source` and `access_source`: `config`, `permissions` or `name`) and the integration's `sign_in` (`signed_in`, `needs_check`, `signed_out` or `unknown`); a chained or cross-partition profile also has `via`, the Identity Center profile it is assumed from, which the table shows as a note. `warnings` (also present in `fob status --json`, `fob check --json`, `fob sync --json` and `fob discover aws --json`) lists any warnings emitted during the command, each with `message` and, when one applies, `integration` and the `run` command that fixes it.
 

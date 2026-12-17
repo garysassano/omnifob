@@ -704,10 +704,17 @@ fn gcp_profile_candidates() -> Vec<CompletionCandidate> {
     profiles_where(|p| matches!(p.target, omnifob_core::Target::Gcp { .. }))
 }
 
+/// The profiles as the config has them, for shell completion.
+fn active_profiles() -> anyhow::Result<ProfileCache> {
+    let config = Config::load(&paths::config_file()?)?;
+    let stored = ProfileCache::load(&profiles_file()?)?;
+    Ok(omnifob_core::providers::active_profiles(&config, &stored))
+}
+
 /// Account IDs for shell completion, with the profiles' integration and
 /// account name as a hint.
 fn account_candidates() -> Vec<CompletionCandidate> {
-    let Ok(cache) = profiles_file().and_then(|file| ProfileCache::load(&file)) else {
+    let Ok(cache) = active_profiles() else {
         return Vec::new();
     };
     let mut accounts = std::collections::BTreeMap::new();
@@ -731,7 +738,7 @@ fn account_candidates() -> Vec<CompletionCandidate> {
 /// Profile ids matching `keep` for shell completion, recently used ones
 /// first, with the provider kind as a hint.
 fn profiles_where(keep: impl Fn(&Profile) -> bool) -> Vec<CompletionCandidate> {
-    let Ok(cache) = profiles_file().and_then(|file| ProfileCache::load(&file)) else {
+    let Ok(cache) = active_profiles() else {
         return Vec::new();
     };
     let mut profiles: Vec<_> = cache.all().filter(|p| keep(p)).collect();

@@ -1,6 +1,7 @@
 //! `fob rename`: renaming an integration, keeping its sign-in and profiles.
 
 use anyhow::Context;
+use omnifob_core::profile::ProfileCache;
 use omnifob_core::{paths, providers};
 
 use crate::files::{aws_config_file, write_atomically};
@@ -14,7 +15,7 @@ impl App {
         let renamed = omnifob_core::config::rename_integration(&text, old, new)?;
         let integration = self.config.integration(old)?.clone();
 
-        if let Some(synced) = self.cache.integrations.get(old) {
+        if let Some(synced) = self.stored.integrations.get(old) {
             providers::forget_credentials(&synced.profiles);
         }
         let moved = providers::rename_sign_in(old, new, &integration).await?;
@@ -23,8 +24,9 @@ impl App {
             let _ = providers::rename_sign_in(new, old, &integration).await;
             return Err(e);
         }
-        self.cache.rename_integration(old, new);
-        self.cache.save(&profiles_file()?)?;
+        ProfileCache::update(&profiles_file()?, |cache| {
+            cache.rename_integration(old, new);
+        })?;
 
         let kept = if moved {
             "kept the sign-in"

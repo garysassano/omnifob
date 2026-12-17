@@ -20,24 +20,41 @@ pub fn file() -> anyhow::Result<PathBuf> {
     Ok(crate::paths::state_dir()?.join("history.json"))
 }
 
+/// How long to wait for another command to note a use. Short, as a command
+/// about to run should not wait for this.
+const UPDATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl History {
     /// Loads the history; a missing or unreadable file is an empty history.
     pub fn load(path: &Path) -> Self {
+        Self::read(path).unwrap_or_default()
+    }
+
+    /// The history, empty when there is no file or it makes no sense.
+    fn read(path: &Path) -> std::io::Result<Self> {
         // Through `retry_busy`: on Windows, a read refused while another
         // process replaces the file would otherwise start the history over.
-        crate::files::retry_busy(|| std::fs::read_to_string(path))
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default()
+        match crate::files::retry_busy(|| std::fs::read_to_string(path)) {
+            Ok(text) => Ok(serde_json::from_str(&text).unwrap_or_default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e),
+        }
     }
 
-    /// Writes the history atomically, readable by the user only.
-    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        crate::files::write_private(path, serde_json::to_string(self)?)
+    /// Notes a use in the file at `path`, keeping those that other commands
+    /// note at the same time.
+    pub fn record(path: &Path, profile_id: &str, now: Timestamp) -> anyhow::Result<()> {
+        let Some(_lock) = crate::store::try_lock_blocking("history", UPDATE_TIMEOUT)? else {
+            anyhow::bail!("another command is writing it");
+        };
+        let mut history = Self::read(path)?;
+        history.note(profile_id, now);
+        crate::files::write_private(path, serde_json::to_string(&history)?)
     }
 
-    pub fn record(&mut self, profile_id: &str, now: Timestamp) {
-        self.used.insert(profile_id.to_string(), now);
+    fn note(&mut self, profile_id: &str, now: Timestamp) {
+        let last = self.used.entry(profile_id.to_string()).or_insert(now);
+        *last = now.max(*last);
         if self.used.len() > LIMIT {
             let mut by_age: Vec<(Timestamp, String)> =
                 self.used.iter().map(|(id, at)| (*at, id.clone())).collect();
@@ -67,11 +84,40 @@ mod tests {
     fn recent_first_then_original_order() {
         let t0: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
         let mut h = History::default();
-        h.record("b", t0);
-        h.record("d", t0 + SignedDuration::from_mins(5));
+        h.note("b", t0);
+        h.note("d", t0 + SignedDuration::from_mins(5));
         let mut ids = vec!["a", "b", "c", "d"];
         h.sort_recent_first(&mut ids, |s| s);
         assert_eq!(ids, ["d", "b", "a", "c"]);
+    }
+
+    #[test]
+    fn uses_noted_at_the_same_time_are_all_kept() {
+        let dir = std::env::temp_dir().join(format!("omnifob-history-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("history.json");
+        let context = crate::Context::builder()
+            .keychain(crate::store::Keychain::Memory)
+            .build();
+        let t0: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+        std::thread::scope(|scope| {
+            for thread in 0..4 {
+                let (file, context) = (&file, context.clone());
+                scope.spawn(move || {
+                    let _cx = context.enter();
+                    for i in 0..5 {
+                        History::record(file, &format!("p{thread}-{i}"), t0).unwrap();
+                        let at = t0 + SignedDuration::from_secs(thread);
+                        History::record(file, "shared", at).unwrap();
+                    }
+                });
+            }
+        });
+        let history = History::load(&file);
+        assert_eq!(history.used.len(), 21);
+        assert_eq!(history.used["shared"], t0 + SignedDuration::from_secs(3));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -79,7 +125,7 @@ mod tests {
         let t0: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
         let mut h = History::default();
         for i in 0..(LIMIT as i64 + 5) {
-            h.record(&format!("p{i}"), t0 + SignedDuration::from_secs(i));
+            h.note(&format!("p{i}"), t0 + SignedDuration::from_secs(i));
         }
         assert_eq!(h.used.len(), LIMIT);
         assert!(!h.used.contains_key("p0"));

@@ -16,6 +16,7 @@ use anyhow::Context;
 use jiff::Timestamp;
 
 use self::aws::partition::Partition;
+use crate::profile::{ProfileCache, SyncedProfiles};
 use crate::{Config, Credentials, Error, Integration, Profile, Result, Target, store};
 
 /// Result of evaluating an integration's rules offline against cached
@@ -69,6 +70,53 @@ pub fn discover_offline(
         profiles,
         needs_sync,
     })
+}
+
+/// The profiles of `integration` as the config has it now, from what was
+/// synced: offline, and `None` when only a sync can tell, as it signs in
+/// elsewhere than it did then.
+pub fn active(
+    name: &str,
+    integration: &Integration,
+    synced: &SyncedProfiles,
+) -> anyhow::Result<Option<Vec<Profile>>> {
+    if synced
+        .source
+        .as_ref()
+        .is_some_and(|source| *source != integration.source())
+    {
+        return Ok(None);
+    }
+    let OfflineDiscovery {
+        profiles,
+        needs_sync,
+    } = discover_offline(name, integration, &synced.profiles)?;
+    // An integration may have had nothing to offer. One whose profiles all
+    // go, though, has become something else if nobody noted what it was.
+    let nothing_left = !synced.profiles.is_empty()
+        && (needs_sync || (profiles.is_empty() && synced.source.is_none()));
+    Ok((!nothing_left).then_some(profiles))
+}
+
+/// What was synced, as `config` has it now: without the integrations it
+/// does not have, and those [`active`] cannot tell.
+pub fn active_profiles(config: &Config, stored: &ProfileCache) -> ProfileCache {
+    let mut view = ProfileCache::default();
+    for (name, integration) in &config.integrations {
+        let Some(synced) = stored.integrations.get(name) else {
+            continue;
+        };
+        match active(name, integration, synced) {
+            Ok(Some(profiles)) => {
+                let mut synced = synced.clone();
+                synced.profiles = profiles;
+                view.integrations.insert(name.clone(), synced);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::debug!("'{name}' needs another sync: {e:#}"),
+        }
+    }
+    view
 }
 
 /// Discovers every profile an integration offers.

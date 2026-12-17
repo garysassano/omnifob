@@ -11,7 +11,8 @@
 //! wait for each other: `renew-<profile>` (one background renewal),
 //! `credentials-<profile>` (one fetch), `sign-in-<integration>`, then those
 //! held only for a read and a write: the Cloudflare catalog's,
-//! `generation...` ([`crate::cache`]) and the vault's. Nobody waits for a
+//! `generation...` ([`crate::cache`]), the vault's, `profiles` and
+//! `history`. Nobody waits for a
 //! person while holding one of these, except for an MFA code or a program
 //! that asks for something, under the second and third.
 
