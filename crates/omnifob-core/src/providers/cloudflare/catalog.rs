@@ -201,15 +201,14 @@ pub(super) fn groups_in<'a>(
 
 fn catalog_file(integration: &str) -> anyhow::Result<PathBuf> {
     let name = crate::files::encode_key_filename(integration);
-    Ok(crate::paths::state_dir()?.join(format!("cloudflare-{name}.json")))
+    Ok(crate::paths::state_dir()?.join(format!("cloudflare.{name}.json")))
 }
 
-/// Where releases before 0.29 kept the catalog of an integration with
-/// capitals in its name. Where the file system ignores case, that of `Acme`
-/// is also that of `acme` and may hold the tokens of both.
-fn earlier_file(integration: &str) -> anyhow::Result<Option<PathBuf>> {
-    let file = crate::paths::state_dir()?.join(format!("cloudflare-{integration}.json"));
-    Ok((file != catalog_file(integration)?).then_some(file))
+/// Keep the old prefix disjoint from every new path, even for lowercase
+/// names. Otherwise retiring the old file after a case-only rename can
+/// delete the destination on a case-insensitive volume.
+fn earlier_file(integration: &str) -> anyhow::Result<PathBuf> {
+    Ok(crate::paths::state_dir()?.join(format!("cloudflare-{integration}.json")))
 }
 
 /// Splits a catalog shared by names that differ only in case: what is
@@ -232,13 +231,15 @@ fn split_catalog(mut catalog: Catalog, integration: &str) -> (Catalog, Catalog) 
 /// Takes `integration`'s tokens out of the file an earlier release kept them
 /// in, once they are in its own (or are to be forgotten).
 fn leave_earlier_file(integration: &str) -> anyhow::Result<()> {
-    let Some(file) = earlier_file(integration)? else {
-        return Ok(());
-    };
+    let file = earlier_file(integration)?;
     let Some(catalog) = read_file(&file)? else {
         return Ok(());
     };
-    let (_, others) = split_catalog(catalog, integration);
+    let (ours, others) = split_catalog(catalog, integration);
+    if ours.minted.is_empty() && !others.minted.is_empty() {
+        // Another spelling still owns this file, including its metadata.
+        return Ok(());
+    }
     if others.minted.is_empty() {
         crate::files::retry_busy(|| std::fs::remove_file(&file))
             .with_context(|| format!("removing {}", file.display()))
@@ -268,9 +269,7 @@ fn stored_catalog(integration: &str) -> anyhow::Result<Option<Catalog>> {
     if let Some(catalog) = read_file(&catalog_file(integration)?)? {
         return Ok(Some(catalog));
     }
-    let Some(file) = earlier_file(integration)? else {
-        return Ok(None);
-    };
+    let file = earlier_file(integration)?;
     Ok(read_file(&file)?.map(|catalog| split_catalog(catalog, integration).0))
 }
 
@@ -304,7 +303,8 @@ const CATALOG_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 /// without the lock: an unguarded update can drop the token IDs
 /// another process tracked meanwhile, and those tokens are never cleaned up.
 pub(super) fn lock_catalog(integration: &str) -> anyhow::Result<store::Lock> {
-    let name = format!("cloudflare-catalog-{integration}");
+    // Case variants can still update the same legacy file.
+    let name = format!("cloudflare-catalog-{}", integration.to_ascii_lowercase());
     store::try_lock_blocking(&name, CATALOG_LOCK_TIMEOUT)?.with_context(|| {
         format!(
             "another omnifob process held the Cloudflare catalog lock of '{integration}' for {} s",
@@ -385,8 +385,13 @@ pub(in crate::providers) fn copy_catalog(old: &str, new: &str) -> anyhow::Result
 }
 
 /// Both locks, always in the same order, so two renames cannot deadlock.
-fn lock_both(old: &str, new: &str) -> anyhow::Result<(store::Lock, store::Lock)> {
-    Ok((lock_catalog(old.min(new))?, lock_catalog(old.max(new))?))
+fn lock_both(old: &str, new: &str) -> anyhow::Result<(store::Lock, Option<store::Lock>)> {
+    let (old, new) = (old.to_ascii_lowercase(), new.to_ascii_lowercase());
+    let first = lock_catalog(std::cmp::min(&old, &new))?;
+    let second = (old != new)
+        .then(|| lock_catalog(std::cmp::max(&old, &new)))
+        .transpose()?;
+    Ok((first, second))
 }
 
 /// What is not a tracked token is copied with `all`, or when `new` has no
@@ -440,6 +445,13 @@ pub fn rename_catalog(old: &str, new: &str) -> anyhow::Result<()> {
 
 /// Removes the stored catalog, for example after signing out.
 pub fn forget_catalog(integration: &str) {
+    match lock_catalog(integration) {
+        Ok(_lock) => forget_locked(integration),
+        Err(e) => tracing::warn!("keeping the Cloudflare catalog as it is: {e:#}"),
+    }
+}
+
+pub(super) fn forget_locked(integration: &str) {
     // First, or the next read would find the tokens there again.
     let _ = leave_earlier_file(integration);
     if let Ok(file) = catalog_file(integration) {
