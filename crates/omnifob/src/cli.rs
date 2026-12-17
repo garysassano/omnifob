@@ -47,7 +47,8 @@ pub(crate) enum Command {
         /// Sign in from a browser on any device instead of this machine's:
         /// AWS IAM Identity Center and Azure show a code to enter there (the
         /// device flow), AWS console sign-in and Google a code to paste back
-        /// here. Chosen on its own over SSH and in containers.
+        /// here, and Cloudflare's browser sign-in ends on an address to paste
+        /// back here. Chosen on its own over SSH and in containers.
         #[arg(long)]
         device_code: bool,
         /// Read the token (a Cloudflare bootstrap token, a token integration's

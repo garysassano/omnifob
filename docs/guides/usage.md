@@ -16,7 +16,7 @@ fob login acme            # browser sign-in (kept while it still works), then di
 fob login                 # pick the integration from a list (fob logout too)
 fob login acme --force    # sign in again even though the stored sign-in works
 fob login acme --no-browser    # print the links to open yourself, with no open button (automatic over SSH)
-fob login acme --device-code   # approve with a code on another device (automatic over SSH and without a display)
+fob login acme --device-code   # approve on another device, with a code or an address to paste back (automatic over SSH and without a display)
 fob login acme --start    # print the device code and return (Identity Center, Azure, GitHub) ...
 fob login acme --start --json  # the same, with the link, code and expiry as JSON on stdout
 fob login acme --wait     # ... then finish once it is approved, in another process

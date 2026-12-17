@@ -2,7 +2,8 @@
 //!
 //! The same flow as `wrangler login`: Authorization Code with PKCE and a
 //! localhost callback, then silent renewal with the refresh token. Cloudflare
-//! offers third-party clients no device flow. The access token is never
+//! offers third-party clients no device flow, so signing in from another
+//! device pastes back the address the browser ended on. The access token is never
 //! handed out; it only mints the short-lived, account-owned tokens profiles
 //! get, which needs the "Account API Tokens Write" scope (checked live on
 //! 2026-10-09: an OAuth access token can create and delete account tokens in
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::CloudflareConfig;
 use crate::http::Retry;
-use crate::oauth::{Loopback, Pkce};
+use crate::oauth::{Loopback, PasteError, Pkce, code_in_redirect};
 use crate::providers::sign_in;
 use crate::{Error, Result, store};
 
@@ -157,24 +158,37 @@ fn client_id(integration: &str, config: &CloudflareConfig) -> anyhow::Result<Str
 }
 
 /// The scopes to request: the base ones plus every scope the integration's
-/// templates need, so a template mints the same token whichever way the
-/// integration signs in.
+/// templates need or can use, so a template mints the same token whichever
+/// way the integration signs in.
 pub fn scopes(config: &CloudflareConfig) -> Vec<String> {
-    let account_owned = config.minting() == crate::config::CloudflareTokenType::Account;
-    let mut scopes: Vec<String> = BASE_SCOPES.iter().map(|s| s.to_string()).collect();
+    let mut scopes = required_scopes(config);
     for template in super::templates(config).values() {
-        for permission in template.permissions.iter().chain(&template.optional) {
-            if account_owned && permission.eq_ignore_ascii_case("User Details Read") {
-                continue;
-            }
-            if let Some(scope) = scope_for(permission) {
-                scopes.push(scope.to_string());
-            }
-        }
+        scopes.extend(scopes_of(config, &template.optional));
     }
     scopes.sort();
     scopes.dedup();
     scopes
+}
+
+/// The scopes a sign-in cannot do without: the base ones, and those of every
+/// permission a template requires. Optional ones may be declined on the
+/// consent page.
+fn required_scopes(config: &CloudflareConfig) -> Vec<String> {
+    let mut scopes: Vec<String> = BASE_SCOPES.iter().map(|s| s.to_string()).collect();
+    for template in super::templates(config).values() {
+        scopes.extend(scopes_of(config, &template.permissions));
+    }
+    scopes
+}
+
+fn scopes_of(config: &CloudflareConfig, permissions: &[String]) -> Vec<String> {
+    let account_owned = config.minting() == crate::config::CloudflareTokenType::Account;
+    permissions
+        .iter()
+        .filter(|p| !(account_owned && p.eq_ignore_ascii_case("User Details Read")))
+        .filter_map(|p| scope_for(p))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The scopes the stored sign-in was granted; `None` when not signed in.
@@ -183,12 +197,16 @@ pub fn granted_scopes(integration: &str) -> anyhow::Result<Option<Vec<String>>> 
 }
 
 /// Whether the stored sign-in fits the config: it granted every scope the
-/// config asks for, and went through the configured OAuth client.
+/// templates require, and went through the configured OAuth client. Asking
+/// again for an optional one that was declined takes a forced sign-in.
 pub fn session_matches(integration: &str, config: &CloudflareConfig) -> anyhow::Result<bool> {
     let Some(stored) = store::get::<Stored>(&token_key(integration))? else {
         return Ok(false);
     };
-    Ok(same_client(&stored, config) && scopes(config).iter().all(|s| stored.scopes.contains(s)))
+    Ok(same_client(&stored, config)
+        && required_scopes(config)
+            .iter()
+            .all(|s| stored.scopes.contains(s)))
 }
 
 /// Whether `stored` went through the configured client.
@@ -218,50 +236,119 @@ pub async fn login(
     config: &CloudflareConfig,
     show: impl FnOnce(&str),
 ) -> anyhow::Result<Option<Timestamp>> {
-    let client_id = client_id(integration, config)?;
-    let loopback = Loopback::bind(CALLBACK_PORT)?;
-    let Pkce {
-        verifier,
-        challenge,
-        state,
-    } = Pkce::new()?;
-    show(&authorize_url(
-        &client_id,
-        &scopes(config),
-        &state,
-        &challenge,
-    ));
+    let attempt = Attempt::new(integration, config)?;
+    let code = attempt.callback(show).await?;
+    attempt.finish(config, &code).await
+}
 
-    let code = loopback.code("/callback", &state, "Cloudflare").await?;
+/// A sign-in under way. Its answer comes through the listener on this
+/// machine or is pasted from another one, and the two can take turns: the
+/// consent page it opened stays good until it is finished or too late.
+/// Not `Debug`: it holds what redeems the code.
+pub struct Attempt {
+    integration: String,
+    client_id: String,
+    scopes: Vec<String>,
+    pkce: Pkce,
+    /// When the sign-in is given up, however it is answered.
+    pub deadline: std::time::Instant,
+}
 
-    let now = Timestamp::now();
-    let response = exchange(&[
-        ("grant_type", "authorization_code"),
-        ("code", &code),
-        ("redirect_uri", REDIRECT_URI),
-        ("client_id", &client_id),
-        ("code_verifier", &verifier),
-    ])
-    .await
-    .map_err(anyhow::Error::from)
-    .context("exchanging the sign-in code")?;
-    if let Some(granted) = &response.scope
-        && !granted.split(' ').any(|s| s == "account-api-tokens.write")
-    {
-        bail!(
-            "the sign-in did not grant Account API Tokens Write, which minting needs; \
-             sign in again and turn it on under Sensitive scopes"
-        );
+impl Attempt {
+    pub fn new(integration: &str, config: &CloudflareConfig) -> anyhow::Result<Self> {
+        Ok(Self {
+            integration: integration.to_string(),
+            client_id: client_id(integration, config)?,
+            scopes: scopes(config),
+            pkce: Pkce::new()?,
+            deadline: std::time::Instant::now() + crate::oauth::CALLBACK_TIMEOUT,
+        })
     }
-    let session_ends = config.session.map(|s| now.checked_add(s)).transpose()?;
-    let requested = scopes(config);
-    let stored = stored(response, now, None, session_ends, &requested, client_id)?;
-    // Not while a renewal is under way, which would write back the sign-in
-    // it read.
-    let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
-    crate::cache::replacing_sign_in(integration, || store::set(&token_key(integration), &stored))?;
-    crate::providers::ended::clear(integration);
-    Ok(session_ends)
+
+    /// The consent page.
+    pub fn url(&self) -> String {
+        authorize_url(
+            &self.client_id,
+            &self.scopes,
+            &self.pkce.state,
+            &self.pkce.challenge,
+        )
+    }
+
+    /// Calls `show` with the consent page's URL and waits for a browser on
+    /// this machine to come back with the code.
+    pub async fn callback(&self, show: impl FnOnce(&str)) -> anyhow::Result<String> {
+        let loopback = Loopback::bind(CALLBACK_PORT).with_context(|| {
+            format!(
+                "signing in with a browser on this machine (`fob login {} --device-code` in a terminal does without the port)",
+                self.integration
+            )
+        })?;
+        show(&self.url());
+        let left = self
+            .deadline
+            .saturating_duration_since(std::time::Instant::now());
+        loopback
+            .code_within(left, "/callback", &self.pkce.state, "Cloudflare")
+            .await
+    }
+
+    /// The code in the address that a browser elsewhere ended on.
+    pub fn pasted(&self, address: &str) -> std::result::Result<String, PasteError> {
+        code_in_redirect(address, REDIRECT_URI, &self.pkce.state, "Cloudflare")
+    }
+
+    /// Exchanges the code and stores the sign-in. Takes the attempt, as a
+    /// code works once.
+    pub async fn finish(
+        self,
+        config: &CloudflareConfig,
+        code: &str,
+    ) -> anyhow::Result<Option<Timestamp>> {
+        // A terminal can still have input queued at the deadline, and a
+        // library caller can hold the code after the listener has returned.
+        if std::time::Instant::now() >= self.deadline {
+            bail!("the sign-in was not completed in time");
+        }
+        let Attempt {
+            integration,
+            client_id,
+            scopes: requested,
+            pkce,
+            ..
+        } = self;
+        let integration = integration.as_str();
+        let now = Timestamp::now();
+        let response = exchange(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", REDIRECT_URI),
+            ("client_id", &client_id),
+            ("code_verifier", &pkce.verifier),
+        ])
+        .await
+        .map_err(anyhow::Error::from)
+        .context("exchanging the sign-in code")?;
+        if let Some(granted) = &response.scope
+            && !granted.split(' ').any(|s| s == "account-api-tokens.write")
+        {
+            bail!(
+                "the sign-in did not grant Account API Tokens Write, which minting needs; run \
+             `fob login {integration} --force` and turn it on under Additional access > Sensitive \
+             scopes, even if it is marked as required"
+            );
+        }
+        let session_ends = config.session.map(|s| now.checked_add(s)).transpose()?;
+        let stored = stored(response, now, None, session_ends, &requested, client_id)?;
+        // Not while a renewal is under way, which would write back the sign-in
+        // it read.
+        let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
+        crate::cache::replacing_sign_in(integration, || {
+            store::set(&token_key(integration), &stored)
+        })?;
+        crate::providers::ended::clear(integration);
+        Ok(session_ends)
+    }
 }
 
 /// Why the token endpoint gave no token.

@@ -18,7 +18,7 @@ From developers.cloudflare.com/fundamentals/oauth:
 - Any account can register OAuth clients (dashboard: Manage Account > OAuth clients, or `POST /accounts/{id}/oauth_clients` with "OAuth Clients Write").
 - CLI apps must use Authorization Code with PKCE (S256), `token_endpoint_auth_method = none`. **Device flow is not available to third-party clients.**
 - Scope names correspond to API token permission names; `GET /oauth/scopes` lists them.
-- A third-party client can request `account-api-tokens.write` ("Account API Tokens Write"), listed as a sensitive scope that the consent page leaves off until the user turns it on (checked 2026-10-09).
+- A third-party client can request `account-api-tokens.write` ("Account API Tokens Write"), listed as a sensitive scope that the consent page leaves off until the user turns it on (checked 2026-10-09), even when the client registers it as required (seen 2026-12-17; Cloudflare's guides say required ones are selected, reported as [cloudflare-docs#36565](https://github.com/cloudflare/cloudflare-docs/issues/36565)). Nothing documented preselects accounts.
 
 ## Token API
 
@@ -73,6 +73,7 @@ From developers.cloudflare.com/fundamentals/oauth:
 Checked live with a private client, two to four accounts approved on one consent page.
 
 - The flow is wrangler's: Authorization Code with PKCE (S256), callback on `http://localhost:8977/callback`, `offline_access` for a refresh token. Access tokens last 3600 s. Each refresh returns a new refresh token, and the previous access token stops working (403).
+- From another device (`--device-code`, `d`, and on its own over SSH, in containers and on Linux without a display) the same request is answered by pasting the address the browser ended on: fob requires the registered redirect exactly, this sign-in's `state` once, and one code or a denial, reads it locally and takes the granted scopes from the exchange only. Third-party clients get Authorization Code with PKCE and nothing else; [Wrangler's device flow](https://developers.cloudflare.com/changelog/post/2026-08-04-wrangler-login-device-flow/) is for Cloudflare's own client (checked in the docs on 2026-12-17). Revisit if that opens.
 - The token endpoint sits behind Cloudflare's bot protection: a request without a user agent gets `403 error code: 1010`.
 - `GET /accounts` with the access token lists exactly the accounts approved on the consent page.
 - The access token can create, use and delete account-owned tokens (`POST /accounts/{id}/tokens`) in each approved account.
@@ -92,7 +93,7 @@ Checked live with a private client, two to four accounts approved on one consent
 - The stored sign-in records the `client_id` it went through, since its refresh token works only with that client. Once the config names another `client_id`, the sign-in is neither renewed nor kept by `fob login`, which signs in again, and `fob logout` still revokes its tokens with the client they were issued to. A sign-in stored before the client was recorded is taken to match.
 - `invalid_grant`, `invalid_client` and `unauthorized_client` from the token endpoint end the sign-in: it is deleted if it still holds the refused refresh token, and `fob login` is asked for. Anything else (the network, a 5xx, another refusal) keeps it: the access token is handed out while it lasts, and once expired the call fails with a hint to run `fob login` if it persists.
 - An API call answered 401, or 403 with error 10000 ("Authentication error"), renews the access token and is sent once more, since a token replaced by another process's renewal or revoked stops working before its time. Other 403s (a missing permission, code 9109) are not retried. Which code a replaced token gets has not been seen live; the mock tests use 403 with 10000.
-- The callback waits up to ten minutes, as for every provider.
+- The listener and the masked paste prompt share a ten-minute deadline. Switching modes keeps that deadline. The client checks it again before exchanging the code, including when input was already queued.
 
 ## Agents (2026-11-25)
 

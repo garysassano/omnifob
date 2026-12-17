@@ -1071,7 +1071,12 @@ pub(crate) struct InputOptions<'a> {
     /// The other way to sign in that `d` switches to, with the screen
     /// [`show_paste_screen`] printed.
     pub(crate) switch: Option<(SwitchTo, &'a Screen)>,
+    /// When to stop waiting for input.
+    pub(crate) deadline: Option<Instant>,
 }
+
+/// The most characters the box takes; the rest of a longer paste is dropped.
+const MAX_INPUT: usize = 64 * 1024;
 
 /// RAII guard for inline raw-mode input with bracketed paste enabled.
 struct InputTermGuard;
@@ -1282,9 +1287,26 @@ pub(crate) fn prompt_input(
     // An event read to see whether a letter starts a paste.
     let mut queued: Option<Event> = None;
     loop {
+        if opts
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            finish_lines();
+            drop(guard);
+            bail!("the sign-in was not completed in time");
+        }
         let event = match queued.take() {
             Some(event) => event,
-            None => event::read()?,
+            None => {
+                if let Some(deadline) = opts.deadline
+                    && !event::poll(deadline.saturating_duration_since(Instant::now()))?
+                {
+                    finish_lines();
+                    drop(guard);
+                    bail!("the sign-in was not completed in time");
+                }
+                event::read()?
+            }
         };
         // Whether a letter acts, rather than being text for the box.
         let mut acts = opts.url.is_some() && buf.is_empty();
@@ -1314,7 +1336,7 @@ pub(crate) fn prompt_input(
         match event {
             Event::Paste(text) => {
                 for ch in text.chars() {
-                    if !ch.is_control() {
+                    if !ch.is_control() && buf.len() < MAX_INPUT {
                         buf.push(ch);
                     }
                 }

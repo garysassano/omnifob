@@ -441,12 +441,32 @@ pub async fn discover(integration: &str, config: &CloudflareConfig) -> Result<Ve
         None => {
             let mut list = accounts(&bootstrap_client(integration, config).await?).await?;
             if let Some(allowed) = &config.accounts {
+                let missing: Vec<&str> = allowed
+                    .iter()
+                    .filter(|id| !list.iter().any(|a| a.id == **id))
+                    .map(String::as_str)
+                    .collect();
                 list.retain(|a| allowed.iter().any(|id| id == &a.id));
+                let remedy = if config.uses_oauth() {
+                    format!(
+                        "run `fob login {integration} --force` and select them on the consent page, \
+                         or correct `accounts` in the config"
+                    )
+                } else {
+                    "give the bootstrap token access to them, or correct `accounts` in the config"
+                        .to_string()
+                };
                 if list.is_empty() {
                     return Err(anyhow::anyhow!(
-                        "none of the configured Cloudflare accounts matched the token's accessible accounts"
+                        "the sign-in reaches none of the accounts configured for '{integration}'; {remedy}"
                     )
                     .into());
+                }
+                if !missing.is_empty() {
+                    tracing::warn!(
+                        "the sign-in does not reach these accounts configured for '{integration}': {}; {remedy}",
+                        missing.join(", ")
+                    );
                 }
             }
             list
@@ -681,7 +701,7 @@ fn within_granted_scopes(
         return Err(Error::needs_login(
             integration,
             format!(
-                "the browser sign-in was not granted the scopes for {}; add them to the OAuth client and sign in again",
+                "the browser sign-in was not granted the scopes for {}; add them to the OAuth client and run `fob login {integration} --force`",
                 names.join(", ")
             ),
         ));

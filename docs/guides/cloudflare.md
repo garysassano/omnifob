@@ -14,9 +14,31 @@ client_id = "..."
 session = "12h"   # optional: sign in again after this long
 ```
 
-`fob login cf` opens Cloudflare's consent page. Pick the accounts fob may use, turn on **Account API Tokens Write** under Sensitive scopes (minting needs it, and Cloudflare leaves it off by default), and authorize. fob receives the answer on `http://localhost:8977/callback`, keeps the refresh token in the keychain, and renews the sign-in in the background until `session` ends or you run `fob logout cf`, which also revokes it on Cloudflare. **My Profile > Access Management > Connected Applications** in the dashboard lists and revokes it too.
+`fob login cf` opens Cloudflare's consent pages:
 
-Every approved account gets a profile per template. A browser sign-in can only mint the permissions it was granted, so fob asks for the scopes your templates need; optional template permissions you decline on the consent page are left out of the tokens.
+1. Select every account fob should reach, then **Review permissions**. What you approve next cannot add an account left out here.
+2. Under **Additional access**, expand **Sensitive scopes** and turn on **Account API Tokens Write**. Minting needs it, and the switch can be off even when the client marks the scope as required. **Edit Permissions** opens the list if it is not shown.
+3. Check the accounts (**Edit** changes them), look over the permissions your templates ask for, and **Authorize**.
+
+fob receives the answer on `http://localhost:8977/callback`, keeps the refresh token in the keychain, and renews the sign-in in the background until `session` ends or you run `fob logout cf`, which also revokes it on Cloudflare. **My Profile > Access Management > Connected Applications** in the dashboard lists and revokes it too.
+
+### From another device
+
+Over SSH, in a container, with `fob login cf --device-code`, or after pressing `d` on the sign-in screen, approve on any device and paste the answer back:
+
+1. Open the link on the other device and go through the steps above.
+2. Its browser then tries to open `http://localhost:8977/callback?...` and says it cannot reach it, as fob runs elsewhere. Copy the whole address from the address bar.
+3. Paste it into fob's prompt, which does not show it. It completes the sign-in, so paste it nowhere else, an agent's chat included. It works once, within the ten minutes the sign-in lasts, and only for the sign-in that gave the link.
+
+Pressing `d` after approving is fine: the link stays the same. Cloudflare keeps its device flow, which needs only a short code, for its own tools.
+
+### Accounts and permissions
+
+Every approved account gets a profile per template. A browser sign-in can only mint the permissions it was granted, so fob asks for the scopes your templates need; optional template permissions you decline on the consent page are left out of the tokens, and declining them does not make `fob login` ask again.
+
+- **An account is missing** from `fob list cf`: it was not selected on the first page, or the integration's `accounts` leaves it out. `fob sync` cannot add access, and `fob login cf` keeps a sign-in that works: run `fob login cf --force` and select it. `fob sync` warns about accounts in `accounts` that the sign-in does not reach.
+- **A permission is missing**: `fob login cf --force`, and turn it on. If it is not on the page, the OAuth client lacks the scope (below).
+- **Signing in too often**: `session` ends the sign-in at a fixed time whatever is renewed meanwhile. A longer one means fewer sign-ins, and that whoever has this computer keeps access for longer. It applies from the next sign-in.
 
 ### The OAuth client
 

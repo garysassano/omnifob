@@ -5285,6 +5285,230 @@ fn another_config_file_keeps_its_profiles() {
     assert!(stored("one") && !stored("two"));
 }
 
+/// fob on a terminal of its own, for the screens that need one.
+#[cfg(unix)]
+struct Terminal {
+    child: std::process::Child,
+    /// The end a person is at, and the one fob is.
+    person: std::fs::File,
+    fob: std::fs::File,
+    shown: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+}
+
+#[cfg(unix)]
+impl Terminal {
+    fn run(mut command: Command, cols: u16) -> Self {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        let (mut person, mut fob) = (-1, -1);
+        let mut size = libc::winsize {
+            ws_row: 50,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: openpty fills in two descriptors, owned by the files below.
+        let (person, fob) = unsafe {
+            let opened = libc::openpty(
+                &mut person,
+                &mut fob,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                // Mutable on macOS, constant on Linux.
+                std::ptr::from_mut(&mut size),
+            );
+            assert_eq!(opened, 0);
+            libc::fcntl(person, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(fob, libc::F_SETFD, libc::FD_CLOEXEC);
+            (
+                std::fs::File::from_raw_fd(person),
+                std::fs::File::from_raw_fd(fob),
+            )
+        };
+        let child = command
+            .env("TERM", "xterm-256color")
+            // The test reads the full URL from the terminal hyperlink.
+            .env_remove("NO_COLOR")
+            .stdin(fob.try_clone().unwrap())
+            .stdout(fob.try_clone().unwrap())
+            .stderr(fob.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (mut from, to) = (person.try_clone().unwrap(), shown.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0; 4096];
+            while let Ok(n @ 1..) = from.read(&mut buf) {
+                to.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
+        Self {
+            child,
+            person,
+            fob,
+            shown,
+        }
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.shown.lock().unwrap()).into_owned()
+    }
+
+    /// Waits until `text` was shown `times` times.
+    fn wait_for(&self, text: &str, times: usize) {
+        let start = std::time::Instant::now();
+        while self.text().matches(text).count() < times {
+            assert!(
+                start.elapsed().as_secs() < 30,
+                "no {text:?} in {}",
+                self.text()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn type_in(&mut self, text: &str) {
+        use std::io::Write;
+        self.person.write_all(text.as_bytes()).unwrap();
+    }
+
+    /// Pastes as a terminal does, then presses Enter.
+    fn paste(&mut self, text: &str) {
+        self.type_in(&format!("\x1b[200~{text}\x1b[201~\r"));
+    }
+
+    /// Whether the terminal echoes and reads by line, as a shell wants it.
+    fn is_restored(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is open, and termios is plain data.
+        let mode = unsafe {
+            let mut mode: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(self.fob.as_raw_fd(), &mut mode), 0);
+            mode
+        };
+        mode.c_lflag & (libc::ECHO | libc::ICANON) == libc::ECHO | libc::ICANON
+    }
+
+    /// The value of `name` in the sign-in link shown.
+    fn link_value(&self, name: &str) -> String {
+        let text = self.text();
+        let start = text.find(&format!("&{name}=")).expect("a link") + name.len() + 2;
+        text[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Over SSH, a Cloudflare sign-in is finished with the address the browser
+/// on another device ended on, which appears nowhere.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cloudflare_sign_in_is_finished_from_another_device() {
+    let server = MockServer::start().await;
+    mount_cloudflare(&server).await;
+    let fob = Fob::new("cf-paste")
+        .with_var("OMNIFOB_CLOUDFLARE_API", &server.uri())
+        .with_var("OMNIFOB_CLOUDFLARE_DASH", &server.uri());
+    fob.write_config(
+        "[integrations.cf]\ntype = \"cloudflare\"\nclient_id = \"client-1\"\n\
+         [integrations.cf.templates.dev]\npermissions = [\"Workers Scripts Write\"]\n",
+    );
+    let exchanges = async || {
+        let requests = server.received_requests().await.unwrap();
+        let sent = requests.iter().filter(|r| r.url.path() == "/oauth2/token");
+        sent.count()
+    };
+    let over_ssh = || {
+        let mut command = fob.command(&["login", "cf"]);
+        command.env("SSH_CONNECTION", "192.0.2.1 1 192.0.2.2 22");
+        command
+    };
+    let redirect =
+        |state: &str, rest: &str| format!("http://localhost:8977/callback?state={state}&{rest}");
+
+    // Without a terminal the flag has nowhere to take the address.
+    let stderr = fob.fails(&["login", "cf", "--device-code"]);
+    assert!(stderr.contains("no terminal"), "{stderr}");
+
+    // Switching from this machine's browser keeps the link and frees the port.
+    if !omnifob_core::oauth::browser_is_elsewhere() {
+        let mut command = fob.command(&["login", "cf", "--no-browser"]);
+        command.env("BROWSER", "true");
+        let mut terminal = Terminal::run(command, 100);
+        terminal.wait_for("Ctrl+C", 1);
+        let state = terminal.link_value("state");
+        terminal.type_in("d");
+        terminal.wait_for("Paste the whole address", 1);
+        std::net::TcpListener::bind(("127.0.0.1", 8977)).unwrap();
+        terminal.paste(&redirect(&state, "error=access_denied"));
+        assert!(!terminal.child.wait().unwrap().success());
+        terminal.wait_for("declined at Cloudflare", 1);
+    }
+
+    // Declined, then cancelled: the terminal is left as it was.
+    let mut terminal = Terminal::run(over_ssh(), 60);
+    terminal.wait_for("Ctrl+C", 1);
+    let state = terminal.link_value("state");
+    terminal.paste(&redirect(
+        &state,
+        "error=access_denied&error_description=sentinel-d",
+    ));
+    assert!(!terminal.child.wait().unwrap().success());
+    terminal.wait_for("declined at Cloudflare", 1);
+    assert!(terminal.is_restored() && !terminal.text().contains("sentinel"));
+    let mut terminal = Terminal::run(over_ssh(), 60);
+    terminal.wait_for("Ctrl+C", 1);
+    terminal.type_in("\x03");
+    assert!(!terminal.child.wait().unwrap().success());
+    assert!(terminal.is_restored());
+    assert!(!fob.secret("cloudflare/cf/oauth").exists());
+
+    let mut terminal = Terminal::run(over_ssh(), 60);
+    terminal.wait_for("Ctrl+C", 1);
+    let state = terminal.link_value("state");
+    terminal.paste(&redirect("another", "code=sentinel-a"));
+    terminal.wait_for("belongs to another sign-in", 1);
+    assert_eq!(exchanges().await, 0);
+    let scopes = "a.read+".repeat(300);
+    terminal.paste(&redirect(
+        &state,
+        &format!("code=sentinel-b&scope={scopes}"),
+    ));
+    assert!(
+        terminal.child.wait().unwrap().success(),
+        "{}",
+        terminal.text()
+    );
+    assert_eq!(exchanges().await, 1);
+    assert!(terminal.is_restored());
+    let shown = terminal.text();
+    assert!(!shown.contains("sentinel"), "{shown}");
+    assert!(fob.secret("cloudflare/cf/oauth").exists());
+    let (stdout, _) = fob.ok(&["list", "cf", "dev"]);
+    assert_eq!(lines(&stdout), ["cf/acme/dev"]);
+    let mut dirs = vec![fob.root.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let file = entry.unwrap().path();
+            if file.is_dir() {
+                dirs.push(file);
+            } else {
+                let text = String::from_utf8_lossy(&std::fs::read(&file).unwrap()).into_owned();
+                assert!(!text.contains("sentinel"), "{}", file.display());
+            }
+        }
+    }
+}
+
 /// A token integration checked at a mock of its provider.
 fn token_fob(name: &str, server: &MockServer) -> Fob {
     let fob = Fob::new(name);
