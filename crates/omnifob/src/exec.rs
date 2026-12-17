@@ -436,7 +436,7 @@ impl App {
         let forgotten = providers::forget_credentials(self.cache.all());
         if forgotten.failed > 0 {
             tracing::warn!(
-                "{} cached credential(s) are still in the keychain, which did not delete them",
+                "the keychain could not delete {} cached credential(s)",
                 forgotten.failed
             );
         }
@@ -450,7 +450,7 @@ impl App {
             }));
         }
         eprintln!(
-            "fob: deleted {deleted} token(s) and cleared every cached credential; other credentials already handed out stay valid until they expire"
+            "fob: deleted {deleted} token(s) and invalidated all cached credentials; other credentials already handed out stay valid until they expire"
         );
         if let Some(tokens) = tokens {
             anyhow::bail!(tokens);
