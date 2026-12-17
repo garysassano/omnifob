@@ -72,52 +72,26 @@ fn is_windows_device_name(stem: &str) -> bool {
             && stem.as_bytes()[3].is_ascii_digit())
 }
 
-/// The longest name [`key_file`] gives a file, suffix included. File systems
-/// allow 255 bytes, some of which go to what is added beside it.
-const LONGEST_NAME: usize = 235;
+/// Leave room in a 255-byte component for both `.sealed` and `.rekey`.
+/// Splitting a long name across directories still exceeds the total path
+/// limit on macOS. A digest bounds both lengths, regardless of the key.
+const KEY_LIMIT: usize = 242;
+const LOCK_LIMIT: usize = 200;
 
-/// How much of a longer name each directory on the way to the file holds.
-const PART: usize = 200;
-
-/// The path of `key`'s file in `dir`: its [`encode_key_filename`] name with
-/// `suffix` added. An uppercase letter takes three characters, so the names
-/// of accounts and roles can add up to more than a file system allows; such
-/// a name is cut into directories, `<part>%/%-<part>%/%-<rest><suffix>`,
-/// which still spell the key ([`name_part`]). No encoded key looks like
-/// either, as its `%` comes before two hex digits.
+/// The path of a key's file. Its name is reversible for short keys.
+/// Long keys use SHA-256 with a prefix no encoded key can have.
 pub fn key_file(dir: &Path, key: &str, suffix: &str) -> PathBuf {
-    let name = encode_key_filename(key);
-    if name.len() + suffix.len() <= LONGEST_NAME {
-        return dir.join(format!("{name}{suffix}"));
-    }
-    let mut path = dir.to_path_buf();
-    let mut rest = name.as_str();
-    let mut lead = "";
-    while rest.len() > PART {
-        let (part, after) = rest.split_at(PART);
-        path.push(format!("{lead}{part}%"));
-        rest = after;
-        lead = "%-";
-    }
-    path.join(format!("{lead}{rest}{suffix}"))
+    dir.join(format!("{}{suffix}", bounded_name(key, KEY_LIMIT)))
 }
 
-/// The part of an encoded key that a component of a [`key_file`] path
-/// holds, given without its suffix, and whether the key goes on inside it.
-pub fn name_part(component: &str) -> (&str, bool) {
-    let (part, goes_on) = match component.strip_suffix('%') {
-        Some(part) if !part.is_empty() => (part, true),
-        _ => (component, false),
-    };
-    (part.strip_prefix("%-").unwrap_or(part), goes_on)
-}
-
-/// A file name for a lock or anything else looked up by `key` but never
-/// read back as one: [`encode_key_filename`]'s, or a digest when that would
-/// be too long.
+/// The name of a lock, allowing for the suffix and the lock directory.
 pub fn opaque_name(key: &str) -> String {
+    bounded_name(key, LOCK_LIMIT)
+}
+
+fn bounded_name(key: &str, limit: usize) -> String {
     let name = encode_key_filename(key);
-    if name.len() <= PART {
+    if name.len() <= limit {
         return name;
     }
     let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.as_bytes());
@@ -357,9 +331,9 @@ mod tests {
         assert_eq!(encode_key_filename("com"), "com");
     }
 
-    /// Every key gets a file the system accepts, which still spells it.
+    /// Even an arbitrarily long key gets one bounded, distinct component.
     #[test]
-    fn long_keys_get_files_that_spell_them() {
+    fn long_keys_get_bounded_distinct_files() {
         let dir = scratch("long-keys");
         let long = "AWSReservedSSO-".repeat(5);
         let keys = [
@@ -369,9 +343,10 @@ mod tests {
             format!("credentials/acme/{long}/{long}x"),
             format!("credentials/acme/{long}/{}", long.to_lowercase()),
             format!("aws-sso/{}/token", "Q".repeat(85)),
-            // What is left for the last part would be a device, or dots.
-            format!("{}con", "a".repeat(PART * 2)),
-            format!("{}..", "a".repeat(PART * 2)),
+            "a".repeat(KEY_LIMIT),
+            "a".repeat(KEY_LIMIT + 1),
+            format!("{}con", "a".repeat(LOCK_LIMIT * 2)),
+            format!("{}..", "a".repeat(LOCK_LIMIT * 2)),
             "é".repeat(300),
         ];
         for suffix in ["", ".sealed"] {
@@ -387,27 +362,21 @@ mod tests {
                     .unwrap()
                     .to_string();
                 assert!(seen.insert(shown.to_lowercase()), "{shown}");
-                let mut spelled = String::new();
-                let mut components = shown
-                    .strip_suffix(suffix)
-                    .unwrap()
-                    .split(['/', '\\'])
-                    .peekable();
-                while let Some(component) = components.next() {
-                    assert!(component.len() <= LONGEST_NAME, "{component}");
-                    assert!(!is_windows_device_name(component), "{component}");
-                    let (part, goes_on) = name_part(component);
-                    assert_eq!(goes_on, components.peek().is_some(), "{component}");
-                    spelled.push_str(part);
+                assert_eq!(path.parent(), Some(dir.as_path()));
+                assert!(shown.len() + ".rekey".len() <= 255);
+                let name = shown.strip_suffix(suffix).unwrap();
+                assert!(!is_windows_device_name(name));
+                if encode_key_filename(key).len() <= KEY_LIMIT {
+                    assert_eq!(decode_key_filename(name).unwrap(), *key);
+                } else {
+                    assert!(name.starts_with('~') && name.len() == 65);
                 }
-                assert_eq!(decode_key_filename(&spelled).unwrap(), *key);
             }
         }
-        assert_eq!(name_part("%"), ("%", false), "the empty key");
 
         let names: Vec<String> = keys.iter().map(|k| opaque_name(k)).collect();
         assert_eq!(names[0], "short");
-        assert!(names.iter().all(|n| n.len() <= PART));
+        assert!(names.iter().all(|n| n.len() <= LOCK_LIMIT));
         assert!(names[2] != names[3] && names[2] != names[4]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
