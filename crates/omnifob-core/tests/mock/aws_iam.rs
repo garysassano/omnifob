@@ -405,6 +405,14 @@ async fn a_kept_session_is_used_only_as_it_was_asked_for() {
     assert_eq!(key(&after, &role, None).await, "ASIAOTHERROLE");
     assert_eq!(key(&after, &role, None).await, "ASIAOTHERROLE");
     assert_eq!(key(&after, &session, None).await, "ASIAOTHERSESSION");
+    server.verify().await;
+
+    // Revoking everything ends the kept session with the rest, and keeps
+    // the key.
+    server.reset().await;
+    providers::invalidate_cached_credentials().unwrap();
+    mock_sts(&server, "GetSessionToken", 3_600, "ASIALASTSESSION").await;
+    assert_eq!(key(&after, &session, None).await, "ASIALASTSESSION");
 }
 
 /// The access key ID of a profile's credentials, from the cache if fresh.

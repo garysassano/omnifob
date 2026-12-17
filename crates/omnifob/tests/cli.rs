@@ -3008,7 +3008,7 @@ async fn revoke_and_logout_all() {
     }
     let (_, stderr) = fob.ok(&["revoke", "--all"]);
     assert!(
-        stderr.contains("deleted 0 token(s) and cleared the cache of 2 profile(s)"),
+        stderr.contains("deleted 0 token(s) and cleared every cached credential"),
         "{stderr}"
     );
     for profile in ["acme/dev/Admin", "acme/prod/Admin"] {
@@ -3037,6 +3037,150 @@ async fn revoke_and_logout_all() {
         "{stderr}"
     );
     assert!(!fob.secret("aws-sso/acme/token").exists());
+}
+
+/// `fob revoke --all` holds for credentials `profiles.json` does not name
+/// (lost, damaged, or another state directory's) and for those the keychain
+/// will not delete, and fails when it cannot make sure of that.
+#[tokio::test(flavor = "multi_thread")]
+async fn revoking_everything_needs_no_profiles() {
+    let (fob, server) = synced_portal("revoke-unknown").await;
+    let profiles = fob.root.join("state/omnifob/profiles.json");
+    let healthy = std::fs::read(&profiles).unwrap();
+    let entry = fob.secret("credentials/acme/dev/Admin");
+    let fetches = || async {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/federation/credentials")
+            .count()
+    };
+    let mut asked = 0;
+    let revoke_from = |state: &str| {
+        fob.command(&["revoke", "--all"])
+            .env("XDG_STATE_HOME", fob.root.join(state))
+            .output()
+            .unwrap()
+    };
+    for case in ["damaged", "missing", "unreadable", "elsewhere", "healthy"] {
+        fob.ok(&["creds", "acme/dev/Admin"]);
+        fob.ok(&["creds", "acme/dev/Admin"]);
+        asked += 1;
+        assert_eq!(fetches().await, asked, "{case}");
+        let mut state = "state";
+        match case {
+            "damaged" => std::fs::write(&profiles, "{ not json").unwrap(),
+            "missing" => std::fs::remove_file(&profiles).unwrap(),
+            "unreadable" => {
+                std::fs::remove_file(&profiles).unwrap();
+                std::fs::create_dir(&profiles).unwrap();
+            }
+            "elsewhere" => state = "state-2",
+            _ => {}
+        }
+        // Twice: the second finds nothing to do.
+        for _ in 0..2 {
+            let output = revoke_from(state);
+            assert!(output.status.success(), "{case}: {:?}", texts(&output));
+        }
+        assert_eq!(entry.exists(), case != "healthy", "{case}");
+        if case == "unreadable" {
+            std::fs::remove_dir(&profiles).unwrap();
+        }
+        std::fs::write(&profiles, &healthy).unwrap();
+    }
+    fob.ok(&["creds", "acme/dev/Admin"]);
+    fob.ok(&["creds", "acme/prod/Admin"]);
+    asked += 2;
+
+    // A directory in an entry's place cannot be deleted as a file.
+    let dev = std::fs::read(&entry).unwrap();
+    std::fs::remove_file(&entry).unwrap();
+    std::fs::create_dir(&entry).unwrap();
+    let (_, stderr) = fob.ok(&["revoke", "--all"]);
+    assert!(
+        stderr.contains("1 cached credential(s) are still"),
+        "{stderr}"
+    );
+    assert!(!fob.secret("credentials/acme/prod/Admin").exists());
+    std::fs::remove_dir(&entry).unwrap();
+    std::fs::write(&entry, dev).unwrap();
+    fob.ok(&["creds", "acme/dev/Admin"]);
+    asked += 1;
+    assert_eq!(fetches().await, asked);
+
+    let generation = fob.secret("generation");
+    std::fs::remove_file(&generation).unwrap();
+    std::fs::create_dir(&generation).unwrap();
+    let stderr = fob.fails(&["revoke", "--all"]);
+    assert!(
+        stderr.contains("could not clear the cached credentials"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("cleared every"), "{stderr}");
+}
+
+/// A command that was getting credentials when everything was revoked may
+/// use them, but they are not handed out again.
+#[cfg(unix)]
+#[test]
+fn credentials_fetched_across_a_revoke_are_not_reused() {
+    let fob = Fob::new("revoke-late");
+    let (runs, go) = (fob.root.join("runs"), fob.root.join("go"));
+    let helper = fob.root.join("helper");
+    std::fs::write(
+        &helper,
+        format!(
+            "echo run >> '{}'\nwhile [ ! -e '{}' ]; do sleep 0.05; done\necho '{{\"env\":{{\"T\":\"x\"}},\"expires_at\":\"2100-01-01T00:00:00Z\"}}'\n",
+            runs.display(),
+            go.display()
+        ),
+    )
+    .unwrap();
+    fob.write_config(&format!(
+        "[integrations.c]\ntype = \"command\"\nname = \"h\"\ncommand = ['/bin/sh', '{}']\n",
+        helper.display()
+    ));
+    fob.ok(&["sync"]);
+    let count = || std::fs::read_to_string(&runs).map_or(0, |s| s.lines().count());
+    let slow = fob
+        .command(&["creds", "c/default/h"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while count() == 0 {
+        assert!(std::time::Instant::now() < deadline, "the helper never ran");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    fob.ok(&["revoke", "--all"]);
+    std::fs::write(&go, "").unwrap();
+    assert!(slow.wait_with_output().unwrap().status.success());
+    fob.ok(&["creds", "c/default/h"]);
+    assert_eq!(count(), 2);
+    fob.ok(&["creds", "c/default/h"]);
+    assert_eq!(count(), 2);
+    // One profile's revoke waits for such a command instead.
+    std::fs::remove_file(&go).unwrap();
+    let slow = fob
+        .command(&["creds", "c/default/h", "--no-cache"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    while count() == 2 {
+        assert!(std::time::Instant::now() < deadline, "the helper never ran");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let mut revoke = fob.command(&["revoke", "c/default/h"]).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(revoke.try_wait().unwrap().is_none());
+    std::fs::write(&go, "").unwrap();
+    assert!(slow.wait_with_output().unwrap().status.success());
+    assert!(revoke.wait().unwrap().success());
+    fob.ok(&["creds", "c/default/h"]);
+    assert_eq!(count(), 4);
 }
 
 #[test]
@@ -4206,6 +4350,20 @@ async fn revoking_everything_survives_a_lost_profile_cache() {
     std::fs::write(fob.root.join("state/omnifob/profiles.json"), "{").unwrap();
     fob.ok(&["revoke", "--all"]);
     assert_eq!(deleted_tokens(&server).await, ["minted-1"]);
+
+    // Signed out on its own, with a token it cannot delete: not a success.
+    fob.ok(&["sync"]);
+    exec_child(&fob, "cf/acme/dev", &[], &["CLOUDFLARE_API_TOKEN"]);
+    std::fs::remove_file(fob.secret("cloudflare/cf/bootstrap")).unwrap();
+    let stderr = fob.fails(&["revoke", "--all"]);
+    assert!(
+        stderr.contains("could not delete the tokens of cf"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("cleared every cached credential"),
+        "{stderr}"
+    );
 }
 
 /// `fob exec --revoke` deletes the token when fob is stopped with SIGTERM,

@@ -1217,9 +1217,22 @@ pub enum Revoked {
     CacheOnly,
 }
 
-/// Revokes what omnifob handed out for a profile and clears its cache.
+/// How long to wait for a command that is getting a profile's credentials.
+const REVOKE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Revokes what omnifob handed out for a profile and clears its cache, which
+/// stays cleared when the provider fails to revoke.
 pub async fn revoke(config: &Config, profile: &Profile) -> Result<Revoked> {
     let integration = config.integration(&profile.integration)?;
+    // Not while a command gets new credentials for it, which would cache
+    // them afterwards and mint a token this does not see.
+    let lock = store::lock(&format!("credentials-{}", profile.id), REVOKE_LOCK_TIMEOUT).await?;
+    if lock.is_none() {
+        // One that takes longer must not cache them, at the price of the
+        // integration's other profiles.
+        crate::cache::invalidate(&profile.integration)?;
+    }
+    store::delete(&store::credentials_key(&profile.id))?;
     let revoked = match (integration, &profile.target) {
         (Integration::Cloudflare(c), Target::Cloudflare { account_id, .. }) => Revoked::Tokens(
             cloudflare::revoke(&profile.integration, c, Some(&profile.id), account_id).await?,
@@ -1231,7 +1244,6 @@ pub async fn revoke(config: &Config, profile: &Profile) -> Result<Revoked> {
         }
         _ => Revoked::CacheOnly,
     };
-    store::delete(&store::credentials_key(&profile.id))?;
     Ok(revoked)
 }
 
@@ -1298,11 +1310,41 @@ fn rename_stored_sign_in(old: &str, new: &str, integration: &Integration) -> any
     }
 }
 
-/// Drops cached credentials for every profile in `profiles`.
-pub fn forget_credentials<'a>(profiles: impl IntoIterator<Item = &'a Profile>) {
+/// Makes every cached credential in the keychain unusable, also those of
+/// profiles and integrations that are not known here, those another config
+/// or state directory cached, and those a running command is about to cache.
+/// The kept sessions of IAM users go too; sign-ins stay.
+///
+/// What tokens the provider can revoke is up to [`revoke_all`], and deleting
+/// the entries, which saves space, to [`forget_credentials`].
+pub fn invalidate_cached_credentials() -> anyhow::Result<()> {
+    crate::cache::invalidate_store()
+}
+
+/// What [`forget_credentials`] did with the entries it was asked to delete.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Forgotten {
+    pub deleted: usize,
+    pub absent: usize,
+    /// Still in the keychain.
+    pub failed: usize,
+}
+
+/// Deletes the cached credentials of every profile in `profiles`, going on
+/// past those the keychain fails to delete.
+pub fn forget_credentials<'a>(profiles: impl IntoIterator<Item = &'a Profile>) -> Forgotten {
+    let mut forgotten = Forgotten::default();
     for profile in profiles {
-        let _ = store::delete(&store::credentials_key(&profile.id));
+        match store::delete(&store::credentials_key(&profile.id)) {
+            Ok(true) => forgotten.deleted += 1,
+            Ok(false) => forgotten.absent += 1,
+            Err(e) => {
+                tracing::debug!("cached credentials of {}: {e:#}", profile.id);
+                forgotten.failed += 1;
+            }
+        }
     }
+    forgotten
 }
 
 /// Drops cached credentials of the profiles in `before` that are not in

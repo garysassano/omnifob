@@ -803,3 +803,15 @@ Each entry now holds a digest of everything that decides what the provider issue
 The digest also covers the integration's generation, a random value beside the credentials that is deleted whenever a sign-in is stored or removed. It lives in the keychain rather than the state directory because that is what the credentials are shared through, and a missing one makes every entry unusable rather than valid. The alternative, an identity inside the stored sign-in, would have dropped every role's credentials as soon as the session that fetched them ended, though they stay valid for hours. The cost is one more small entry per integration and one more read per cache hit. Signing in again as the same person also fetches new credentials, as fob cannot tell for every provider that it is the same person.
 
 What a `command` program reads besides its arguments is not covered, nor is which file `PATH` finds for it: including `PATH` would have run the program again in every directory with its own tools. `--no-cache` is for that.
+
+## 2026-12-17: `fob revoke --all` invalidates the cache rather than finding its entries
+
+`fob revoke --all` deleted the cached credentials of the profiles in `profiles.json`. With that file lost or damaged it reported success and deleted nothing, and the credentials were used again after the next sync. It also missed what another state directory had cached in the same keychain, entries the keychain failed to delete, and a renewal that finished just after it.
+
+Cached credentials now also belong to a generation of the whole store, kept beside the integrations' own, and revoking everything deletes it. Entries that fob cannot name are unusable from then on, so no index of them is kept, which could itself be lost. Deleting the entries of known profiles remains, to save space, and failing at it is a warning; failing to delete the generation fails the command. The kept session of an IAM user goes with the rest, since fob hands it out like any credentials, at the price of an MFA code.
+
+Deleting tokens at Cloudflare is a separate duty with its own failures. An integration that is signed out while fob still tracks tokens of it now makes the command fail, where it used to say so and succeed.
+
+`fob revoke <profile>` waits for a command that is getting the profile's credentials, up to 30 seconds, and then invalidates the whole integration instead.
+
+Older releases know nothing of generations, so their sign-ins and revocations do not reach newer ones sharing the keychain. Nothing could detect that reliably; the secrets guide says to use one version.

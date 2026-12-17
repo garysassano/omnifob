@@ -4,14 +4,18 @@
 //! credentials come about: another command, role, scope or Region can stand
 //! behind the same id once the config is edited, and another account once
 //! someone signs in again. So each entry also holds a digest of the
-//! [`Request`] it answers and of its integration's *generation*, and is used
-//! only for that same request in that same generation.
+//! [`Request`] it answers and of two *generations*, its integration's and the
+//! whole store's, and is used only for that same request in those same
+//! generations.
 //!
 //! A generation is a random value in the same store as the credentials, so
 //! everything that shares the store (another state directory, a library)
-//! shares it too. It is made when credentials are first cached and deleted
-//! when a sign-in is stored or removed ([`replacing_sign_in`]). Without one,
-//! nothing cached is valid.
+//! shares it too. It is made when credentials are first cached. Deleting it
+//! makes them all unusable, including those nobody here knows of and those a
+//! command still running is about to cache: an integration's goes when a
+//! sign-in is stored or removed ([`replacing_sign_in`]), the store's when
+//! everything is revoked ([`invalidate_store`]). Without one, nothing cached
+//! is valid. Deleting the entries themselves only saves space.
 
 use std::time::Duration;
 
@@ -49,7 +53,22 @@ pub(crate) struct Request {
 pub(crate) struct Binding(String);
 
 fn generation_key(integration: &str) -> String {
-    format!("{}{integration}", store::GENERATION_PREFIX)
+    format!("{}/{integration}", store::GENERATION_KEY)
+}
+
+/// The generation under `key`, made if there is none.
+async fn generation(key: &str) -> anyhow::Result<String> {
+    if let Some(generation) = store::get::<String>(key)? {
+        return Ok(generation);
+    }
+    // Two commands making one each would lose one's credentials.
+    let _lock = store::lock(key, GENERATION_LOCK_TIMEOUT).await?;
+    if let Some(generation) = store::get::<String>(key)? {
+        return Ok(generation);
+    }
+    let generation = crate::oauth::random_string(16)?;
+    store::set(key, &generation)?;
+    Ok(generation)
 }
 
 impl Request {
@@ -66,11 +85,12 @@ impl Request {
         &self.inputs
     }
 
-    fn in_generation(&self, generation: &str) -> Binding {
+    fn in_generations(&self, store: &str, integration: &str) -> Binding {
         let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         digest.update(&[VERSION]);
-        // Its length is fixed, so the two parts cannot run into each other.
-        digest.update(generation.as_bytes());
+        // Their length is fixed, so the parts cannot run into each other.
+        digest.update(store.as_bytes());
+        digest.update(integration.as_bytes());
         digest.update(self.inputs.as_bytes());
         Binding(URL_SAFE_NO_PAD.encode(digest.finish()))
     }
@@ -82,10 +102,13 @@ impl Request {
             let Some(entry) = store::get::<Entry>(key)? else {
                 return Ok(None);
             };
-            let Some(generation) = store::get::<String>(&generation_key(&self.integration))? else {
+            let Some(whole) = store::get::<String>(store::GENERATION_KEY)? else {
                 return Ok(None);
             };
-            Ok((entry.bound_to == self.in_generation(&generation).0
+            let Some(own) = store::get::<String>(&generation_key(&self.integration))? else {
+                return Ok(None);
+            };
+            Ok((entry.bound_to == self.in_generations(&whole, &own).0
                 && entry.credentials.is_fresh(Timestamp::now()))
             .then_some(entry.credentials))
         };
@@ -95,26 +118,13 @@ impl Request {
         })
     }
 
-    /// Ties the answer to the current generation. Called before the
-    /// credentials are asked for: should the sign-in be replaced meanwhile,
-    /// what the old one gave is not used again.
+    /// Ties the answer to the current generations. Called before the
+    /// credentials are asked for: should the sign-in be replaced or
+    /// everything be revoked meanwhile, they are not used again.
     pub(crate) async fn bind(&self) -> anyhow::Result<Binding> {
-        let key = generation_key(&self.integration);
-        if let Some(generation) = store::get::<String>(&key)? {
-            return Ok(self.in_generation(&generation));
-        }
-        // Two commands making one each would lose one's credentials.
-        let _lock = store::lock(
-            &format!("generation-{}", self.integration),
-            GENERATION_LOCK_TIMEOUT,
-        )
-        .await?;
-        if let Some(generation) = store::get::<String>(&key)? {
-            return Ok(self.in_generation(&generation));
-        }
-        let generation = crate::oauth::random_string(16)?;
-        store::set(&key, &generation)?;
-        Ok(self.in_generation(&generation))
+        let whole = generation(store::GENERATION_KEY).await?;
+        let own = generation(&generation_key(&self.integration)).await?;
+        Ok(self.in_generations(&whole, &own))
     }
 }
 
@@ -130,8 +140,13 @@ pub(crate) fn keep(key: &str, binding: &Binding, credentials: &Credentials) -> a
 }
 
 /// Makes everything cached for `integration` unusable.
-pub(crate) fn forget_all(integration: &str) -> anyhow::Result<()> {
+pub(crate) fn invalidate(integration: &str) -> anyhow::Result<()> {
     store::delete(&generation_key(integration)).map(drop)
+}
+
+/// Makes everything cached in the store unusable.
+pub(crate) fn invalidate_store() -> anyhow::Result<()> {
+    store::delete(store::GENERATION_KEY).map(drop)
 }
 
 /// Runs `change`, which stores or removes a sign-in, and makes everything
@@ -141,11 +156,11 @@ pub(crate) fn replacing_sign_in<T>(
     integration: &str,
     change: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    forget_all(integration)?;
+    invalidate(integration)?;
     let changed = change();
-    let forgotten = forget_all(integration);
+    let invalidated = invalidate(integration);
     let changed = changed?;
-    forgotten?;
+    invalidated?;
     Ok(changed)
 }
 
@@ -181,6 +196,15 @@ mod tests {
         assert_eq!(asked.cached("k"), None);
         keep("k", &late, &creds).unwrap();
         assert_eq!(asked.cached("k"), None);
+        let _ = asked.bind().await.unwrap();
+        assert_eq!(asked.cached("k"), None);
+
+        // The same for everything in the store.
+        keep("k", &asked.bind().await.unwrap(), &creds).unwrap();
+        assert_eq!(asked.cached("k"), Some(creds.clone()));
+        let late = asked.bind().await.unwrap();
+        invalidate_store().unwrap();
+        keep("k", &late, &creds).unwrap();
         let _ = asked.bind().await.unwrap();
         assert_eq!(asked.cached("k"), None);
 

@@ -621,7 +621,10 @@ mod wsl {
     /// Not cached credentials, nor the generations they belong to: both may
     /// go when the kernel's keyring does.
     pub fn persisted(key: &str) -> bool {
-        !key.starts_with("credentials/") && !key.starts_with(super::GENERATION_PREFIX)
+        !matches!(
+            key.split('/').next(),
+            Some("credentials" | super::GENERATION_KEY)
+        )
     }
 
     fn file(cx: &Context, key: &str) -> anyhow::Result<PathBuf> {
@@ -1109,9 +1112,9 @@ pub fn lock_file_name(name: &str) -> String {
     format!("{}.lock", crate::files::encode_key_filename(name))
 }
 
-/// Starts the keys of the generations cached credentials belong to
-/// ([`crate::cache`]).
-pub(crate) const GENERATION_PREFIX: &str = "generation/";
+/// Key for the generation all cached credentials belong to, and the start
+/// of the keys for each integration's ([`crate::cache`]).
+pub(crate) const GENERATION_KEY: &str = "generation";
 
 /// Key for the cached credentials of a profile.
 pub fn credentials_key(profile_id: &str) -> String {
