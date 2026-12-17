@@ -6,11 +6,12 @@ use jiff::SignedDuration;
 use serde::Deserialize;
 
 use super::{check_unique_ids, opt_duration};
+use crate::credentials::Redacted;
 
 /// A Google account (`type = "gcp"`), signed in the way `gcloud auth login`
 /// signs in. Profiles are the account itself in each project, and service
 /// accounts it may impersonate.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct GcpConfig {
@@ -37,6 +38,29 @@ pub struct GcpConfig {
     /// consoles open in; by default the system's.
     #[serde(default)]
     pub browser: Option<String>,
+}
+
+/// Without the value of `client_secret`.
+impl std::fmt::Debug for GcpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Taken apart, so a new key cannot be left out or shown unseen.
+        let Self {
+            projects,
+            quota_project,
+            client_id,
+            client_secret,
+            service_accounts,
+            browser,
+        } = self;
+        f.debug_struct("GcpConfig")
+            .field("projects", projects)
+            .field("quota_project", quota_project)
+            .field("client_id", client_id)
+            .field("client_secret", &client_secret.as_ref().map(|_| Redacted))
+            .field("service_accounts", service_accounts)
+            .field("browser", browser)
+            .finish()
+    }
 }
 
 impl GcpConfig {

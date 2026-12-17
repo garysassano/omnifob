@@ -313,11 +313,11 @@ async fn exchange(form: &[(&str, &str)]) -> std::result::Result<TokenResponse, E
             },
             _ => ExchangeError::Other(anyhow::anyhow!(
                 "token endpoint answered {status}: {}",
-                text.chars().take(200).collect::<String>().trim()
+                crate::redact::provider_error(&text)
             )),
         });
     }
-    serde_json::from_str(&text)
+    crate::redact::from_json(&text)
         .context("unexpected token response")
         .map_err(ExchangeError::Other)
 }

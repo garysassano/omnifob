@@ -473,7 +473,8 @@ pub fn check_web_url(url: &str) -> anyhow::Result<()> {
     if url.chars().any(|c| c.is_control()) {
         anyhow::bail!("refusing to open a URL with control characters");
     }
-    let parsed = reqwest::Url::parse(url).with_context(|| format!("invalid URL '{url}'"))?;
+    let parsed = reqwest::Url::parse(url)
+        .with_context(|| format!("invalid URL '{}'", crate::redact::url(url)))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none_or(str::is_empty) {
         anyhow::bail!(
             "refusing to open '{}': only http:// and https:// URLs may be opened in a browser",
@@ -1386,8 +1387,11 @@ mod tests {
             error("type = \"command\"\ncommand = [\"b\", \"{url}\"]\nengine = \"chromium\"\nisolate = \"container\"")
                 .contains("engine \"chromium\" keeps consoles apart with isolate = \"profile\"")
         );
-        assert!(error("type = \"firefox\"\nisolate = \"tabs\"").contains("unknown variant `tabs`"));
-        assert!(error("type = \"netscape\"").contains("unknown variant `netscape`"));
+        assert!(
+            error("type = \"firefox\"\nisolate = \"tabs\"")
+                .contains("`isolate`: unknown variant, expected")
+        );
+        assert!(error("type = \"netscape\"").contains("`type`: unknown variant, expected"));
     }
 
     #[test]
@@ -1590,7 +1594,7 @@ mod tests {
             ),
             (
                 "type = \"firefox\"\n[[browsers.b.containers]]\nprofiles = [\"*\"]\nicon = \"fence\"",
-                "unknown variant `fence`",
+                "`icon`: unknown variant, expected",
             ),
         ] {
             let text = format!("[browsers.b]\n{extra}\n");

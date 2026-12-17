@@ -10,6 +10,9 @@ pub mod partition;
 pub mod sso;
 pub mod sts;
 
+use aws_sdk_sts::config::http::HttpResponse;
+use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
+
 /// Where every AWS call goes, for tests: the current context's
 /// [`Endpoints::aws`](crate::Endpoints::aws), from `OMNIFOB_AWS_ENDPOINT`.
 pub(crate) fn endpoint_override() -> Option<String> {
@@ -50,6 +53,69 @@ macro_rules! aws_endpoint {
     }};
 }
 pub(crate) use aws_endpoint;
+
+/// The JSON body of an error answer, when it has one.
+pub(crate) fn error_body<E>(e: &SdkError<E, HttpResponse>) -> Option<serde_json::Value> {
+    serde_json::from_slice(e.raw_response()?.body().bytes()?).ok()
+}
+
+/// An SDK error as the user sees it: for an answer from the service, its
+/// code, description, reason and request ID on one line. Never through the
+/// SDK's `DisplayErrorContext` or `Debug`, which print the whole response:
+/// one that does not parse may hold the credentials that were asked for.
+pub(crate) fn describe_error<E>(e: &SdkError<E, HttpResponse>) -> String
+where
+    E: std::error::Error + ProvideErrorMetadata + 'static,
+{
+    let unreadable = |status| format!("AWS gave an answer that could not be read (HTTP {status})");
+    let mut text = match e {
+        // A success is an error only when its body does not parse.
+        SdkError::ServiceError(service) if service.raw().status().is_success() => {
+            unreadable(service.raw().status())
+        }
+        SdkError::ServiceError(service) => {
+            let body = error_body(e);
+            let field = |key: &str| {
+                body.as_ref()
+                    .and_then(|b| b.get(key))
+                    .and_then(|v| v.as_str())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            };
+            let mut text = match service.err().code() {
+                Some(code) => code.to_string(),
+                None => format!("an error (HTTP {})", service.raw().status()),
+            };
+            if let Some(description) = service
+                .err()
+                .message()
+                .map(str::to_string)
+                .or_else(|| field("error_description"))
+                .or_else(|| field("message"))
+            {
+                text.push_str(&format!(": {description}"));
+            }
+            if let Some(reason) = field("reason") {
+                text.push_str(&format!(" ({reason})"));
+            }
+            text
+        }
+        // The parser's error may quote the answer, so only its status.
+        SdkError::ResponseError(response) => unreadable(response.raw().status()),
+        // No answer came: the request could not be made, sent or finished.
+        _ => {
+            let chain = std::iter::successors(Some(e as &dyn std::error::Error), |e| e.source());
+            chain
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(": ")
+        }
+    };
+    if let Some(id) = aws_sdk_sts::operation::RequestId::request_id(e) {
+        text.push_str(&format!(" [request ID {id}]"));
+    }
+    text
+}
 
 /// The `RoleSessionName` of a role whose config names none: `omnifob`, or
 /// `omnifob-agent` when `[agent] mark = true` is opted in for a coding agent.

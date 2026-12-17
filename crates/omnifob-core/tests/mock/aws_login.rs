@@ -518,3 +518,27 @@ async fn roles_are_assumed_with_the_console_credentials_for_at_most_an_hour() {
         assert!(error.contains(message), "{role}: {error}");
     }
 }
+
+#[tokio::test]
+async fn an_unreadable_token_answer_does_not_show_the_credentials() {
+    let (_guard, server) = setup().await;
+    browser_login(&server, "broken", 0).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/token"))
+        .and(body_partial_json(json!({ "grantType": "refresh_token" })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "accessToken": "sentinel-7f3a",
+            "refreshToken": "sentinel-7f3a",
+        })))
+        .mount(&server)
+        .await;
+    let err = aws::login::credentials("broken", &config(), false)
+        .await
+        .unwrap_err();
+    let msg = format!("{:#}", anyhow::Error::from(err));
+    assert!(
+        !msg.contains("sentinel"),
+        "the credentials are in the error"
+    );
+    assert!(msg.contains("could not renew the sign-in for 'broken'"));
+}

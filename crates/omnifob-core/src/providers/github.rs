@@ -384,7 +384,7 @@ async fn poll_device(
     let mut interval = Duration::from_secs(pending.interval_secs.max(1));
     loop {
         tokio::time::sleep(interval).await;
-        let reply: Reply = crate::http::client()
+        let response = crate::http::client()
             .post(format!("{}/login/oauth/access_token", web_base()))
             .header("Accept", "application/json")
             .form(&[
@@ -406,14 +406,10 @@ async fn poll_device(
                     "waiting for the sign-in: {}",
                     e.without_url()
                 ))
-            })?
-            .json()
-            .await
-            .map_err(|e| {
-                DevicePollError::Transient(
-                    anyhow::Error::from(e).context("reading GitHub's answer to the sign-in"),
-                )
             })?;
+        let reply: Reply = crate::http::json(response).await.map_err(|e| {
+            DevicePollError::Transient(e.context("reading GitHub's answer to the sign-in"))
+        })?;
         match reply.error.as_deref() {
             None => {
                 let token = reply
@@ -691,8 +687,7 @@ async fn whoami(token: &str) -> anyhow::Result<Answer> {
     struct User {
         login: String,
     }
-    let user: User = response
-        .json()
+    let user: User = crate::http::json(response)
         .await
         .context("reading GitHub's answer about the token's account")?;
     Ok(Answer::Account(Account {
@@ -758,8 +753,7 @@ async fn orgs(token: &str) -> anyhow::Result<Vec<String>> {
         if !status.is_success() {
             bail!("GitHub answered {status} when listing the account's organisations");
         }
-        let orgs: Vec<Org> = response
-            .json()
+        let orgs: Vec<Org> = crate::http::json(response)
             .await
             .context("reading the account's organisations")?;
         let last = orgs.len() < PER_PAGE;
@@ -1062,7 +1056,7 @@ async fn renew(integration: &str, config: &GitHubConfig) -> Result<Stored> {
         (String, Option<jiff::Timestamp>, Option<Refresh>),
         RefreshError,
     > = async {
-        let tokens: RefreshResponse = crate::http::client()
+        let response = crate::http::client()
             .post(format!("{}/login/oauth/access_token", web_base()))
             .header("Accept", "application/json")
             .form(&[
@@ -1084,14 +1078,10 @@ async fn renew(integration: &str, config: &GitHubConfig) -> Result<Stored> {
                     "GitHub refused the token request: {}",
                     e.without_url()
                 ))
-            })?
-            .json()
-            .await
-            .map_err(|e| {
-                RefreshError::Other(
-                    anyhow::Error::from(e).context("reading GitHub's answer to the token request"),
-                )
             })?;
+        let tokens: RefreshResponse = crate::http::json(response).await.map_err(|e| {
+            RefreshError::Other(e.context("reading GitHub's answer to the token request"))
+        })?;
         if let Some(error) = &tokens.error {
             let detail = match &tokens.error_description {
                 Some(d) => format!("{d} ({error})"),

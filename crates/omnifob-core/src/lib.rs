@@ -25,6 +25,7 @@ pub mod profile;
 pub mod prompt;
 pub mod providers;
 pub mod provision;
+pub(crate) mod redact;
 pub mod serve;
 pub mod store;
 

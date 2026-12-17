@@ -19,14 +19,14 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use aws_sdk_sso::config::http::HttpResponse;
-use aws_sdk_sso::error::{DisplayErrorContext, ProvideErrorMetadata, SdkError};
+use aws_sdk_sso::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_ssooidc::operation::create_token::{CreateTokenError, CreateTokenOutput};
 use futures_util::StreamExt;
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
-use super::service_endpoint;
 use super::sts::{CHAINED_MAX, RoleRequest, SESSION_MIN, assume_role};
+use super::{describe_error, error_body, service_endpoint};
 use crate::config::AwsSsoConfig;
 use crate::oauth::percent_encode;
 use crate::{Credentials, Error, Profile, Result, Target, oauth, store};
@@ -189,11 +189,6 @@ fn network_controls_denied<E>(e: &SdkError<E, HttpResponse>) -> bool {
         .is_some_and(|body| body.windows(needle.len()).any(|w| w == needle))
 }
 
-/// The JSON body of an error answer, when it has one.
-fn error_body<E>(e: &SdkError<E, HttpResponse>) -> Option<serde_json::Value> {
-    serde_json::from_slice(e.raw_response()?.body().bytes()?).ok()
-}
-
 /// The `reason` an IAM Identity Center error answer gives, if any: KMS
 /// trouble with a customer managed key (`KMS_DisabledException` and the
 /// like), or [`NETWORK_CONTROLS_DENIED`].
@@ -205,45 +200,14 @@ fn error_reason<E>(e: &SdkError<E, HttpResponse>) -> Option<String> {
         .map(str::to_string)
 }
 
-/// An SDK error as the user sees it: for an answer from the service, its
-/// code, description, reason and request ID on one line rather than the
-/// SDK's dump of the whole response; saying so when network controls
-/// refused the call, since connecting to the right network fixes it and
-/// signing in again does not.
+/// An SDK error as the user sees it ([`describe_error`]), saying so when
+/// network controls refused the call, since connecting to the right network
+/// fixes it and signing in again does not.
 fn describe<E>(e: &SdkError<E, HttpResponse>) -> String
 where
     E: std::error::Error + ProvideErrorMetadata + 'static,
 {
-    let text = match e {
-        SdkError::ServiceError(service) => {
-            let body = error_body(e);
-            let field = |key: &str| {
-                body.as_ref()
-                    .and_then(|b| b.get(key))
-                    .and_then(|v| v.as_str())
-                    .filter(|v| !v.is_empty())
-                    .map(str::to_string)
-            };
-            let mut text = service.err().code().unwrap_or("an error").to_string();
-            if let Some(description) = service
-                .err()
-                .message()
-                .map(str::to_string)
-                .or_else(|| field("error_description"))
-                .or_else(|| field("message"))
-            {
-                text.push_str(&format!(": {description}"));
-            }
-            if let Some(reason) = field("reason") {
-                text.push_str(&format!(" ({reason})"));
-            }
-            if let Some(id) = aws_sdk_ssooidc::operation::RequestId::request_id(e) {
-                text.push_str(&format!(" [request ID {id}]"));
-            }
-            text
-        }
-        _ => DisplayErrorContext(e).to_string(),
-    };
+    let text = describe_error(e);
     if network_controls_denied(e) {
         format!(
             "IAM Identity Center's network controls refused the request, which has to come through a network or VPC endpoint your organization allows; connect to it (for example through the VPN) and try again ({text})"

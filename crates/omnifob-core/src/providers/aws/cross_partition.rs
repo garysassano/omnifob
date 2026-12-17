@@ -180,7 +180,7 @@ fn token_error(
     region: &str,
 ) -> anyhow::Error {
     let (account, via_role) = (&role.via_account_id, &role.via_role);
-    let detail = aws_sdk_sts::error::DisplayErrorContext(e);
+    let detail = super::describe_error(e);
     match sts_code(e.code()) {
         Some("OutboundWebIdentityFederationDisabled") => anyhow!(
             "outbound identity federation is not enabled in the source account {account}: an \
@@ -221,7 +221,7 @@ fn exchange_error(
     claims: Option<&TokenClaims>,
 ) -> anyhow::Error {
     let (arn, region) = (&role.role_arn, &role.region);
-    let detail = aws_sdk_sts::error::DisplayErrorContext(e);
+    let detail = super::describe_error(e);
     let token = match claims {
         Some(claims) => format!("the token has {claims}"),
         None => "the token's claims could not be read".to_string(),

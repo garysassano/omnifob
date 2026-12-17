@@ -273,7 +273,7 @@ impl Vault {
                 return Err(e).with_context(|| format!("reading {}", self.header_path().display()));
             }
         };
-        let header: Header = serde_json::from_str(&text)
+        let header: Header = crate::redact::from_json(&text)
             .with_context(|| format!("{} is not a vault header", self.header_path().display()))?;
         if header.format != FORMAT || header.kdf != KDF {
             bail!(

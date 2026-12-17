@@ -182,13 +182,13 @@ async fn exchange(
     let text = response.text().await?;
     if status.is_success() {
         return Ok(Exchange::Ok(
-            serde_json::from_str(&text).context("unexpected token response")?,
+            crate::redact::from_json(&text).context("unexpected token response")?,
         ));
     }
     if status.is_server_error() {
         return Err(Unavailable(format!(
             "Entra ID answered {status}: {}",
-            text.chars().take(200).collect::<String>()
+            crate::redact::provider_error(&text)
         ))
         .into());
     }
@@ -196,7 +196,7 @@ async fn exchange(
         Ok(e) => Ok(Exchange::Refused(e)),
         Err(_) => bail!(
             "Entra ID answered {status}: {}",
-            text.chars().take(200).collect::<String>()
+            crate::redact::provider_error(&text)
         ),
     }
 }
@@ -421,10 +421,10 @@ async fn start_device(
         bail!(
             "starting the device sign-in failed ({}): {}",
             response.status(),
-            response.text().await.unwrap_or_default()
+            crate::http::error_text(response).await
         );
     }
-    let device: DeviceCode = response.json().await?;
+    let device: DeviceCode = crate::http::json(response).await?;
     crate::config::check_web_url(&device.verification_uri)
         .context("invalid verification URL from Entra ID")?;
     let expires_at = jiff::Timestamp::now()
@@ -674,16 +674,10 @@ async fn arm_list<T: serde::de::DeserializeOwned>(
         if !status.is_success() {
             bail!(
                 "Resource Manager answered {status} for {path}: {}",
-                response
-                    .text()
-                    .await
-                    .unwrap_or_default()
-                    .chars()
-                    .take(300)
-                    .collect::<String>()
+                crate::http::error_text(response).await
             );
         }
-        let page: Page<T> = response.json().await?;
+        let page: Page<T> = crate::http::json(response).await?;
         items.extend(page.value);
         next = match page.next_link.filter(|l| !l.is_empty()) {
             Some(link) => Some(same_origin(&link, &host)?),
@@ -946,7 +940,7 @@ pub async fn check_subscription(config: &AzureConfig, creds: &Credentials) -> Re
     if !response.status().is_success() {
         return Err(anyhow!("Resource Manager answered {}", response.status()).into());
     }
-    let sub: Subscription = response.json().await.map_err(anyhow::Error::from)?;
+    let sub: Subscription = crate::http::json(response).await?;
     Ok(format!("reads subscription {}", sub.display_name))
 }
 

@@ -5759,3 +5759,93 @@ fn cargo_credential_provider_serves_crates_io_and_custom_registries() {
         "{responses:?}"
     );
 }
+
+/// A config that does not load is reported by place and key, never by
+/// quoting the line, whatever the output: it may hold a client secret.
+#[test]
+fn a_broken_config_is_reported_without_its_values() {
+    let fob = Fob::new("config-redacted");
+    let gcp = |secret: &str| {
+        format!("[integrations.g]\ntype = \"gcp\"\nclient_id = \"id\"\nclient_secret = {secret}\n")
+    };
+    for (config, says) in [
+        // Broken syntax, a value of the wrong type, and one that is refused.
+        (gcp("sentinel-7f3a"), "line 4, column 17, `client_secret`: "),
+        (
+            gcp("\"sentinel-7f3a"),
+            "line 4, column ",
+        ),
+        (
+            gcp("[\"sentinel-7f3a\"]"),
+            "`client_secret` in [integrations.g]: invalid type, expected a string",
+        ),
+        (
+            "[integrations.t]\ntype = \"token\"\nsecrets = { key = \"sentinel-7f3a\" }\n".to_string(),
+            "`secrets.key` in [integrations.t]: invalid type, expected a sequence",
+        ),
+        (
+            "[integrations.t]\ntype = \"token\"\nsecrets = { key = [\"sentinel-7f3a\"] }\n".to_string(),
+            "secrets.key[0] is not an environment variable name",
+        ),
+        (
+            "[integrations.t]\ntype = \"token\"\npreset = \"hetzner\"\nverify_url = \"http://u:sentinel-7f3a@x.test/me?k=sentinel-7f3a\"\n".to_string(),
+            "verify_url 'http://x.test/me' must be an https:// URL",
+        ),
+    ] {
+        fob.write_config(&config);
+        let outputs = [
+            fob.run(&["config", "check"]),
+            fob.run(&["config", "check", "--json"]),
+            fob.run_as_agent(&["config", "check"]),
+            fob.run_as_agent(&["exec", "g/x/y", "--", "true"]),
+            fob.run(&["rename", "g", "h"]),
+            fob.command(&["status", "--json"])
+                .env("OMNIFOB_LOG", "trace")
+                .output()
+                .unwrap(),
+        ];
+        for (i, output) in outputs.iter().enumerate() {
+            let (stdout, stderr) = texts(output);
+            let all = format!("{stdout}{stderr}");
+            // Neither assertion prints the output, which may hold the value.
+            assert!(!all.contains("sentinel"), "output {i} for {says}");
+            if i < 3 {
+                assert!(!output.status.success(), "output {i} for {says}");
+                assert!(all.contains(says), "output {i} lacks {says}");
+            }
+        }
+    }
+}
+
+/// A stored sign-in that cannot be read is warned about without its value.
+#[test]
+fn an_unreadable_sign_in_is_reported_without_its_values() {
+    let fob = Fob::new("stored-redacted");
+    fob.write_config("[integrations.t]\ntype = \"token\"\npreset = \"hetzner\"\n");
+    for stored in [
+        json!("sentinel-7f3a"),
+        json!({ "token": ["sentinel-7f3a"] }),
+    ] {
+        fob.put_secret("token/t/secrets", &stored);
+        for args in [
+            &["status", "--json"][..],
+            &["creds", "t/default/hetzner"],
+            &["check", "--json"],
+        ] {
+            let output = fob
+                .command(args)
+                .env("OMNIFOB_ERROR_FORMAT", "json")
+                .output()
+                .unwrap();
+            let (stdout, stderr) = texts(&output);
+            assert!(
+                !format!("{stdout}{stderr}").contains("sentinel"),
+                "fob {args:?}"
+            );
+            if args[0] == "creds" {
+                assert!(stderr.contains("ignoring keychain entry 'token/t/secrets'"));
+                assert!(stderr.contains("invalid type, expected a "));
+            }
+        }
+    }
+}

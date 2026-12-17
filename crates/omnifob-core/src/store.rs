@@ -239,7 +239,7 @@ pub fn read<T: DeserializeOwned>(key: &str) -> anyhow::Result<Read<T>> {
         },
         Err(e) => return Err(e).with_context(|| format!("reading keychain entry '{key}'")),
     };
-    match serde_json::from_str(&json) {
+    match crate::redact::from_json(&json) {
         Ok(value) => Ok(Read::Present(value)),
         Err(e) => {
             // Once per key and process: a command may read an entry twice.

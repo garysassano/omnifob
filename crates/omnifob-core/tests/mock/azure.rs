@@ -967,3 +967,33 @@ async fn the_managed_identity_endpoint_takes_every_resource_form() {
     assert_eq!(tokens_got, ["vault", "arm", "aks"]);
     assert_eq!(refused, [400; 5]);
 }
+
+#[tokio::test]
+async fn a_malformed_token_answer_does_not_show_the_token() {
+    let (_guard, server) = setup().await;
+    device_login(&server).await;
+    Mock::given(method("POST"))
+        .and(path(format!("/{HOME}/oauth2/v2.0/token")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": ["sentinel-7f3a"],
+            "expires_in": 3599,
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(format!("/{GUEST}/oauth2/v2.0/token")))
+        .respond_with(ResponseTemplate::new(400).set_body_string("access_token=sentinel-7f3a"))
+        .mount(&server)
+        .await;
+    for (tenant, says) in [
+        (HOME, "unexpected token response"),
+        (GUEST, "26 bytes that are not JSON"),
+    ] {
+        let err = azure::credentials("work", &azure_config(""), "sub-a", tenant)
+            .await
+            .unwrap_err();
+        let msg = format!("{:#}", anyhow::Error::from(err));
+        assert!(!msg.contains("sentinel"), "the token is in the error");
+        assert!(msg.contains(says), "{says}");
+    }
+}

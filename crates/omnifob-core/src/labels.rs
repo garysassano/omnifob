@@ -321,7 +321,10 @@ mod tests {
             error("[[labels]]\nprofiles = [\"a//b\"]\nenv = \"prod\"\n").contains("empty segment")
         );
         assert!(error("[[labels]]\nprofiles = [\"a/*/*\"]\n").contains("set env, access or both"));
-        assert!(error("[[labels]]\nprofiles = [\"a/*/*\"]\naccess = \"root\"\n").contains("root"));
+        assert!(
+            error("[[labels]]\nprofiles = [\"a/*/*\"]\naccess = \"root\"\n")
+                .contains("`access`: unknown variant, expected")
+        );
         assert!(error("[[labels]]\nprofiles = [\"a/*/*\"]\nenv = \" \"\n").contains("empty"));
     }
 

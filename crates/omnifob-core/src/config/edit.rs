@@ -4,11 +4,18 @@ use anyhow::{Context, bail};
 
 use super::{CloudflareTemplate, Config, check_name};
 
+/// The config's text as a document to edit.
+fn parse(text: &str) -> anyhow::Result<toml_edit::DocumentMut> {
+    text.parse()
+        .map_err(|e: toml_edit::TomlError| crate::redact::toml_error(text, e.message(), e.span()))
+        .context("parsing the config")
+}
+
 /// Renames an integration in the text of a config file, keeping comments,
 /// layout and its sub-tables (chained roles, templates).
 pub fn rename_integration(text: &str, old: &str, new: &str) -> anyhow::Result<Renamed> {
     check_name("integration name", new)?;
-    let mut doc: toml_edit::DocumentMut = text.parse().context("parsing the config")?;
+    let mut doc = parse(text)?;
     let integrations = doc
         .get_mut("integrations")
         .and_then(|i| i.as_table_like_mut())
@@ -157,7 +164,7 @@ pub fn add_cloudflare_template(
     replace: bool,
 ) -> anyhow::Result<String> {
     check_name("template name", name)?;
-    let mut doc: toml_edit::DocumentMut = text.parse().context("parsing the config")?;
+    let mut doc = parse(text)?;
     let item = doc
         .get_mut("integrations")
         .and_then(|i| i.get_mut(integration))
@@ -412,7 +419,7 @@ pub fn set_integration_key(
     key: &str,
     value: &str,
 ) -> anyhow::Result<String> {
-    let mut doc: toml_edit::DocumentMut = text.parse().context("parsing the config")?;
+    let mut doc = parse(text)?;
     let table = doc
         .get_mut("integrations")
         .and_then(|i| i.get_mut(name))
