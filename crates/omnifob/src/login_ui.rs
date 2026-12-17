@@ -537,12 +537,12 @@ fn render_card_lines(p: Palette, state: &CardState<'_>, cols: usize) -> Vec<Stri
         None => String::new(),
     };
 
-    // Layout: `  <icon> <label 8>  <value value_col>  <actions>`. The prefix is
-    // 14 columns; the value takes what the widest actions leave, whether or
+    // Layout: `  <label 8>  <value value_col>  <actions>`. The prefix is
+    // 12 columns; the value takes what the widest actions leave, whether or
     // not they are shown now, so the columns stay put between redraws.
     let actions = (measure_text_width(&copy_link) + measure_text_width(&full_url))
         .max(measure_text_width(&browser_actions));
-    let value_col = cols.saturating_sub(14 + 2 + actions).clamp(12, 44);
+    let value_col = cols.saturating_sub(12 + 2 + actions).clamp(12, 44);
 
     let mut lines = Vec::with_capacity(5);
     lines.push(divider.clone());
@@ -571,9 +571,7 @@ fn render_card_lines(p: Palette, state: &CardState<'_>, cols: usize) -> Vec<Stri
         String::new()
     };
     lines.push(format!(
-        "  {}↗{} {}Link    {}  {rendered_url}{link_pad}  {link_copy_btn}{expand_part}",
-        p.link(),
-        p.reset(),
+        "  {}Link    {}  {rendered_url}{link_pad}  {link_copy_btn}{expand_part}",
         p.muted(),
         p.reset(),
     ));
@@ -589,9 +587,7 @@ fn render_card_lines(p: Palette, state: &CardState<'_>, cols: usize) -> Vec<Stri
             button(p, &key('c'), "Copy code")
         };
         lines.push(format!(
-            "  {}◈{} {}Code    {}  {}{}{code}{}{code_pad}  {code_action}",
-            p.code(),
-            p.reset(),
+            "  {}Code    {}  {}{}{code}{}{code_pad}  {code_action}",
             p.muted(),
             p.reset(),
             p.bold(),
@@ -605,9 +601,7 @@ fn render_card_lines(p: Palette, state: &CardState<'_>, cols: usize) -> Vec<Stri
         let (browser_text, _) = truncate_chars(&target.label, value_col);
         let browser_pad = pad_to(&browser_text, value_col);
         lines.push(format!(
-            "  {}◎{} {}Browser {}  {}{browser_text}{}{browser_pad}  {browser_actions}",
-            p.accent(),
-            p.reset(),
+            "  {}Browser {}  {}{browser_text}{}{browser_pad}  {browser_actions}",
             p.muted(),
             p.reset(),
             p.bold(),
@@ -837,9 +831,7 @@ pub(crate) fn print_start_screen(
     let divider = format!("  {}{}{}", p.rule(), "─".repeat(width), p.reset());
     eprintln!("{divider}");
     eprintln!(
-        "  {}↗{} {}Link{}  {}{}{}{}",
-        p.link(),
-        p.reset(),
+        "  {}Link{}  {}{}{}{}",
         p.muted(),
         p.reset(),
         p.link(),
@@ -854,9 +846,7 @@ pub(crate) fn print_start_screen(
             String::new()
         };
         eprintln!(
-            "  {}◈{} {}Code{}  {}{}{code}{}{note}",
-            p.code(),
-            p.reset(),
+            "  {}Code{}  {}{}{code}{}{note}",
             p.muted(),
             p.reset(),
             p.bold(),
