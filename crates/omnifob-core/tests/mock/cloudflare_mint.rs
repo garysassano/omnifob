@@ -1147,7 +1147,7 @@ impl SignedIn {
     }
 
     fn catalog_file() -> PathBuf {
-        paths::state_dir().unwrap().join("cloudflare-cf.json")
+        paths::state_dir().unwrap().join("cloudflare.cf.json")
     }
 
     fn save_catalog(catalog: &Catalog) {
@@ -1443,20 +1443,35 @@ async fn names_that_differ_in_case_never_share_tokens() {
         );
     })
     .unwrap();
-    let own = state.join("cloudflare-%43f.json");
+    let own = state.join("cloudflare.%43f.json");
     assert_eq!(ids(&own), ["upper", "new"]);
     assert_eq!(ids(&earlier), ["lower"], "left for its owner");
+
+    // A case-insensitive volume may expose the shared file under the
+    // lowercase spelling. Exercise that read order on every platform.
+    std::fs::remove_file(&earlier).unwrap();
+    let lower = state.join("cloudflare-cf.json");
+    std::fs::write(&lower, serde_json::to_string(&both).unwrap()).unwrap();
+    cloudflare::update_catalog("cf", |catalog| {
+        assert_eq!(catalog.minted.len(), 1);
+        assert!(catalog.minted.contains_key("cf/acct/workers"));
+    })
+    .unwrap();
+    assert_eq!(ids(&lower), ["upper"]);
+    assert_eq!(ids(&SignedIn::catalog_file()), ["lower"]);
+    std::fs::remove_file(&lower).unwrap();
+    std::fs::remove_file(SignedIn::catalog_file()).unwrap();
 
     // A rename that only changes the case, also from the earlier file.
     std::fs::remove_file(&own).unwrap();
     let alone = tracked(&[("Cf/acct/workers", "upper")]);
     std::fs::write(&earlier, serde_json::to_string(&alone).unwrap()).unwrap();
     cloudflare::rename_catalog("Cf", "cf").unwrap();
-    assert_eq!(ids(&state.join("cloudflare-cf.json")), ["upper"]);
+    assert_eq!(ids(&state.join("cloudflare.cf.json")), ["upper"]);
     assert!(!own.exists());
     cloudflare::rename_catalog("cf", "Cf").unwrap();
     assert_eq!(ids(&own), ["upper"]);
-    assert!(!state.join("cloudflare-cf.json").exists());
+    assert!(!state.join("cloudflare.cf.json").exists());
 
     std::fs::remove_file(&own).unwrap();
     write();
@@ -1646,7 +1661,7 @@ async fn renaming_files_the_minted_tokens_under_the_new_name_and_back() {
     cloudflare::rename_catalog("cf", "cf2").unwrap();
     assert!(!SignedIn::catalog_file().exists());
     let moved: Catalog = serde_json::from_str(
-        &std::fs::read_to_string(paths::state_dir().unwrap().join("cloudflare-cf2.json")).unwrap(),
+        &std::fs::read_to_string(paths::state_dir().unwrap().join("cloudflare.cf2.json")).unwrap(),
     )
     .unwrap();
     let keys: Vec<_> = moved.minted.keys().cloned().collect();
