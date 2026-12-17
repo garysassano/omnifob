@@ -9,6 +9,7 @@ use crate::support::Scratch;
 use base64::Engine;
 use omnifob_core::config::{Config, GcpConfig, Integration};
 use omnifob_core::providers::gcp;
+use omnifob_core::provision::Source;
 use omnifob_core::{Endpoints, Error, Target};
 use serde_json::json;
 use wiremock::matchers::{
@@ -543,9 +544,10 @@ async fn the_adc_endpoint_hands_the_libraries_the_profiles_token() {
             project_name: "A".into(),
         },
     );
-    let mut provision = omnifob_core::provision::gcp_adc_endpoint(config, profile, None)
-        .await
-        .unwrap();
+    let mut provision =
+        omnifob_core::provision::gcp_adc_endpoint(Source::new(config, profile).into())
+            .await
+            .unwrap();
     let file = std::path::PathBuf::from(&provision.set[0].1);
     assert_eq!(provision.set[0].0, "GOOGLE_APPLICATION_CREDENTIALS");
     let adc: serde_json::Value =
@@ -585,6 +587,81 @@ async fn the_adc_endpoint_hands_the_libraries_the_profiles_token() {
     assert!(!file.exists(), "the ADC file goes with the command");
 }
 
+/// An outage at Google is passed on as one, and keeps the sign-in for the
+/// request that follows it. Only a sign-in Google ended is `invalid_grant`,
+/// which google-auth takes as final.
+#[tokio::test]
+async fn the_adc_endpoint_tells_an_outage_from_an_ended_sign_in() {
+    let (_guard, server) = setup().await;
+    let gcp_config = gcp_config("");
+    browser_login(&server, "g", &gcp_config).await;
+    let mut config = Config::default();
+    config
+        .integrations
+        .insert("g".into(), Integration::Gcp(gcp_config));
+    let busy = || ResponseTemplate::new(503).set_body_json(json!({ "error": "invalid_grant" }));
+    let ended = json!({ "error": "invalid_grant", "error_description": "revoked" });
+    let renewed = json!({ "access_token": "user-access-2", "expires_in": 3599 });
+    for (priority, times, answer) in [
+        // The first try and its three retries.
+        (1, 4, busy()),
+        (2, 4, ResponseTemplate::new(429)),
+        (
+            3,
+            1,
+            ResponseTemplate::new(200).set_body_string("user-access-2"),
+        ),
+        (4, 1, ResponseTemplate::new(200).set_body_json(renewed)),
+        (5, 1, ResponseTemplate::new(400).set_body_json(ended)),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains("grant_type=refresh_token"))
+            .respond_with(answer)
+            .up_to_n_times(times)
+            .with_priority(priority)
+            .expect(times)
+            .mount(&server)
+            .await;
+    }
+    for (project, status, error, signed_in) in [
+        ("p1", 503, Some("temporarily_unavailable"), true),
+        ("p2", 503, Some("temporarily_unavailable"), true),
+        ("p3", 400, Some("invalid_request"), true),
+        ("p4", 200, None, true),
+        ("p5", 400, Some("invalid_grant"), false),
+    ] {
+        // A project each, so none is answered from the cache.
+        let target = Target::Gcp {
+            project_id: project.into(),
+            project_name: "A".into(),
+        };
+        let profile = omnifob_core::Profile::new("g", project, "user", target);
+        let source = Source::new(config.clone(), profile);
+        let mut provision = omnifob_core::provision::gcp_adc_endpoint(source.into())
+            .await
+            .unwrap();
+        let adc = std::fs::read_to_string(&provision.set[0].1).unwrap();
+        let adc: serde_json::Value = serde_json::from_str(&adc).unwrap();
+        let request = reqwest::Client::new()
+            .post(adc["token_url"].as_str().unwrap())
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("refresh_token", adc["refresh_token"].as_str().unwrap()),
+            ])
+            .send();
+        let answer = tokio::select! {
+            () = provision.tasks.remove(0) => unreachable!(),
+            answer = request => answer.unwrap(),
+        };
+        let got = answer.status();
+        let body: serde_json::Value = answer.json().await.unwrap();
+        assert_eq!(got, status, "{body}");
+        assert_eq!(body["error"].as_str(), error, "{body}");
+        assert_eq!(gcp::account("g").unwrap().is_some(), signed_in, "{body}");
+    }
+}
+
 /// Under an agent's cap, the ADC endpoint asks for service account tokens
 /// of the capped lifetime, which are not cached, and hands the same one to
 /// the requests that follow while it lasts.
@@ -611,10 +688,14 @@ async fn the_adc_endpoint_caps_service_accounts_and_reuses_their_tokens() {
             "/v1/projects/-/serviceAccounts/deploy@proj-b.iam.gserviceaccount.com:generateAccessToken",
         ))
         .and(body_partial_json(json!({ "lifetime": "900s" })))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "accessToken": "sa-capped",
-            "expireTime": "2100-01-01T00:00:00Z",
-        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(100))
+                .set_body_json(json!({
+                    "accessToken": "sa-capped",
+                    "expireTime": "2100-01-01T00:00:00Z",
+                })),
+        )
         .expect(1)
         .mount(&server)
         .await;
@@ -627,13 +708,12 @@ async fn the_adc_endpoint_caps_service_accounts_and_reuses_their_tokens() {
             project_id: Some("proj-b".into()),
         },
     );
-    let mut provision = omnifob_core::provision::gcp_adc_endpoint(
-        config,
-        profile,
-        Some(jiff::SignedDuration::from_mins(15)),
-    )
-    .await
-    .unwrap();
+    let source = std::sync::Arc::new(
+        Source::new(config, profile).ttl(Some(jiff::SignedDuration::from_mins(15))),
+    );
+    let mut provision = omnifob_core::provision::gcp_adc_endpoint(source.clone())
+        .await
+        .unwrap();
     let file = std::path::PathBuf::from(&provision.set[0].1);
     let adc: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
@@ -649,13 +729,21 @@ async fn the_adc_endpoint_caps_service_accounts_and_reuses_their_tokens() {
     let (first, second) = tokio::select! {
         () = task => unreachable!(),
         out = async {
-            let first: serde_json::Value = refresh().await.unwrap().json().await.unwrap();
-            let second: serde_json::Value = refresh().await.unwrap().json().await.unwrap();
+            // At once, while the token is still being fetched.
+            let (first, second) = tokio::join!(refresh(), refresh());
+            let first: serde_json::Value = first.unwrap().json().await.unwrap();
+            let second: serde_json::Value = second.unwrap().json().await.unwrap();
             (first, second)
         } => out,
     };
     assert_eq!(first["access_token"], "sa-capped");
     assert_eq!(second["access_token"], "sa-capped");
+    // gcloud's file gets the same one.
+    let provision = omnifob_core::provision::gcp_token_file(source)
+        .await
+        .unwrap();
+    let file = std::fs::read_to_string(&provision.set[0].1).unwrap();
+    assert_eq!(file, "sa-capped");
 }
 
 /// `check` renews the sign-in to prove it and names the account; a refused
@@ -760,7 +848,10 @@ async fn the_token_file_holds_the_token_for_gcloud() {
         expires_at: Some("2100-01-01T00:00:00Z".parse().unwrap()),
         ..Default::default()
     };
-    let provision = omnifob_core::provision::gcp_token_file(config, profile, &creds, None).unwrap();
+    let source = Source::new(config, profile).starting_with(creds);
+    let provision = omnifob_core::provision::gcp_token_file(source.into())
+        .await
+        .unwrap();
     let file = provision
         .set
         .iter()
@@ -788,15 +879,12 @@ async fn the_token_file_holds_the_token_for_gcloud() {
             project_name: "proj-a".into(),
         },
     );
-    let err = omnifob_core::provision::gcp_token_file(
-        config,
-        profile,
-        &omnifob_core::Credentials::default(),
-        None,
-    )
-    .err()
-    .unwrap()
-    .to_string();
+    let source = Source::new(config, profile).starting_with(omnifob_core::Credentials::default());
+    let err = omnifob_core::provision::gcp_token_file(source.into())
+        .await
+        .err()
+        .unwrap()
+        .to_string();
     assert!(err.contains("not a Google Cloud profile"), "{err}");
 }
 

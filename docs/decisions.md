@@ -941,3 +941,23 @@ Cloudflare gives third-party clients no device flow and shows no code to copy, s
 - **The prompt accepts this sign-in's redirect and nothing else**: the registered address, its `state`, one code. Another paste is refused without a request, and can be corrected until the ten minutes are over. No message repeats what was pasted or what the provider wrote in it.
 - **Only in a terminal.** An agent could pass the address on, but a chat is no place for it. Without a terminal fob still waits on its port, for local browsers and forwarded ports.
 - **Rejected:** Wrangler's client ID, for its device flow (it is Cloudflare's own, with the scopes Wrangler needs), and a relay page of our own, which would see every code.
+
+## 2026-12-17: A command's endpoints start with the credentials it has
+
+`fob exec` got a profile's credentials, then its AWS and Google endpoints each got them again at the first request. With `--ttl` or an agent's cap, which skip the cache, that was a second session or token, and a second round of `GetScopedCredentials`. Policy files were read twice, so an edit in between could give the two copies different policies.
+
+- One **`Source`** per command holds the credentials, the lifetime and the policies, worked out once. The endpoints and gcloud's token file draw on it, so one renewal serves them all. The Azure endpoint keeps its own tokens, one per resource.
+- A running command **keeps its policies**. Reading the files again at each renewal would let a half-saved edit fail a running command, and a changed policy would apply at a moment nobody chose.
+- **Credentials without an expiry** are served with one an hour ahead. botocore's container provider fails on an answer without `Expiration`, and fob cannot tell when they stop working, so the helper is asked again then.
+- **Long-lived keys** are refused before the command starts rather than at the SDK's first request.
+- A gcloud token file that could not be written is tried again every 30 seconds. It used to wait for the next renewal, up to an hour later.
+
+## 2026-12-17: The endpoints tell an outage from a sign-in that ended
+
+Google's endpoint answered every failure with 400 `invalid_grant`, which google-auth takes for a revoked sign-in, and AWS's with 500.
+
+- A failure is one of three for an endpoint: it **may pass** (no connection, a timeout, 408, 429, a 5xx, AWS throttling, another process renewing), it **needs a person** (a sign-in, an MFA code, a locked vault, the config), or anything **else**, such as a refusal or an answer that cannot be read. The finer codes stay with the command line.
+- The answers follow what the libraries do. google-auth tries again after 408, 429, 500, 503 and 504, or on `temporarily_unavailable`. botocore's container provider makes three attempts whatever the status, and shows the body. MSAL for Python gives the caller an error whatever the status, showing `statusCode` and `message`, so Azure's errors carry those too; it repeats a 429 or 5xx from memory for five seconds before asking again.
+- There is **no `Retry-After`**: fob has already waited as the provider asked, within its own limit, and does not know how long the rest takes. google-auth and botocore do not read one here, and MSAL's five seconds without one are short enough.
+- Errors that only wrap another are unwrapped before they leave a provider: a transparent wrapper hides the type of what it holds.
+- The endpoints' HTTP reader refuses a request whose end could be read two ways (a repeated or signed `Content-Length`, a space before a colon, a folded line, a bare line feed), and the limit on the head holds wherever its end falls within a read.

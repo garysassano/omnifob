@@ -50,7 +50,11 @@ create_command = "fob creds cf/personal/workers --format fnox"
 - **Google Cloud**: a Google profile's command gets Application Default Credentials (`GOOGLE_APPLICATION_CREDENTIALS`, a private file deleted afterwards) whose token URL is the endpoint, so the client libraries get the profile's token and come back for a new one when it nears its end. The file holds the endpoint's secret, not a Google token. `--token-file` gives gcloud its token in a private file (`CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`) that fob rewrites before the token expires, so a long-running script's gcloud calls keep working.
 - **AWS**: with `--server`, the command gets a container credentials endpoint (`AWS_CONTAINER_CREDENTIALS_FULL_URI` and `AWS_CONTAINER_AUTHORIZATION_TOKEN`) instead of the key variables, and the SDKs and the AWS CLI fetch renewed credentials from it, so a dev server or an IDE started with `fob exec --server` outlives a one-hour session. A `[default]` profile in `~/.aws/config` or `~/.aws/credentials` wins over the endpoint, since every SDK reads the shared files before the container provider; the endpoint's credentials apply when the default profile has none.
 
+The endpoints and the token file start with the credentials the command was given and share every renewal. The terms are those of the start: `--ttl`, `--scope-policy` and what `[agent]` allows apply to each renewal, and an edited policy file takes effect with the next `fob exec`. `--server` refuses long-lived access keys, as from a `command` helper that returns no session token, since the endpoint's format has no room for them; a helper's credentials without an expiry are asked for again about every hour.
+
 `--no-server` turns the Azure and Google endpoints off. The endpoints never prompt: a request that would need an MFA code, because a role's session ended during the run, is answered with an error that says to run `fob exec <profile> -- true` in a terminal.
+
+A provider that cannot be reached, is out of order or throttles is answered with HTTP 503, after which the SDKs may ask again; the sign-in is kept. A sign-in that ended, or anything else a person has to do first, gets a 403 (AWS) or a 400 with `invalid_grant` (Azure and Google), with the command to run in the message.
 
 ```sh
 fob exec work/prod/user -- python deploy.py              # DefaultAzureCredential works

@@ -744,16 +744,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     return app.exec_and_revoke(&profile, ttl, &command).await;
                 }
                 // With `--server` too, so a sign-in it needs happens now and
-                // the endpoint starts from cached credentials.
+                // the endpoint starts from these.
+                let terms = app.terms(&profile, ttl, options.scope_policy.as_deref())?;
                 let creds = app
-                    .unaudited_credentials(
-                        &profile,
-                        !no_cache,
-                        ttl,
-                        options.scope_policy.as_deref(),
-                    )
+                    .unaudited_credentials(&profile, !no_cache, &terms)
                     .await?;
-                let (provision, via) = app.provision(&profile, &creds, ttl, options).await?;
+                let (provision, via) = app.provision(&profile, &creds, terms, options).await?;
                 // One audit entry, naming every way the command gets them;
                 // `--server` hands AWS credentials over by the endpoint alone.
                 let mut handed = Vec::new();

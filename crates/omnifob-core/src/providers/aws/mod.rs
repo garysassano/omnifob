@@ -117,6 +117,38 @@ where
     text
 }
 
+/// The error for a call that failed, reading `message`: an
+/// [`Unavailable`](crate::http::Unavailable) when AWS was not reached, was
+/// out of order or throttled it.
+pub(crate) fn call_failed<E>(e: &SdkError<E, HttpResponse>, message: String) -> anyhow::Error
+where
+    E: ProvideErrorMetadata,
+{
+    let throttled = |code: &str| {
+        let code = code.to_ascii_lowercase();
+        code.contains("throttl")
+            || code.contains("toomanyrequests")
+            || code.contains("requestlimitexceeded")
+            || code.contains("slowdown")
+    };
+    let may_pass = match e {
+        SdkError::DispatchFailure(failure) => !failure.is_user(),
+        SdkError::TimeoutError(_) => true,
+        SdkError::ResponseError(response) => {
+            crate::http::may_pass(response.raw().status().as_u16())
+        }
+        SdkError::ServiceError(service) => {
+            crate::http::may_pass(service.raw().status().as_u16())
+                || service.err().code().is_some_and(throttled)
+        }
+        _ => false,
+    };
+    match may_pass {
+        true => crate::http::Unavailable::new(message).into(),
+        false => anyhow::anyhow!(message),
+    }
+}
+
 /// The `RoleSessionName` of a role whose config names none: `omnifob`, or
 /// `omnifob-agent` when `[agent] mark = true` is opted in for a coding agent.
 pub(crate) fn default_session_name() -> &'static str {

@@ -101,6 +101,8 @@ impl Drop for TempFile {
 /// least every [`TOKEN_FILE_REWRITE`], so it never gets this old.
 const STALE_TOKEN_FILE: std::time::Duration = std::time::Duration::from_secs(2 * 3600);
 const TOKEN_FILE_REWRITE: SignedDuration = SignedDuration::from_hours(1);
+/// How soon a token file that could not be renewed or written is tried again.
+const TOKEN_FILE_RETRY: SignedDuration = SignedDuration::from_secs(30);
 
 /// `<state>/run`, private. Token files a killed `fob exec` left behind are
 /// deleted here: a running command's file is rewritten at least hourly,
@@ -133,66 +135,124 @@ fn run_dir() -> anyhow::Result<PathBuf> {
 /// long left.
 const SERVE_MIN: SignedDuration = SignedDuration::from_mins(15);
 
-/// A profile's credentials for an endpoint: the cached ones while
-/// [`still_served`] keeps them, else new ones.
-async fn served_credentials(
-    config: &Config,
-    profile: &Profile,
+/// When the SDKs come back for credentials without an expiry (a `command`
+/// helper's, say). Nothing tells when those stop working, so the helper is
+/// asked again at times; and botocore takes no answer without an expiry.
+const ASK_AGAIN: SignedDuration = SignedDuration::from_hours(1);
+
+/// Where the endpoints and files of one command get a profile's credentials
+/// from: the ones handed out last until they near their end, else new ones,
+/// which all of them then share. Requests that arrive while new
+/// ones are fetched wait for them. With a lifetime of its own asked for,
+/// [`providers::credentials`] skips its cache, so without this every request
+/// would get new credentials.
+///
+/// The terms are the command's: the policies and lifetimes it started with
+/// apply to every renewal while it runs.
+pub struct Source {
+    config: Config,
+    profile: Profile,
     ttl: Option<SignedDuration>,
-) -> crate::Result<Credentials> {
-    let creds = providers::credentials(config, profile, true, ttl).await?;
-    if !still_served(&creds, Timestamp::now()) && ttl.is_none() {
-        return providers::credentials(config, profile, false, None).await;
-    }
-    Ok(creds)
+    max_ttl: Option<SignedDuration>,
+    policies: Vec<String>,
+    held: tokio::sync::Mutex<Option<Credentials>>,
 }
 
-/// The credentials an endpoint last handed out, for the next requests while
-/// [`still_served`] keeps them. With a
-/// `ttl` (the agent's cap), [`providers::credentials`] skips its cache, so
-/// without this every request would get new credentials. Requests that
-/// arrive while new ones are fetched wait for them.
-#[derive(Default)]
-struct Served(tokio::sync::Mutex<Option<Credentials>>);
+impl Source {
+    pub fn new(config: Config, profile: Profile) -> Self {
+        Self {
+            config,
+            profile,
+            ttl: None,
+            max_ttl: None,
+            policies: Vec::new(),
+            held: Default::default(),
+        }
+    }
 
-impl Served {
-    async fn get(
-        &self,
-        config: &Config,
-        profile: &Profile,
-        ttl: Option<SignedDuration>,
-        agent_max: Option<SignedDuration>,
-        scope_policies: &[String],
-    ) -> crate::Result<Credentials> {
-        let mut held = self.0.lock().await;
+    /// The lifetime to ask for, as [`providers::credentials`] takes it.
+    pub fn ttl(mut self, ttl: Option<SignedDuration>) -> Self {
+        self.ttl = ttl;
+        self
+    }
+
+    /// How AWS credentials are narrowed before they are handed out, as
+    /// [`providers::scope_aws_credentials`] takes it.
+    pub fn scope(mut self, max_ttl: Option<SignedDuration>, policies: Vec<String>) -> Self {
+        (self.max_ttl, self.policies) = (max_ttl, policies);
+        self
+    }
+
+    /// Starts with credentials the command has already, got and narrowed on
+    /// these terms.
+    pub fn starting_with(mut self, creds: Credentials) -> Self {
+        self.held = Some(ending(creds)).into();
+        self
+    }
+
+    /// The credentials to start with, unless they ended.
+    async fn first(&self) -> crate::Result<Credentials> {
+        let held = self.held.lock().await.clone();
+        match held.filter(|c| !ended(c)) {
+            Some(creds) => Ok(creds),
+            None => self.get().await,
+        }
+    }
+
+    async fn get(&self) -> crate::Result<Credentials> {
+        let mut held = self.held.lock().await;
         if let Some(creds) = held.as_ref().filter(|c| still_served(c, Timestamp::now())) {
             return Ok(creds.clone());
         }
-        let creds = served_credentials(config, profile, ttl).await?;
+        let Self {
+            config, profile, ..
+        } = self;
+        let mut creds = providers::credentials(config, profile, true, self.ttl).await?;
+        if self.ttl.is_none() && !still_served(&creds, Timestamp::now()) {
+            creds = providers::credentials(config, profile, false, None).await?;
+        }
         // Under `[agent] max_ttl` or scope-down policies, the SDKs' refreshes
         // stay as short and restricted as the initial credentials.
-        let creds = if agent_max.is_some() || !scope_policies.is_empty() {
+        if self.max_ttl.is_some() || !self.policies.is_empty() {
             let description = if crate::Context::current().mark_agent() {
                 "fob exec endpoint (agent)"
             } else {
                 "fob exec endpoint"
             };
-            let policy_refs: Vec<&str> = scope_policies.iter().map(String::as_str).collect();
-            providers::scope_aws_credentials(
+            let policies: Vec<&str> = self.policies.iter().map(String::as_str).collect();
+            creds = providers::scope_aws_credentials(
                 config,
                 profile,
                 creds,
-                agent_max,
-                &policy_refs,
+                self.max_ttl,
+                &policies,
                 description,
             )
-            .await?
-        } else {
-            creds
-        };
+            .await?;
+        }
+        let creds = ending(creds);
+        if ended(&creds) {
+            return Err(
+                anyhow!("the new credentials of {} have expired already", profile.id).into(),
+            );
+        }
         *held = Some(creds.clone());
         Ok(creds)
     }
+}
+
+/// `creds` with an end for the SDKs to come back at.
+fn ending(mut creds: Credentials) -> Credentials {
+    if creds.expires_at.is_none() {
+        let now = Timestamp::now();
+        creds.issued_at = Some(now);
+        creds.expires_at = now.checked_add(ASK_AGAIN).ok();
+    }
+    creds
+}
+
+fn ended(creds: &Credentials) -> bool {
+    creds.expires_at.is_some_and(|at| at <= Timestamp::now())
 }
 
 /// Whether credentials an endpoint handed out can be handed out again:
@@ -226,6 +286,32 @@ fn failure(e: &crate::Error) -> String {
     }
 }
 
+/// Why a request could not be answered, as far as its sender should care.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    /// The provider was not reached or not available, or another command is
+    /// renewing the sign-in: asking again may help.
+    Passing,
+    /// A person has to sign in, enter a code, unlock the vault or change the
+    /// config first.
+    NeedsPerson,
+    /// The provider refused, a helper failed, or anything else.
+    Other,
+}
+
+fn cause(e: &crate::Error) -> Cause {
+    let e = match e {
+        crate::Error::NeedsLogin { .. } => return Cause::NeedsPerson,
+        crate::Error::Other(e) => e,
+    };
+    match crate::classify(e).0 {
+        crate::Code::Busy => Cause::Passing,
+        crate::Code::Other if crate::http::Unavailable::caused(e) => Cause::Passing,
+        crate::Code::Other => Cause::Other,
+        _ => Cause::NeedsPerson,
+    }
+}
+
 // --- AWS -------------------------------------------------------------------
 
 /// The body the container credential provider expects. `Token` is
@@ -242,8 +328,6 @@ pub fn aws_container_body(creds: &Credentials) -> anyhow::Result<Value> {
         "SecretAccessKey": get("AWS_SECRET_ACCESS_KEY")?,
         "Token": get("AWS_SESSION_TOKEN")?,
     });
-    // Left out rather than `null` for credentials that do not expire (a
-    // `command` helper's), which some SDKs refuse to parse.
     if let Some(expires_at) = creds.expires_at {
         body["Expiration"] = expires_at.to_string().into();
     }
@@ -253,43 +337,51 @@ pub fn aws_container_body(creds: &Credentials) -> anyhow::Result<Value> {
     Ok(body)
 }
 
+/// A failure as the AWS SDKs read it. They try again after a 5xx and give up
+/// on a 4xx, showing `code` and `message`.
+fn aws_error(e: &crate::Error) -> Response {
+    let (status, code) = match cause(e) {
+        Cause::Passing => (503, "Unavailable"),
+        Cause::NeedsPerson => (403, "SignInRequired"),
+        Cause::Other => (500, "InternalError"),
+    };
+    Response {
+        status,
+        body: json!({ "code": code, "message": failure(e) }),
+    }
+}
+
 /// A container credentials endpoint for an AWS profile: the SDKs (and the
 /// AWS CLI) get the profile's credentials from it, and come back for new
 /// ones before they expire, so a long-running command keeps working. The
-/// SDKs accept plain HTTP only to a loopback address, which this is.
-pub async fn aws_container_endpoint(
-    config: Config,
-    profile: Profile,
-    ttl: Option<SignedDuration>,
-    agent_max: Option<SignedDuration>,
-    scope_policies: Vec<String>,
-) -> anyhow::Result<Provision> {
+/// SDKs accept plain HTTP only to a loopback address, which this is. Fails
+/// when the credentials to start with cannot be served this way.
+pub async fn aws_container_endpoint(source: Arc<Source>) -> anyhow::Result<Provision> {
+    if let Some(creds) = &*source.held.lock().await {
+        aws_container_body(creds).with_context(|| {
+            format!(
+                "{} cannot be used with --server, whose endpoint serves temporary credentials only",
+                source.profile.id
+            )
+        })?;
+    }
     let listener = serve::bind().await?;
     let port = listener.local_addr()?.port();
     let secret = serve::secret()?;
-    let state = Arc::new((
-        config,
-        profile,
-        secret.clone(),
-        scope_policies,
-        Served::default(),
-    ));
+    let state = Arc::new((source, secret.clone()));
     let handler = move |request: Request| {
         let state = state.clone();
         async move {
-            let (config, profile, secret, scope_policies, served) = &*state;
+            let (source, secret) = &*state;
             if !serve::secret_matches(request.header("authorization"), secret) {
                 return Response::error(401, "message", "wrong or missing authorization token");
             }
             if request.method != "GET" || request.path != "/" {
                 return Response::error(404, "message", "GET / only");
             }
-            let creds = match served
-                .get(config, profile, ttl, agent_max, scope_policies)
-                .await
-            {
+            let creds = match source.get().await {
                 Ok(creds) => creds,
-                Err(e) => return Response::error(500, "message", failure(&e)),
+                Err(e) => return aws_error(&e),
             };
             match aws_container_body(&creds) {
                 Ok(body) => Response::ok(body),
@@ -362,10 +454,18 @@ pub fn azure_identity_body(token: &str, expires_at: Timestamp, resource: &str) -
     })
 }
 
+/// An error with the keys Azure Identity reads, and those MSAL for Python
+/// shows (`statusCode` and `message`).
 fn azure_error(status: u16, error: &str, description: impl Into<String>) -> Response {
+    let description = description.into();
     Response {
         status,
-        body: json!({ "error": error, "error_description": description.into() }),
+        body: json!({
+            "error": error,
+            "error_description": description,
+            "statusCode": status,
+            "message": description,
+        }),
     }
 }
 
@@ -432,11 +532,15 @@ pub async fn azure_identity_endpoint(
                         cache.insert(resource.clone(), found.clone());
                         found
                     }
-                    // Passed on as unavailable, so the SDKs try again.
-                    Err(e) if transient(&e) => {
-                        return azure_error(503, "temporarily_unavailable", failure(&e));
+                    Err(e) => {
+                        let (status, error) = match cause(&e) {
+                            // The libraries try again.
+                            Cause::Passing => (503, "temporarily_unavailable"),
+                            Cause::NeedsPerson => (400, "invalid_grant"),
+                            Cause::Other => (400, "invalid_resource"),
+                        };
+                        return azure_error(status, error, failure(&e));
                     }
-                    Err(e) => return azure_error(400, "invalid_resource", failure(&e)),
                 },
             };
             drop(cache);
@@ -455,17 +559,6 @@ pub async fn azure_identity_endpoint(
         files: Vec::new(),
         tasks: vec![task(serve::serve(listener, handler))],
     })
-}
-
-/// Whether a failure may pass if tried again: the network, or a 5xx from
-/// the provider.
-fn transient(e: &crate::Error) -> bool {
-    match e {
-        crate::Error::NeedsLogin { .. } => false,
-        crate::Error::Other(e) => e
-            .chain()
-            .any(|c| c.is::<reqwest::Error>() || c.is::<providers::azure::Unavailable>()),
-    }
 }
 
 // --- Google ----------------------------------------------------------------
@@ -516,28 +609,23 @@ fn gcp_token(creds: &Credentials) -> anyhow::Result<(&str, Option<Timestamp>)> {
 
 /// A token endpoint and an ADC file (`GOOGLE_APPLICATION_CREDENTIALS`)
 /// for a Google profile, so the client libraries get its access token and
-/// come back for a new one when it nears its end. `ttl` caps the lifetime
-/// of a service account's tokens, as for `fob exec`.
-pub async fn gcp_adc_endpoint(
-    config: Config,
-    profile: Profile,
-    ttl: Option<SignedDuration>,
-) -> anyhow::Result<Provision> {
+/// come back for a new one when it nears its end.
+pub async fn gcp_adc_endpoint(source: Arc<Source>) -> anyhow::Result<Provision> {
     let listener = serve::bind().await?;
     let port = listener.local_addr()?.port();
     let secret = serve::secret()?;
-    let quota_project = gcp_quota_project(&config, &profile);
+    let quota_project = gcp_quota_project(&source.config, &source.profile);
     let body = gcp_adc_file_body(
         &format!("http://127.0.0.1:{port}/token"),
         &secret,
         quota_project,
     );
     let file = TempFile::create(".json", &serde_json::to_vec_pretty(&body)?)?;
-    let state = Arc::new((config, profile, secret, Served::default()));
+    let state = Arc::new((source, secret));
     let handler = move |request: Request| {
         let state = state.clone();
         async move {
-            let (config, profile, secret, served) = &*state;
+            let (source, secret) = &*state;
             let error = |status, e: &str, d: String| Response {
                 status,
                 body: json!({ "error": e, "error_description": d }),
@@ -550,9 +638,18 @@ pub async fn gcp_adc_endpoint(
             {
                 return error(400, "invalid_grant", "wrong grant or refresh token".into());
             }
-            let creds = match served.get(config, profile, ttl, None, &[]).await {
+            let creds = match source.get().await {
                 Ok(creds) => creds,
-                Err(e) => return error(400, "invalid_grant", failure(&e)),
+                Err(e) => {
+                    let (status, code) = match cause(&e) {
+                        // google-auth tries again after a 503, and takes
+                        // `invalid_grant` for the end of the sign-in.
+                        Cause::Passing => (503, "temporarily_unavailable"),
+                        Cause::NeedsPerson => (400, "invalid_grant"),
+                        Cause::Other => (400, "invalid_request"),
+                    };
+                    return error(status, code, failure(&e));
+                }
             };
             let Ok((token, expires_at)) = gcp_token(&creds) else {
                 return error(500, "server_error", "not a Google Cloud profile".into());
@@ -586,46 +683,43 @@ pub async fn gcp_adc_endpoint(
 /// every run. `CLOUDSDK_AUTH_ACCESS_TOKEN` is removed, because gcloud reads
 /// it first. A token that lasts longer is written again every
 /// `TOKEN_FILE_REWRITE`, so `run_dir` never takes the file for a stale
-/// one. `ttl` caps the lifetime of a service account's new tokens, as for
-/// `fob exec`.
-pub fn gcp_token_file(
-    config: Config,
-    profile: Profile,
-    creds: &Credentials,
-    ttl: Option<SignedDuration>,
-) -> anyhow::Result<Provision> {
-    let (token, mut expires_at) = gcp_token(creds)?;
+/// one.
+pub async fn gcp_token_file(source: Arc<Source>) -> anyhow::Result<Provision> {
+    let creds = source.first().await?;
+    let (token, mut expires_at) = gcp_token(&creds)?;
     let mut token = token.to_string();
     let file = TempFile::create(".token", token.as_bytes())?;
     let path = file.path().to_path_buf();
     let keep_fresh = async move {
+        let mut written = true;
         loop {
             let until_renewal = expires_at
                 .map(|at| at.duration_since(Timestamp::now()) - SignedDuration::from_mins(10))
                 .unwrap_or(SignedDuration::from_mins(50));
-            let wait = until_renewal
-                .min(TOKEN_FILE_REWRITE)
-                .max(SignedDuration::from_secs(30));
+            let wait = match written {
+                true => until_renewal.min(TOKEN_FILE_REWRITE).max(TOKEN_FILE_RETRY),
+                false => TOKEN_FILE_RETRY,
+            };
             tokio::time::sleep(wait.unsigned_abs()).await;
-            if until_renewal > TOKEN_FILE_REWRITE {
-                if let Err(e) = crate::files::write_private(&path, &token) {
-                    tracing::warn!("could not rewrite the gcloud token file: {e:#}");
-                }
-                continue;
-            }
-            match providers::credentials(&config, &profile, false, ttl).await {
-                Ok(creds) => match gcp_token(&creds) {
-                    Ok((new, at)) => {
-                        if let Err(e) = crate::files::write_private(&path, new) {
-                            tracing::warn!("could not rewrite the gcloud token file: {e:#}");
-                        }
-                        token = new.to_string();
-                        expires_at = at;
+            if until_renewal <= wait {
+                match source.get().await {
+                    Ok(creds) => match gcp_token(&creds) {
+                        Ok((new, at)) => (token, expires_at) = (new.to_string(), at),
+                        Err(e) => tracing::warn!("{e:#}"),
+                    },
+                    Err(e) => {
+                        tracing::warn!("could not renew the gcloud token file: {}", failure(&e));
                     }
-                    Err(e) => tracing::warn!("{e:#}"),
-                },
-                Err(e) => tracing::warn!("could not renew the gcloud token file: {}", failure(&e)),
+                }
             }
+            let result = crate::files::write_private(&path, &token);
+            // Said once, not at every attempt.
+            if let Err(e) = &result
+                && written
+            {
+                tracing::warn!("could not rewrite the gcloud token file: {e:#}");
+            }
+            written = result.is_ok();
         }
     };
     Ok(Provision {
@@ -855,6 +949,46 @@ mod tests {
             creds.env.insert(k.into(), v.into());
         }
         creds
+    }
+
+    #[tokio::test]
+    async fn failures_tell_the_sdks_whether_to_try_again() {
+        use crate::{Code, Coded, Error};
+        let status = |n| reqwest::StatusCode::from_u16(n).unwrap();
+        let answered = |n| Error::Other(crate::http::answered(status(n), format!("HTTP {n}")));
+        let coded = |code| Error::Other(anyhow::Error::from(Coded::new(code, "x")).context("y"));
+        // Nothing listens on port 1.
+        let unreached = reqwest::get("http://127.0.0.1:1/?secret=1").await;
+        // Accepts the connection and never answers.
+        let silent = crate::serve::bind().await.unwrap();
+        let timed_out = reqwest::Client::new()
+            .get(format!("http://{}/", silent.local_addr().unwrap()))
+            .timeout(std::time::Duration::from_millis(50))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(timed_out.is_timeout());
+        for (error, expected) in [
+            (answered(429), Cause::Passing),
+            (answered(500), Cause::Passing),
+            (answered(503), Cause::Passing),
+            (Error::Other(unreached.unwrap_err().into()), Cause::Passing),
+            (Error::Other(timed_out.into()), Cause::Passing),
+            (coded(Code::Busy), Cause::Passing),
+            (Error::needs_login("acme", "ended"), Cause::NeedsPerson),
+            (coded(Code::MfaRequired), Cause::NeedsPerson),
+            (coded(Code::VaultLocked), Cause::NeedsPerson),
+            (answered(403), Cause::Other),
+            (Error::Other(anyhow!("malformed answer")), Cause::Other),
+        ] {
+            assert_eq!(cause(&error), expected, "{error}");
+        }
+        let response = aws_error(&Error::needs_login("acme", "the session ended"));
+        assert_eq!(response.status, 403);
+        assert_eq!(
+            response.body["message"],
+            "the session ended; run `fob login acme`"
+        );
     }
 
     #[test]

@@ -522,11 +522,11 @@ async fn current(integration: &str, renew: bool) -> Result<Session> {
                 return Ok(session);
             }
             // The session at AWS may well be intact, so it is kept.
-            Err(anyhow!(
+            let message = format!(
                 "could not renew the sign-in for '{integration}' with AWS Sign-In: {}; run `fob login {integration}` if this persists",
                 super::describe_error(&e)
-            )
-            .into())
+            );
+            Err(super::call_failed(&e, message).into())
         }
     }
 }

@@ -203,8 +203,11 @@ fn token_error(
              administrator of the source account should check the permission set's session \
              duration ({detail})"
         ),
-        _ => anyhow!(
-            "requesting a web identity token in {region} as {via_role} in {account}: {detail}"
+        _ => super::call_failed(
+            e,
+            format!(
+                "requesting a web identity token in {region} as {via_role} in {account}: {detail}"
+            ),
         ),
     }
 }
@@ -254,7 +257,10 @@ fn exchange_error(
                  raise the role's maximum session duration ({detail})"
             )
         }
-        _ => anyhow!("assuming {arn} with a web identity token in {region}: {detail}"),
+        _ => super::call_failed(
+            e,
+            format!("assuming {arn} with a web identity token in {region}: {detail}"),
+        ),
     }
 }
 

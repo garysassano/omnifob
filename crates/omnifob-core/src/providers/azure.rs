@@ -159,11 +159,6 @@ enum Exchange {
     Refused(OauthError),
 }
 
-/// Entra ID answered with a server error, which may pass if tried again.
-#[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct Unavailable(String);
-
 async fn exchange(
     cloud: AzureCloud,
     tenant: &str,
@@ -193,12 +188,14 @@ async fn exchange(
             crate::redact::from_json(&text).context("unexpected token response")?,
         ));
     }
-    if status.is_server_error() {
-        return Err(Unavailable(format!(
-            "Entra ID answered {status}: {}",
-            crate::redact::provider_error(&text)
-        ))
-        .into());
+    if crate::http::may_pass(status.as_u16()) {
+        return Err(crate::http::answered(
+            status,
+            format!(
+                "Entra ID answered {status}: {}",
+                crate::redact::provider_error(&text)
+            ),
+        ));
     }
     match serde_json::from_str::<OauthError>(&text) {
         Ok(e) => Ok(Exchange::Refused(e)),
@@ -473,7 +470,9 @@ async fn poll_device(pending: &PendingDevice) -> anyhow::Result<TokenResponse> {
             }
             Ok(Exchange::Refused(e)) => bail!("Entra ID refused the sign-in: {}", e.detail()),
             // The next poll asks again.
-            Err(e) if e.is::<Unavailable>() => tracing::debug!("polling for the sign-in: {e:#}"),
+            Err(e) if e.is::<crate::http::Unavailable>() => {
+                tracing::debug!("polling for the sign-in: {e:#}")
+            }
             Err(e) => return Err(e),
         }
         if jiff::Timestamp::now() >= pending.expires_at {

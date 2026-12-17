@@ -83,7 +83,31 @@ impl ExecOptions {
     }
 }
 
+/// On what terms a command gets a profile's credentials, worked out once, so
+/// the policies in files are read once and its endpoints renew on the same.
+pub(crate) struct Terms {
+    ttl: Option<jiff::SignedDuration>,
+    /// For AWS sessions whose length the provider sets.
+    max_ttl: Option<jiff::SignedDuration>,
+    policies: Vec<String>,
+}
+
 impl App {
+    /// The terms for `--ttl` and `--scope-policy`, under an agent within
+    /// what `[agent]` allows.
+    pub(crate) fn terms(
+        &self,
+        profile: &Profile,
+        ttl: Option<jiff::SignedDuration>,
+        scope_policy: Option<&str>,
+    ) -> anyhow::Result<Terms> {
+        Ok(Terms {
+            ttl: self.agent_ttl(profile, ttl),
+            max_ttl: self.agent_max_ttl(),
+            policies: self.aws_scope_policies(profile, scope_policy)?,
+        })
+    }
+
     /// `[agent] max_ttl`, when an agent runs fob.
     pub(crate) fn agent_max_ttl(&self) -> Option<jiff::SignedDuration> {
         self.config.agent.max_ttl.filter(|_| crate::agent::active())
@@ -134,8 +158,9 @@ impl App {
         ttl: Option<jiff::SignedDuration>,
         via: &str,
     ) -> anyhow::Result<Credentials> {
+        let terms = self.terms(profile, ttl, None)?;
         let creds = self
-            .unaudited_credentials(profile, use_cache, ttl, None)
+            .unaudited_credentials(profile, use_cache, &terms)
             .await?;
         self.audit(profile, via, creds.expires_at, creds.token_id.as_deref());
         Ok(creds)
@@ -147,14 +172,16 @@ impl App {
         &self,
         profile: &Profile,
         use_cache: bool,
-        ttl: Option<jiff::SignedDuration>,
-        extra_scope_policy: Option<&str>,
+        terms: &Terms,
     ) -> anyhow::Result<Credentials> {
-        let ttl = self.agent_ttl(profile, ttl);
-        let policies = self.aws_scope_policies(profile, extra_scope_policy)?;
+        let Terms {
+            ttl,
+            max_ttl,
+            policies,
+        } = terms;
         let answer = self
             .with_login(|| {
-                providers::credentials_with_source(&self.config, profile, use_cache, ttl)
+                providers::credentials_with_source(&self.config, profile, use_cache, *ttl)
             })
             .await
             .with_context(|| format!("getting credentials for {}", profile.id))?;
@@ -166,7 +193,6 @@ impl App {
         // role's, a console sign-in's) is shortened for an agent, and any
         // configured or CLI scope-down policy is applied via GetScopedCredentials.
         // `fob console` signs in with them, which needs the session itself.
-        let max_ttl = self.agent_max_ttl();
         let creds = if self.command != "console" && (max_ttl.is_some() || !policies.is_empty()) {
             let description = if crate::agent::active() && self.config.agent.mark {
                 format!("fob {} (agent)", self.command)
@@ -178,7 +204,7 @@ impl App {
                 &self.config,
                 profile,
                 creds,
-                max_ttl,
+                *max_ttl,
                 &policy_refs,
                 &description,
             )
@@ -226,28 +252,21 @@ impl App {
         &self,
         profile: &Profile,
         creds: &Credentials,
-        ttl: Option<jiff::SignedDuration>,
+        terms: Terms,
         options: ExecOptions,
     ) -> anyhow::Result<(Provision, Vec<&'static str>)> {
         options.check(profile)?;
         let mut provision = Provision::default();
         let mut via = Vec::new();
         let target = &profile.target;
-        // The agent's cap, as for the variables.
-        let ttl = self.agent_ttl(profile, ttl);
+        let source = std::sync::Arc::new(
+            provision::Source::new(self.config.clone(), profile.clone())
+                .ttl(terms.ttl)
+                .scope(terms.max_ttl, terms.policies)
+                .starting_with(creds.clone()),
+        );
         if options.server {
-            let scope_policies =
-                self.aws_scope_policies(profile, options.scope_policy.as_deref())?;
-            provision.merge(
-                provision::aws_container_endpoint(
-                    self.config.clone(),
-                    profile.clone(),
-                    ttl,
-                    self.agent_max_ttl(),
-                    scope_policies,
-                )
-                .await?,
-            );
+            provision.merge(provision::aws_container_endpoint(source.clone()).await?);
             via.push("aws-container");
         }
         let google = matches!(
@@ -255,12 +274,7 @@ impl App {
             Target::Gcp { .. } | Target::GcpServiceAccount { .. }
         );
         if options.token_file {
-            provision.merge(provision::gcp_token_file(
-                self.config.clone(),
-                profile.clone(),
-                creds,
-                ttl,
-            )?);
+            provision.merge(provision::gcp_token_file(source.clone()).await?);
             via.push("gcloud-token-file");
         }
         if !options.no_server {
@@ -271,9 +285,7 @@ impl App {
                 );
                 via.push("azure-identity");
             } else if google {
-                provision.merge(
-                    provision::gcp_adc_endpoint(self.config.clone(), profile.clone(), ttl).await?,
-                );
+                provision.merge(provision::gcp_adc_endpoint(source).await?);
                 via.push("gcp-adc");
             }
         }
