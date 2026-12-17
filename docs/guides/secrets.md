@@ -35,6 +35,7 @@ Discovered profiles, which contain no secrets, are kept in `~/.local/state/omnif
 ## Cached credentials
 
 - Credentials are cached until five minutes before they expire, and renewed in the background when a quarter of their lifetime is left, so commands rarely wait for new ones.
+- Cached credentials are used only for what they were asked for. After a change in the config that decides what the provider issues (a role, its session name or duration, a Region, scopes, a template's permissions, a command's arguments), or after signing in again, the next command gets new ones, without a `fob sync`. Changes to labels, browsers and console URLs keep them.
 - Credentials asked for with `--ttl` are not cached, so the next command gets the configured lifetime again.
 - A renewal in the background is skipped for roles that need a code each session (chained and console sign-ins' roles with `mfa_serial`, an IAM user's `no_session` roles and session when the user has `mfa_serial`); the next command that needs one asks for it.
 - `fob sync` deletes the cached credentials of profiles that went away.
@@ -42,5 +43,6 @@ Discovered profiles, which contain no secrets, are kept in `~/.local/state/omnif
 ## Revoking
 
 - `fob revoke <profile>` deletes the Cloudflare tokens minted for a profile and clears its cache.
-- `fob revoke --all` does it for every profile, leaving the sign-ins. When `profiles.json` is lost it still deletes user tokens and the configured account's, and refuses rather than forgetting account tokens it cannot list.
+- `fob revoke --all` deletes every minted token and makes everything cached in the keychain unusable, also what another config or state directory cached there, whether or not `profiles.json` is intact. It ends the kept session of an IAM user too, so with `mfa_serial` the next command asks for a code. Sign-ins stay, and with them the credentials an `aws-login` sign-in holds itself and the access tokens of Google sign-ins; `fob logout` removes those. When `profiles.json` is lost it still deletes user tokens and the configured account's, and refuses rather than forgetting account tokens it cannot list. It fails when tokens are left or the cache could not be cleared.
+- Use one version of fob on everything that shares a keychain, including the `fob` that `credential_process` lines, scripts and long-running processes call. A sign-in or revocation by a release before 0.29 does not reach what newer ones have cached: run `fob revoke --all` with the newer one after mixing them.
 - Cloudflare tokens omnifob mints are named `omnifob <template>` (for example `omnifob workers`). omnifob remembers their IDs, deletes expired ones after each mint and on `fob sync`, and deletes all of them on `fob logout`. Tokens it did not mint are never touched.

@@ -812,3 +812,35 @@ Checks of omnifob's own on keys that are not secret (a name, a Region, a role's 
 `OMNIFOB_VAULT_PASSPHRASE` opens every stored secret, and fob removed it from the commands and credential helpers it runs, one launch at a time. Browsers, clipboard tools, `git config` and the system's opener were missed, and the opener is started by a library (through `ShellExecuteW` on Windows), which passes the whole environment on.
 
 So the command line reads the variable once, first thing in `main`, and unsets it. A new launch is covered without anyone remembering to cover it. The one child that needs it is fob itself, renewing credentials in the background with nobody to ask, and that launch puts it back. `omnifob-core` cannot change the environment of the program using it, so it leaves the variable out of each program it runs (`platform::command` for the system's own).
+
+## 2026-12-17: Cached credentials are bound to their request and sign-in
+
+Cached credentials were found by profile id and checked only for freshness, so after an edit that kept the id (another argument of a `command`, another role or scope under the same label, another Region) the old ones were handed out until they expired. `fob sync` did not help where the profile's target says nothing of the change. Signing in as someone else kept them too.
+
+Each entry now holds a digest of everything that decides what the provider issues (`providers/request.rs`) and is used only while the config, the profile and the context still ask for the same. The config's types are taken apart field by field there, so a new key does not compile until someone decides whether it counts. Labels, browsers, consoles and time limits do not, so editing them costs no new MFA code or token. The kept session of an IAM user is bound the same way. A role configured in another account than the one synced is refused with `fob sync`, since its credentials would carry the old `AWS_ACCOUNT_ID`.
+
+The digest also covers the integration's generation, a random value beside the credentials that is deleted whenever a sign-in is stored or removed. It lives in the keychain rather than the state directory because that is what the credentials are shared through, and a missing one makes every entry unusable rather than valid. The alternative, an identity inside the stored sign-in, would have dropped every role's credentials as soon as the session that fetched them ended, though they stay valid for hours. The cost is one more small entry per integration and one more read per cache hit. Signing in again as the same person also fetches new credentials, as fob cannot tell for every provider that it is the same person.
+
+What a `command` program reads besides its arguments is not covered, nor is which file `PATH` finds for it: including `PATH` would have run the program again in every directory with its own tools. `--no-cache` is for that.
+
+## 2026-12-17: `fob revoke --all` invalidates the cache rather than finding its entries
+
+`fob revoke --all` deleted the cached credentials of the profiles in `profiles.json`. With that file lost or damaged it reported success and deleted nothing, and the credentials were used again after the next sync. It also missed what another state directory had cached in the same keychain, entries the keychain failed to delete, and a renewal that finished just after it.
+
+Cached credentials now also belong to a generation of the whole store, kept beside the integrations' own, and revoking everything deletes it. Entries that fob cannot name are unusable from then on, so no index of them is kept, which could itself be lost. Deleting the entries of known profiles remains, to save space, and failing at it is a warning; failing to delete the generation fails the command. The kept session of an IAM user goes with the rest, since fob hands it out like any credentials, at the price of an MFA code.
+
+Deleting tokens at Cloudflare is a separate duty with its own failures. An integration that is signed out while fob still tracks tokens of it now makes the command fail, where it used to say so and succeed.
+
+`fob revoke <profile>` waits for a command that is getting the profile's credentials, up to 30 seconds, and then invalidates the whole integration instead.
+
+Older releases know nothing of generations, so their sign-ins and revocations do not reach newer ones sharing the keychain. Nothing could detect that reliably; the secrets guide says to use one version.
+
+## 2026-12-17: Nobody changes a sign-in without its lock
+
+A renewal that waited 30 seconds for another command's went ahead without the lock, so as not to hang. But a single request may take that long, and then both spent the same refresh token. Identity Center, AWS Sign-In, GitHub and Cloudflare take each once, so the second is refused, and fob would then forget the session the first had just renewed. `fob logout` and `fob rename` took no lock at all, so a renewal under way could store the session again after the user had signed out.
+
+There is now one lock per integration, `sign-in-<integration>`, for renewing, storing, removing and renaming a sign-in and for an IAM user's kept session, instead of one named by each provider (`providers/sign_in.rs`, which also gives the order in which locks are taken). A command that does not get it reads the sign-in once more, uses a token that was renewed meanwhile or is still valid, and otherwise fails with a code of its own, `busy`: telling the user to sign in again would be wrong. The wait stays at 30 seconds for a renewal and is two minutes where a person is involved, for signing in and out and for a session that may be waiting for an MFA code.
+
+`store::try_lock` is for what may go ahead without: one background renewal per profile, which is skipped, and one fetch per profile, where going ahead costs a repeated request.
+
+Locks of an in-memory keychain belong to that keychain. They were shared by all of them in the process, and a context that borrowed one (`Context::shared_keychain`) used lock files instead, so neither kept the other out.

@@ -378,3 +378,25 @@ async fn a_malformed_token_answer_does_not_show_the_token() {
         assert!(msg.contains("unexpected token response"));
     }
 }
+
+/// Cloudflare takes each refresh token once, so only who holds the sign-in
+/// renews it; others use the access token while it is valid.
+#[tokio::test]
+async fn a_renewal_needs_the_sign_in_to_itself() {
+    let (scratch, _serial, server) = setup().await;
+    let config = config();
+    signed_in("access-1", "refresh-1", SignedDuration::from_secs(-10));
+    let call = cloudflare_oauth::access_token("cf", &config);
+    scratch.refused_while_held("cf", &server, call).await;
+    assert_eq!(stored().unwrap()["refresh_token"], "refresh-1");
+
+    signed_in("access-1", "refresh-1", SignedDuration::from_secs(30));
+    let _held = store::try_lock("sign-in-cf", std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(_held.is_some());
+    let _short = scratch.waiting(std::time::Duration::from_millis(100));
+    let token = cloudflare_oauth::access_token("cf", &config).await.unwrap();
+    assert_eq!(token, "access-1");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

@@ -401,7 +401,7 @@ account = "prod"                # optional: profile id okta/prod/okta-aws-cli
 - The program runs without a shell, so arguments need no quoting and nothing in them is expanded; it is a name on `PATH`, an absolute path or one under `~/`.
 - It keeps the terminal's stdin and stderr, so it can prompt and report, gets `OMNIFOB_PROFILE` (but not `OMNIFOB_VAULT_PASSPHRASE`), and is stopped after `timeout`, or as soon as it prints more than 1 MiB.
 - Its stdout is read as omnifob's JSON (`{"env": {"NAME": "value"}, "expires_at": "<RFC 3339>"}`, as `fob creds` prints it; `expires_at` is optional) or, with `format = "credential-process"`, the AWS format, which makes an AWS profile.
-- Credentials with an expiry are cached until five minutes before it; credentials without one are fetched for every use. omnifob never prints the program's output, not even when it cannot read it.
+- Credentials with an expiry are cached until five minutes before it; credentials without one are fetched for every use. A change of `command`, `format`, `ttl` or `region` runs the program again. fob cannot see what else the program goes by (its own config and sign-in, the environment, which file `PATH` finds), so use `fob exec --no-cache` after changing that: what the program prints then replaces the cached credentials, with or without an expiry. omnifob never prints the program's output, not even when it cannot read it.
 - Without `ttl`, the program chooses the lifetime and `--ttl` is refused; with it, `--ttl` and `[agent] max_ttl` change what is asked for.
 - `fob login` has nothing to do for these integrations, and `fob check` runs the program once.
 
