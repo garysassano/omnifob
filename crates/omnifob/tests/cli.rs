@@ -3171,7 +3171,7 @@ async fn revoke_and_logout_all() {
     }
     let (_, stderr) = fob.ok(&["revoke", "--all"]);
     assert!(
-        stderr.contains("deleted 0 token(s) and cleared every cached credential"),
+        stderr.contains("deleted 0 token(s) and invalidated all cached credentials"),
         "{stderr}"
     );
     for profile in ["acme/dev/Admin", "acme/prod/Admin"] {
@@ -3264,7 +3264,8 @@ async fn revoking_everything_needs_no_profiles() {
     std::fs::create_dir(&entry).unwrap();
     let (_, stderr) = fob.ok(&["revoke", "--all"]);
     assert!(
-        stderr.contains("1 cached credential(s) are still"),
+        stderr.contains("the keychain could not delete 1 cached credential")
+            && stderr.contains("invalidated all cached credentials"),
         "{stderr}"
     );
     assert!(!fob.secret("credentials/acme/prod/Admin").exists());
@@ -4524,7 +4525,7 @@ async fn revoking_everything_survives_a_lost_profile_cache() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("cleared every cached credential"),
+        stderr.contains("invalidated all cached credentials"),
         "{stderr}"
     );
 }
