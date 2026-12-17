@@ -94,6 +94,24 @@ pub(super) struct CreatedToken {
     pub(super) value: String,
 }
 
+/// A request the API answered with an error.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub(super) struct Refused {
+    message: String,
+    status: reqwest::StatusCode,
+    codes: Vec<i64>,
+}
+
+impl Refused {
+    /// Whether the API says that what the path names does not exist. Error
+    /// 7003 ("Could not route to ...") is about the path itself, such as an
+    /// account ID it does not know, and says nothing of what is in there.
+    pub(super) fn not_found(&self) -> bool {
+        self.status == reqwest::StatusCode::NOT_FOUND && !self.codes.contains(&7003)
+    }
+}
+
 impl Client {
     /// The same API endpoint, authenticated with another token.
     pub fn with_token(&self, token: impl Into<String>) -> Self {
@@ -191,7 +209,12 @@ impl Client {
                 .iter()
                 .map(|e| format!("{} (code {})", e.message, e.code))
                 .collect();
-            bail!("{method} {path} failed ({status}): {}", messages.join("; "));
+            return Err(Refused {
+                message: format!("{method} {path} failed ({status}): {}", messages.join("; ")),
+                status,
+                codes: envelope.errors.iter().map(|e| e.code).collect(),
+            }
+            .into());
         }
         let result = envelope
             .result
