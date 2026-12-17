@@ -7257,7 +7257,7 @@ fn reading_helper(fob: &Fob) -> std::path::PathBuf {
     std::fs::write(
         &helper,
         format!(
-            "echo run >> '{}'\nif read -r line; then got=swallowed; else got=clean; fi\necho \"{{\\\"env\\\":{{\\\"CARGO_REGISTRY_TOKEN\\\":\\\"$got\\\"}}}}\"\n",
+            "echo run >> '{}'\nif read -r line; then got=swallowed; else got=clean; fi\necho \"{{\\\"env\\\":{{\\\"CARGO_REGISTRY_TOKEN\\\":\\\"$got\\\",\\\"CARGO_REGISTRIES_CORP_TOKEN\\\":\\\"$got\\\"}}}}\"\n",
             runs.display()
         ),
     )
@@ -7523,6 +7523,211 @@ fn cargo_credential_provider_serves_crates_io_and_custom_registries() {
             .unwrap()
             .contains("several crates.io profiles"),
         "{responses:?}"
+    );
+}
+
+/// The entries of the audit log since the last call, as
+/// `event command profile`.
+#[cfg(unix)]
+fn newly_audited(fob: &Fob, seen: &mut usize) -> Vec<String> {
+    let log = std::fs::read_to_string(fob.root.join("state/omnifob/audit.jsonl"));
+    let entries: Vec<String> = log
+        .unwrap_or_default()
+        .lines()
+        .map(|line| {
+            let entry: Value = serde_json::from_str(line).unwrap();
+            let field = |name: &str| entry[name].as_str().unwrap().to_string();
+            format!(
+                "{} {} {}",
+                field("event"),
+                field("command"),
+                field("profile")
+            )
+        })
+        .collect();
+    let new = entries[*seen..].to_vec();
+    *seen = entries.len();
+    new
+}
+
+/// A registry gets the token exported for it or none, through Cargo's own
+/// protocol. Where the config already says that there is none, neither the
+/// keychain nor a helper is asked.
+#[cfg(unix)]
+#[test]
+fn a_registry_gets_its_own_token_or_none() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fob = Fob::new("cargo-registries");
+    let helper = fob.root.join("helper");
+    std::fs::write(
+        &helper,
+        "#!/bin/sh\necho '{\"env\":{\"CARGO_REGISTRIES_CORP_TOKEN\":\"corp-1\"},\"expires_at\":\"2100-01-01T00:00:00Z\"}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let ended = fob.root.join("ended");
+    std::fs::write(
+        &ended,
+        "#!/bin/sh\necho '{\"env\":{\"CARGO_REGISTRIES_CORP_TOKEN\":\"ended-1\"},\"expires_at\":\"2020-01-01T00:00:00Z\"}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&ended, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let token = |name: &str, var: &str| {
+        format!(
+            "[integrations.{name}]\ntype = \"token\"\n[integrations.{name}.secrets]\ntoken = [\"{var}\"]\n\n"
+        )
+    };
+    let command = |name: &str, program: &Path| {
+        format!(
+            "[integrations.{name}]\ntype = \"command\"\ncommand = ['{}']\n\n",
+            program.display()
+        )
+    };
+    let config = format!(
+        "[audit]\nenabled = true\n\n{}{}{}{}{}",
+        token("crates-a", "CARGO_REGISTRY_TOKEN"),
+        token("crates-b", "CARGO_REGISTRY_TOKEN"),
+        token("npm", "NPM_TOKEN"),
+        command("corp", &helper),
+        command("ended", &ended),
+    );
+    fob.write_config(&config);
+    for name in ["crates-a", "crates-b"] {
+        let login = fob.run_with_stdin(&["login", name, "--token-stdin"], &format!("{name}-1\n"));
+        assert!(login.status.success(), "{}", texts(&login).1);
+    }
+    // Another config, for `--config`, with one crates.io integration.
+    let other = fob.root.join("other.toml");
+    std::fs::write(&other, token("crates-b", "CARGO_REGISTRY_TOKEN")).unwrap();
+    let other = other.to_str().unwrap().to_string();
+    let (profiles, _) = fob.ok(&["list", "--json"]);
+    let profiles: Value = serde_json::from_str(&profiles).unwrap();
+    let id = |name: &str| {
+        let all = profiles["profiles"].as_array().unwrap();
+        let found = all.iter().filter_map(|p| p["id"].as_str());
+        let mut found = found.filter(|id| id.starts_with(&format!("{name}/")));
+        found
+            .next()
+            .unwrap_or_else(|| panic!("no {name}: {profiles}"))
+            .to_string()
+    };
+
+    let mut seen = 0;
+    newly_audited(&fob, &mut seen);
+    let mut ask = |active: Option<&str>, registry: &str, args: &[&str]| {
+        let (index, name) = match registry {
+            "crates.io" => ("sparse+https://index.crates.io/", None),
+            name => ("sparse+https://registry.example.com/index/", Some(name)),
+        };
+        let request = json!({
+            "v": 1, "kind": "get", "operation": "read", "args": args,
+            "registry": { "index-url": index, "name": name },
+        });
+        let file = fob.root.join("request");
+        std::fs::write(&file, format!("{request}\n")).unwrap();
+        let mut command = fob.command(&["--cargo-plugin"]);
+        if let Some(active) = active {
+            command.env("OMNIFOB_PROFILE", active);
+        }
+        let output = command
+            .stdin(std::fs::File::open(&file).unwrap())
+            .output()
+            .unwrap();
+        let (stdout, stderr) = texts(&output);
+        assert!(output.status.success(), "{stderr}");
+        let lines: Vec<Value> = stdout
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{stdout}");
+        assert_eq!(lines[0], json!({ "v": [1] }));
+        (
+            lines[1].clone(),
+            stderr.to_string(),
+            newly_audited(&fob, &mut seen),
+        )
+    };
+    let not_this = json!({ "Err": { "kind": "url-not-supported" } });
+
+    // A provider in `global-credential-providers` is asked for every
+    // registry: crates.io's token is for crates.io alone.
+    let crates_a = id("crates-a");
+    let (answer, _, audited) = ask(None, "crates.io", &[&crates_a]);
+    assert_eq!(answer["Ok"]["token"], "crates-a-1", "{answer}");
+    assert_eq!(audited, [format!("handed cargo-credential {crates_a}")]);
+    let (answer, stderr, audited) = ask(None, "corp", &[&crates_a]);
+    assert_eq!(answer, not_this);
+    assert!(stderr.contains("CARGO_REGISTRIES_CORP_TOKEN"), "{stderr}");
+    assert!(audited.is_empty(), "{audited:?}");
+    // A profile's only value is not taken for the registry's. Nobody signed
+    // in to this one, so asking for its secret would have said so instead.
+    let (answer, _, audited) = ask(None, "corp", &[&id("npm")]);
+    let message = answer["Err"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("does not export CARGO_REGISTRIES_CORP_TOKEN"),
+        "{answer}"
+    );
+    assert!(audited.is_empty(), "{audited:?}");
+    // A helper's answer carries its expiry; one that has ended is refused.
+    let corp = id("corp");
+    let (answer, _, audited) = ask(None, "corp", &[&corp]);
+    assert_eq!(answer["Ok"]["token"], "corp-1", "{answer}");
+    assert_eq!(answer["Ok"]["cache"], "expires", "{answer}");
+    assert_eq!(answer["Ok"]["expiration"], 4_102_444_800_i64, "{answer}");
+    assert_eq!(audited, [format!("handed cargo-credential {corp}")]);
+    let (answer, _, audited) = ask(None, "other", &[&corp]);
+    assert_eq!(answer, not_this);
+    assert!(audited.is_empty(), "{audited:?}");
+    let (answer, _, audited) = ask(None, "corp", &[&id("ended")]);
+    assert_eq!(answer["Err"]["kind"], "other", "{answer}");
+    assert!(!answer.to_string().contains("ended-1"), "{answer}");
+    assert!(audited.is_empty(), "{audited:?}");
+
+    // Two crates.io profiles: the one `fob exec` named, or neither.
+    let (answer, _, audited) = ask(None, "crates.io", &[]);
+    let message = answer["Err"]["message"].as_str().unwrap();
+    assert!(message.contains("several crates.io profiles"), "{answer}");
+    assert!(audited.is_empty(), "{audited:?}");
+    let crates_b = id("crates-b");
+    let (answer, _, _) = ask(Some(&crates_b), "crates.io", &[]);
+    assert_eq!(answer["Ok"]["token"], "crates-b-1", "{answer}");
+    let (answer, _, _) = ask(Some(&corp), "crates.io", &[]);
+    assert_eq!(answer["Err"]["kind"], "other", "{answer}");
+    // The config named in the arguments decides what there is.
+    let (answer, _, _) = ask(None, "crates.io", &["--config", &other]);
+    assert_eq!(answer["Ok"]["token"], "crates-b-1", "{answer}");
+    let (answer, _, _) = ask(None, "crates.io", &["--config", &other, &crates_a]);
+    assert!(
+        answer["Err"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(&crates_a),
+        "{answer}"
+    );
+    // A refusal answers its own request only: the next one in the same
+    // session is served as sent.
+    let refused = json!({
+        "v": 1, "kind": "get", "operation": "read", "args": [&crates_a],
+        "registry": { "index-url": "sparse+https://registry.example.com/index/", "name": "corp" },
+    });
+    let served = json!({
+        "v": 1, "kind": "get", "operation": "read", "args": [&crates_a],
+        "registry": { "index-url": "sparse+https://index.crates.io/" },
+    });
+    let output = fob.run_with_stdin(&["--cargo-plugin"], &format!("{refused}\n{served}\n"));
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+    assert_eq!(lines[1], not_this);
+    assert_eq!(lines[2]["Ok"]["token"], "crates-a-1", "{stdout}");
+    assert_eq!(
+        newly_audited(&fob, &mut seen),
+        [format!("handed cargo-credential {crates_a}")]
     );
 }
 

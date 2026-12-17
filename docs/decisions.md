@@ -1048,3 +1048,7 @@ Every audit line read as a handout, but `fob exec` wrote it before starting the 
 - On Unix, `fob exec` without endpoints becomes the command, which keeps signals and exit codes exactly the command's. Recording its exit would mean waiting for it instead, so only a start that fails adds a line.
 - Endpoint renewals during a command are not recorded: they hand the same command fresh credentials of the same profile, and counting them would add a write per renewal for little.
 - Every entry goes through one constructor, Cargo's included. Logging stays opt-in and a failed write never stops a command. fob does not rotate the log: nothing has needed it, and a rotation would need its own story for concurrent appends.
+
+## 2026-12-18: Match a Cargo credential to its registry
+
+A profile named in Cargo's global provider list can be asked about every registry. Match the requested index and registry name against the variables the profile exports before fetching a token whenever that mapping is known. A private registry must have its own `CARGO_REGISTRIES_<NAME>_TOKEN`. An unrelated registry can try the next provider. A registry name is supplied by Cargo, so users still need to trust the project's Cargo configuration.
