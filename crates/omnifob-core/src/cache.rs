@@ -99,20 +99,26 @@ impl Request {
     /// The credentials kept under `key`, if they answer this request and are
     /// still fresh.
     pub(crate) fn cached(&self, key: &str) -> Option<Credentials> {
-        let read = || -> anyhow::Result<Option<Credentials>> {
-            let Some(entry) = store::get::<Entry>(key)? else {
-                return Ok(None);
+        self.kept(key).filter(|c| c.is_fresh(Timestamp::now()))
+    }
+
+    /// The credentials kept under `key`, if they answer this request, however
+    /// little is left of them.
+    pub(crate) fn kept(&self, key: &str) -> Option<Credentials> {
+        let read =
+            || -> anyhow::Result<Option<Credentials>> {
+                let Some(entry) = store::get::<Entry>(key)? else {
+                    return Ok(None);
+                };
+                let Some(whole) = store::get::<String>(store::GENERATION_KEY)? else {
+                    return Ok(None);
+                };
+                let Some(own) = store::get::<String>(&generation_key(&self.integration))? else {
+                    return Ok(None);
+                };
+                Ok((entry.bound_to == self.in_generations(&whole, &own).0)
+                    .then_some(entry.credentials))
             };
-            let Some(whole) = store::get::<String>(store::GENERATION_KEY)? else {
-                return Ok(None);
-            };
-            let Some(own) = store::get::<String>(&generation_key(&self.integration))? else {
-                return Ok(None);
-            };
-            Ok((entry.bound_to == self.in_generations(&whole, &own).0
-                && entry.credentials.is_fresh(Timestamp::now()))
-            .then_some(entry.credentials))
-        };
         read().unwrap_or_else(|e| {
             tracing::debug!("ignoring unreadable cached credentials: {e:#}");
             None

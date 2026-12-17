@@ -83,18 +83,20 @@ impl std::fmt::Debug for Credentials {
 
 impl Credentials {
     /// Whether it is time to get replacements in the background: the last
-    /// quarter of the lifetime plus [`EXPIRY_MARGIN`], since credentials are
-    /// no longer handed out within that margin (20 minutes of a one-hour token).
+    /// quarter of the lifetime before [`EXPIRY_MARGIN`], within which they
+    /// are no longer handed out (20 minutes of a one-hour token are left).
+    /// For short ones it is half of the time they can be handed out, so new
+    /// ones are never due at once.
     pub fn wants_renewal(&self, now: Timestamp) -> bool {
         let (Some(issued), Some(expires)) = (self.issued_at, self.expires_at) else {
             return false;
         };
         // A clock that went back, or a provider's odd timestamps, must not
         // make a negative lifetime that never asks for renewal.
-        let lifetime = expires
-            .duration_since(issued)
-            .max(jiff::SignedDuration::ZERO);
-        expires.duration_since(now) < lifetime / 4 + EXPIRY_MARGIN
+        let zero = jiff::SignedDuration::ZERO;
+        let lifetime = expires.duration_since(issued).max(zero);
+        let usable = (lifetime - EXPIRY_MARGIN).max(zero);
+        expires.duration_since(now) < EXPIRY_MARGIN + (lifetime / 4).min(usable / 2)
     }
 
     /// Whether these credentials are still good for at least [`EXPIRY_MARGIN`].
@@ -178,5 +180,42 @@ mod tests {
             ..creds
         };
         assert!(!unknown.wants_renewal(issued + SignedDuration::from_mins(59)));
+    }
+
+    /// For each lifetime, the first second at which a renewal is due and the
+    /// first at which the credentials are no longer handed out.
+    #[test]
+    fn renewal_is_due_within_the_time_credentials_are_handed_out() {
+        let issued: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+        for (mins, due, gone) in [
+            (1, 0, 0),
+            (3, 0, 0),
+            (5, 0, 0),
+            (6, 31, 60),
+            (15, 376, 600),
+            (60, 2401, 3300),
+        ] {
+            let creds = Credentials {
+                issued_at: Some(issued),
+                expires_at: Some(issued + SignedDuration::from_mins(mins)),
+                ..Credentials::default()
+            };
+            let first = |is: &dyn Fn(Timestamp) -> bool| {
+                (0..).find(|s| is(issued + SignedDuration::from_secs(*s)))
+            };
+            assert_eq!(first(&|at| !creds.is_fresh(at)), Some(gone), "{mins}");
+            let first_due = first(&|at| creds.wants_renewal(at));
+            assert_eq!(first_due.map(|s| s.min(gone)), Some(due), "{mins}");
+            // A clock set back since: nothing is due.
+            let before = issued - SignedDuration::from_hours(1);
+            assert!(!creds.wants_renewal(before) || mins < 5, "{mins}");
+        }
+        // An expiry before the issue is renewed, not kept for good.
+        let odd = Credentials {
+            issued_at: Some(issued),
+            expires_at: Some(issued - SignedDuration::from_mins(1)),
+            ..Credentials::default()
+        };
+        assert!(odd.wants_renewal(issued));
     }
 }

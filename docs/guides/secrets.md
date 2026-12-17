@@ -34,7 +34,7 @@ Discovered profiles, which contain no secrets, are kept in `~/.local/state/omnif
 
 ## Cached credentials
 
-- Credentials are cached until five minutes before they expire, and renewed in the background when a quarter of their lifetime is left, so commands rarely wait for new ones.
+- Credentials are cached until five minutes before they expire, and renewed in the background when a command uses them in the last quarter of their lifetime before that, so commands rarely wait for new ones. Credentials that last five minutes or less are fetched for each use.
 - Cached credentials are used only for what they were asked for. After a change in the config that decides what the provider issues (a role, its session name or duration, a Region, scopes, a template's permissions, a command's arguments), or after signing in again, the next command gets new ones, without a `fob sync`. Changes to labels, browsers and console URLs keep them.
 - Credentials asked for with `--ttl` are not cached, so the next command gets the configured lifetime again.
 - A renewal in the background is skipped for roles that need a code each session (chained and console sign-ins' roles with `mfa_serial`, an IAM user's `no_session` roles and session when the user has `mfa_serial`); the next command that needs one asks for it.

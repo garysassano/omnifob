@@ -10,7 +10,6 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-#[cfg(unix)]
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, method, path};
@@ -26,6 +25,16 @@ struct Fob {
     /// Variables set for every command, such as the endpoints of providers
     /// other than AWS.
     vars: Vec<(String, String)>,
+}
+
+/// Makes a cached entry's credentials `issued` minutes old, with `left`
+/// minutes to go.
+fn age(entry: &mut Value, issued: i64, left: i64) {
+    let now = Timestamp::now();
+    let creds = &mut entry["credentials"];
+    assert!(creds.is_object(), "no credentials in the entry");
+    creds["issued_at"] = json!(now - SignedDuration::from_mins(issued));
+    creds["expires_at"] = json!(now + SignedDuration::from_mins(left));
 }
 
 impl Fob {
@@ -48,6 +57,16 @@ impl Fob {
     }
 
     /// Stores `value` under the keychain key `key`, as a provider would.
+    /// Makes a profile's cached credentials `issued` minutes old, with
+    /// `left` minutes to go.
+    fn age_credentials(&self, profile: &str, issued: i64, left: i64) {
+        let file = self.secret(&format!("credentials/{profile}"));
+        let mut entry: Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        age(&mut entry, issued, left);
+        std::fs::write(file, entry.to_string()).unwrap();
+    }
+
     fn put_secret(&self, key: &str, value: &Value) {
         std::fs::create_dir_all(self.keyring()).unwrap();
         std::fs::write(self.secret(key), value.to_string()).unwrap();
@@ -1733,6 +1752,103 @@ async fn config_check_validates_offline_and_sync_dry_run_previews_changes() {
     assert_eq!(body["code"], "config_invalid", "{body}");
 }
 
+/// `fob sync --json` prints the same object whether all, some or none of the
+/// integrations synced, and says whether it found or failed to save them.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_reports_every_integration_as_json() {
+    use std::os::unix::fs::PermissionsExt;
+    let server = MockServer::start().await;
+    let fob = Fob::new("sync-json").with_server(&server);
+    let portals = |names: &[&str]| {
+        let config: Vec<String> = names.iter().map(|name| portal_config(name)).collect();
+        fob.write_config(&config.concat());
+    };
+    portals(&["acme", "other", "zeta"]);
+    fob.sign_in("acme");
+    mount_portal(&server, &[("111111111111", "Dev")]).await;
+    let sync = |args: &[&str]| {
+        let output = fob.run_as_agent(&[&["sync", "--json"], args].concat());
+        let (stdout, stderr) = texts(&output);
+        let body: Value = serde_json::from_str(&stdout).unwrap_or(Value::Null);
+        let last = stderr.lines().last().unwrap_or_default();
+        let error = last.strip_prefix("fob-error: ");
+        let error = error.map_or(Value::Null, |e| serde_json::from_str(e).unwrap());
+        (output.status.code(), body, error)
+    };
+    let synced = json!([{ "name": "acme", "profiles": 1 }]);
+
+    // All of them, twice: nothing changed is not nothing done.
+    for _ in 0..2 {
+        let (code, body, error) = sync(&["acme"]);
+        assert_eq!((code, error), (Some(0), Value::Null));
+        assert_eq!(
+            (&body["integrations"], &body["failures"]),
+            (&synced, &json!([]))
+        );
+    }
+
+    // Some of them, and only sign-ins are missing.
+    let (code, body, error) = sync(&[]);
+    assert_eq!(code, Some(3), "{error}");
+    assert_eq!(body["integrations"], synced);
+    for (row, name) in [(0, "other"), (1, "zeta")] {
+        let row = &body["failures"][row];
+        assert_eq!(row["integration"], name, "{body}");
+        assert_eq!(row["code"], "login_required", "{body}");
+        assert_eq!(row["run"], format!("fob login {name}"), "{body}");
+        assert_eq!(row["stage"], "discover", "{body}");
+    }
+    assert_eq!(error["code"], "login_required", "{error}");
+    assert_eq!(error["failures"], body["failures"]);
+
+    // None of them, for one and for mixed reasons.
+    let (code, body, error) = sync(&["other"]);
+    assert_eq!((code, &error["integration"]), (Some(3), &json!("other")));
+    assert_eq!(body["integrations"], json!([]));
+    assert_eq!(body["failures"].as_array().unwrap().len(), 1, "{body}");
+    let broken = fob.secret("aws-sso/zeta/token");
+    std::fs::create_dir_all(&broken).unwrap();
+    let (code, _, error) = sync(&["other", "zeta"]);
+    assert_eq!(
+        (code, &error["code"]),
+        (Some(1), &json!("other")),
+        "{error}"
+    );
+    assert_eq!(error["failures"][0]["code"], "login_required", "{error}");
+    std::fs::remove_dir(&broken).unwrap();
+
+    // Found, and not saved.
+    let state = fob.root.join("state").join("omnifob");
+    let allow = |mode| {
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let before = std::fs::read_to_string(state.join("profiles.json")).unwrap();
+    allow(0o500);
+    let (code, body, error) = sync(&["acme"]);
+    allow(0o700);
+    assert_eq!(code, Some(1), "{error}");
+    assert_eq!(body["integrations"], json!([]), "{body}");
+    assert_eq!(body["failures"][0]["stage"], "save", "{body}");
+    let message = error["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("saving the synced profiles: "),
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("profiles.json")).unwrap(),
+        before
+    );
+
+    // Dropped from the config, and no config at all.
+    portals(&["other"]);
+    let (_, body, _) = sync(&[]);
+    assert_eq!(body["dropped"], json!(["acme"]), "{body}");
+    std::fs::remove_file(fob.config_file()).unwrap();
+    let (code, body, error) = sync(&[]);
+    assert_eq!((code, body), (Some(1), Value::Null), "{error}");
+}
+
 /// `fob sync` keeps what synced when another integration fails, reports
 /// every failure at the end, and `fob check` reports in config order.
 #[tokio::test(flavor = "multi_thread")]
@@ -2576,8 +2692,7 @@ fn a_background_renewal_opens_the_vault_and_its_helper_does_not_get_the_passphra
     let fob = Fob::new("renew-vault");
     let log = fob.root.join("log");
     let helper = fob.root.join("helper");
-    // Old enough to renew at the next use, and still handed out until then.
-    let expires = Timestamp::now() + SignedDuration::from_secs(6 * 60 + 20);
+    let expires = Timestamp::now() + SignedDuration::from_hours(1);
     std::fs::write(
         &helper,
         format!(
@@ -2613,6 +2728,23 @@ fn a_background_renewal_opens_the_vault_and_its_helper_does_not_get_the_passphra
         assert!(runs().lines().count() >= count, "{:?}", runs());
     };
     exec();
+    exec();
+    assert_eq!(runs().lines().count(), 1);
+    let cx = omnifob_core::Context::builder()
+        .state_dir(fob.root.join("state").join("omnifob"))
+        .keychain(omnifob_core::store::Keychain::Named(format!(
+            "encrypted-file:{}",
+            fob.root.join("vault").display()
+        )))
+        .vault_passphrase(Some("a vault passphrase".into()))
+        .build();
+    {
+        let _entered = cx.enter();
+        let key = omnifob_core::store::credentials_key("c/default/helper");
+        let mut entry: Value = omnifob_core::store::get(&key).unwrap().unwrap();
+        age(&mut entry, 52, 8);
+        omnifob_core::store::set(&key, &entry).unwrap();
+    }
     exec();
     // The second fetch can only be a renewal's: the command had one cached.
     wait_for(2);
@@ -4022,6 +4154,7 @@ async fn a_console_sign_in_signs_in_in_the_browser_and_renews() {
     // Background renewal refreshes the sign-in's credentials with its
     // refresh token and DPoP key, and the next command gets them.
     assert_eq!(token_requests(&server, "refresh_token").await, 0);
+    fob.age_credentials(profile, 8, 7);
     fob.ok(&["renew", profile]);
     assert_eq!(token_requests(&server, "refresh_token").await, 1);
     let printed = exec_child(&fob, profile, &[], &["AWS_ACCESS_KEY_ID"]);
@@ -5332,6 +5465,79 @@ async fn env_and_activate_speak_each_shell() {
     }
 }
 
+/// Only credentials reused near their end start a renewal in the background:
+/// new ones, however short, do not, nor do those asked for without the cache.
+#[cfg(unix)]
+#[test]
+fn only_a_reused_credential_near_its_end_is_renewed_in_the_background() {
+    use std::os::unix::fs::PermissionsExt;
+    let fob = Fob::new("renew-when");
+    let (log, lasts) = (fob.root.join("log"), fob.root.join("lasts"));
+    let helper = fob.root.join("helper");
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\necho run >> '{}'\necho \"{{\\\"env\\\":{{\\\"T\\\":\\\"x\\\"}},\\\"expires_at\\\":\\\"$(cat '{}')\\\"}}\"\n",
+            log.display(),
+            lasts.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fob.write_config(&format!(
+        "[integrations.c]\ntype = \"command\"\ncommand = ['{}']\nttl = \"1h\"\n",
+        helper.display()
+    ));
+    let lasting = |mins: i64| {
+        let expires = Timestamp::now() + SignedDuration::from_mins(mins);
+        std::fs::write(&lasts, expires.to_string()).unwrap();
+    };
+    let runs = || {
+        std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    // How many renewals a command started, and how often the helper ran.
+    let creds = |args: &[&str]| {
+        let before = runs();
+        let output = fob
+            .command(&[&["creds", "c/default/helper"], args].concat())
+            .env("OMNIFOB_LOG", "debug")
+            .output()
+            .unwrap();
+        let (_, stderr) = texts(&output);
+        assert!(output.status.success(), "{stderr}");
+        let renewals = stderr.matches("in the background").count();
+        (renewals, runs() - before)
+    };
+    for mins in [1, 3, 5] {
+        lasting(mins);
+        assert_eq!([creds(&[]), creds(&[])], [(0, 1), (0, 1)], "{mins}");
+    }
+    for mins in [6, 15, 60] {
+        fob.ok(&["revoke", "--all"]);
+        lasting(mins);
+        assert_eq!([creds(&[]), creds(&[])], [(0, 1), (0, 0)], "{mins}");
+    }
+    // Near the end: the cached ones are handed out and renewed once.
+    fob.age_credentials("c/default/helper", 52, 8);
+    let before = runs();
+    assert_eq!(creds(&[]).0, 1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let cached = || std::fs::read_to_string(fob.secret("credentials/c/default/helper")).unwrap();
+    let aged = cached();
+    while (runs() == before || cached() == aged) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(creds(&[]), (0, 0));
+    assert_eq!(runs(), before + 1);
+    // Asked for anew, they start none either.
+    fob.age_credentials("c/default/helper", 52, 8);
+    assert_eq!(creds(&["--ttl", "30m"]), (0, 1));
+    assert_eq!(creds(&["--no-cache"]), (0, 1));
+}
+
 /// `fob renew`, which fob starts in the background: one renewal of a
 /// profile at a time, the others returning at once.
 #[tokio::test(flavor = "multi_thread")]
@@ -5358,6 +5564,20 @@ async fn renewals_of_one_profile_do_not_overlap() {
         .mount(&server)
         .await;
     fob.ok(&["sync"]);
+    // Nothing is cached, so nothing is renewed.
+    fob.ok(&["renew", "acme/dev/Admin"]);
+    let fetched = async || {
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .filter(|r| r.url.path() == "/federation/credentials")
+            .count()
+    };
+    assert_eq!(fetched().await, 0);
+    fob.ok(&["creds", "acme/dev/Admin"]);
+    fob.ok(&["renew", "acme/dev/Admin"]);
+    assert_eq!(fetched().await, 1, "not due yet");
+    fob.age_credentials("acme/dev/Admin", 52, 8);
     let renewals: Vec<_> = (0..3)
         .map(|_| {
             fob.command(&["renew", "acme/dev/Admin"])
@@ -5371,18 +5591,19 @@ async fn renewals_of_one_profile_do_not_overlap() {
         let output = renewal.wait_with_output().unwrap();
         assert!(output.status.success(), "{:?}", texts(&output));
     }
-    let fetched = server
-        .received_requests()
-        .await
-        .unwrap()
-        .iter()
-        .filter(|r| r.url.path() == "/federation/credentials")
-        .count();
-    assert_eq!(fetched, 1);
-    // The renewal filled the cache, which the next command uses.
-    assert!(fob.secret("credentials/acme/dev/Admin").exists());
+    assert_eq!(fetched().await, 2);
+    // One that waited for another finds nothing left to do.
+    fob.ok(&["renew", "acme/dev/Admin"]);
     let (stdout, _) = fob.ok(&["creds", "acme/dev/Admin", "--format", "credential-process"]);
     assert!(stdout.contains("ASIARENEWED"), "{stdout}");
+    assert_eq!(fetched().await, 2);
+    // Nor is anything renewed once all of it was revoked.
+    fob.age_credentials("acme/dev/Admin", 52, 8);
+    let aged = std::fs::read_to_string(fob.secret("credentials/acme/dev/Admin")).unwrap();
+    fob.ok(&["revoke", "--all"]);
+    std::fs::write(fob.secret("credentials/acme/dev/Admin"), aged).unwrap();
+    fob.ok(&["renew", "acme/dev/Admin"]);
+    assert_eq!(fetched().await, 2);
     // A profile that is gone is nothing to renew.
     fob.ok(&["renew", "acme/gone/Admin"]);
 }
@@ -6327,6 +6548,17 @@ async fn warnings_format_as_fob_warning_and_appear_in_json_output() {
             .any(|w| { w["integration"] == "old" && w["run"] == "fob login old" }),
         "{body}"
     );
+
+    // Also those that `OMNIFOB_LOG` does not show.
+    let output = fob
+        .command(&["status", "--json"])
+        .env("OMNIFOB_LOG", "off")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(stderr, "");
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert!(!body["warnings"].as_array().unwrap().is_empty(), "{body}");
 
     // `fob sync --json` reports synced integrations and warnings.
     let (stdout, stderr) = fob.ok(&["sync", "acme", "--json"]);

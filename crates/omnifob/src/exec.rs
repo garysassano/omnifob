@@ -152,10 +152,16 @@ impl App {
     ) -> anyhow::Result<Credentials> {
         let ttl = self.agent_ttl(profile, ttl);
         let policies = self.aws_scope_policies(profile, extra_scope_policy)?;
-        let creds = self
-            .with_login(|| providers::credentials(&self.config, profile, use_cache, ttl))
+        let answer = self
+            .with_login(|| {
+                providers::credentials_with_source(&self.config, profile, use_cache, ttl)
+            })
             .await
             .with_context(|| format!("getting credentials for {}", profile.id))?;
+        if answer.renewal_is_due(&self.config, profile) {
+            spawn_renewal(profile);
+        }
+        let creds = answer.credentials;
         // An AWS session the provider sets the length of (an Identity Center
         // role's, a console sign-in's) is shortened for an agent, and any
         // configured or CLI scope-down policy is applied via GetScopedCredentials.
@@ -181,9 +187,6 @@ impl App {
         } else {
             creds
         };
-        if use_cache && ttl.is_none() && creds.wants_renewal(Timestamp::now()) {
-            spawn_renewal(&self.config, profile);
-        }
         record_use(&profile.id);
         Ok(creds)
     }
@@ -211,7 +214,7 @@ impl App {
             token_id,
         };
         if let Err(e) = omnifob_core::audit::record(&entry) {
-            eprintln!("fob: could not write the audit log: {e:#}");
+            tracing::warn!("could not write the audit log: {e:#}");
         }
     }
 
