@@ -63,6 +63,7 @@ pub(crate) fn spawn_renewal(config: &Config, profile: &Profile) {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    crate::passphrase::pass_to_fob(&mut cmd);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

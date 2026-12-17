@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::{Browser, BrowserType, Engine};
+use crate::platform::command;
 
 /// The Granted Containers add-on's id, as a Firefox profile records it in
 /// `extensions.json`.
@@ -122,7 +123,7 @@ fn detect() -> Option<BrowserType> {
             "Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist",
         );
         // `xml1` handles `<data>` and `<date>` entries that `plutil -convert json` rejects.
-        let xml = output(Command::new("plutil").args([
+        let xml = output(command("plutil").args([
             "-convert".as_ref(),
             "xml1".as_ref(),
             "-o".as_ref(),
@@ -131,19 +132,17 @@ fn detect() -> Option<BrowserType> {
         ]))?;
         from_bundle_id(&launch_services_handler(&xml)?)
     } else if cfg!(windows) {
-        from_prog_id(&registry_prog_id(&output(&mut reg_query(Command::new(
-            "reg",
-        )))?)?)
+        from_prog_id(&registry_prog_id(&output(&mut reg_query(command("reg")))?)?)
     } else if crate::platform::is_wsl() {
         if !crate::platform::wsl_interop() {
             return None;
         }
-        let mut reg = Command::new("reg.exe");
+        let mut reg = command("reg.exe");
         // A Windows program warns about a Linux working directory.
         reg.current_dir(super::wsl_c_drive());
         from_prog_id(&registry_prog_id(&output(&mut reg_query(reg))?)?)
     } else {
-        let id = output(Command::new("xdg-settings").args(["get", "default-web-browser"]))?;
+        let id = output(command("xdg-settings").args(["get", "default-web-browser"]))?;
         from_desktop_id(&id)
     }
 }

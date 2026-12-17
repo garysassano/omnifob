@@ -636,7 +636,7 @@ mod wsl {
 
     /// Runs a DPAPI script with base64 on stdin; returns base64 from stdout.
     fn dpapi(script: &str, input_b64: &str) -> anyhow::Result<String> {
-        let mut command = Command::new("powershell.exe");
+        let mut command = crate::platform::command("powershell.exe");
         command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
         run(command, input_b64, TIMEOUT)
     }

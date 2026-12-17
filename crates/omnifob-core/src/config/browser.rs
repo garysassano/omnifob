@@ -944,14 +944,14 @@ fn automount_root(conf: &str) -> Option<String> {
 /// The folder a Windows environment variable such as `LOCALAPPDATA` names,
 /// as WSL sees it.
 fn wsl_windows_folder(var: &str) -> Option<PathBuf> {
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
     if !crate::platform::wsl_interop() {
         return None;
     }
     // cmd.exe warns about a Linux working directory, so start it in C:.
     // `/u` writes UTF-16LE stdout, preserving non-ASCII Windows usernames
     // regardless of the OEM code page.
-    let output = Command::new("cmd.exe")
+    let output = crate::platform::command("cmd.exe")
         .args(["/d", "/u", "/c", &format!("echo %{var}%")])
         .current_dir(wsl_c_drive())
         .stdin(Stdio::null())
@@ -983,8 +983,8 @@ fn decode_utf16le(bytes: &[u8]) -> Option<String> {
 
 /// A Windows path such as `C:\Users\me`, as WSL sees it.
 pub(super) fn wsl_linux_path(windows: &str) -> Option<PathBuf> {
-    use std::process::{Command, Stdio};
-    let output = Command::new("wslpath")
+    use std::process::Stdio;
+    let output = crate::platform::command("wslpath")
         .args(["-u", windows])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
