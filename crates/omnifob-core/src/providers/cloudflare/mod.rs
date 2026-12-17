@@ -220,6 +220,7 @@ pub async fn login(
         Some(session) => Some(start_session(&client, &tokens, &id, session, None).await?),
         None => None,
     };
+    let lock = super::sign_in::lock(integration, super::sign_in::FOR_A_PERSON).await?;
     crate::cache::replacing_sign_in(integration, || {
         store::set(&bootstrap_key(integration), &token.trim())
     })?;
@@ -231,6 +232,7 @@ pub async fn login(
             c.permission_groups.clear();
         }
     })?;
+    drop(lock);
     // Only once the new token is stored, and only a session's bootstrap: a
     // token without a session is the user's own, made in the dashboard,
     // and may be needed elsewhere.

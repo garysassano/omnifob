@@ -815,3 +815,13 @@ Deleting tokens at Cloudflare is a separate duty with its own failures. An integ
 `fob revoke <profile>` waits for a command that is getting the profile's credentials, up to 30 seconds, and then invalidates the whole integration instead.
 
 Older releases know nothing of generations, so their sign-ins and revocations do not reach newer ones sharing the keychain. Nothing could detect that reliably; the secrets guide says to use one version.
+
+## 2026-12-17: Nobody changes a sign-in without its lock
+
+A renewal that waited 30 seconds for another command's went ahead without the lock, so as not to hang. But a single request may take that long, and then both spent the same refresh token. Identity Center, AWS Sign-In, GitHub and Cloudflare take each once, so the second is refused, and fob would then forget the session the first had just renewed. `fob logout` and `fob rename` took no lock at all, so a renewal under way could store the session again after the user had signed out.
+
+There is now one lock per integration, `sign-in-<integration>`, for renewing, storing, removing and renaming a sign-in and for an IAM user's kept session, instead of one named by each provider (`providers/sign_in.rs`, which also gives the order in which locks are taken). A command that does not get it reads the sign-in once more, uses a token that was renewed meanwhile or is still valid, and otherwise fails with a code of its own, `busy`: telling the user to sign in again would be wrong. The wait stays at 30 seconds for a renewal and is two minutes where a person is involved, for signing in and out and for a session that may be waiting for an MFA code.
+
+`store::try_lock` is for what may go ahead without: one background renewal per profile, which is skipped, and one fetch per profile, where going ahead costs a repeated request.
+
+Locks of an in-memory keychain belong to that keychain. They were shared by all of them in the process, and a context that borrowed one (`Context::shared_keychain`) used lock files instead, so neither kept the other out.

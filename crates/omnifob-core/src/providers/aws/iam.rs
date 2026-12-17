@@ -19,6 +19,7 @@ use super::console::{self, ConsoleRequest};
 use super::partition::Partition;
 use super::sts::{self, RoleRequest, SESSION_MIN};
 use crate::config::AwsIamConfig;
+use crate::providers::sign_in;
 use crate::{Credentials, Error, Profile, Result, Target, store};
 
 /// STS when no region is configured.
@@ -29,10 +30,6 @@ const DEFAULT_SESSION: SignedDuration = SignedDuration::from_hours(8);
 
 /// A role's session unless its `duration` says otherwise.
 const DEFAULT_ROLE_SESSION: SignedDuration = SignedDuration::from_hours(1);
-
-/// How long to wait for another process that is starting the same session
-/// (it may be waiting for an MFA code).
-const SESSION_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Serialize, Deserialize)]
 struct AccessKey {
@@ -96,7 +93,7 @@ pub async fn login(
         .arn;
     // Under the session's lock, so a session being started with the
     // earlier key is not stored after this one is gone.
-    let _lock = store::lock(&format!("aws-iam-{integration}"), SESSION_LOCK_TIMEOUT).await?;
+    let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
     crate::cache::replacing_sign_in(integration, || {
         store::set(&key_key(integration), &key)?;
         // A session from an earlier key must not outlive it.
@@ -233,10 +230,11 @@ pub async fn session_credentials(
     if reuse && let Some(session) = request.cached(&session_key(integration)) {
         return Ok(session);
     }
-    let _lock = store::lock(&format!("aws-iam-{integration}"), SESSION_LOCK_TIMEOUT).await?;
+    let lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await;
     if reuse && let Some(session) = request.cached(&session_key(integration)) {
         return Ok(session);
     }
+    let _lock = lock?;
 
     let duration = ttl.or(config.session_duration).unwrap_or(DEFAULT_SESSION);
     if !(SESSION_MIN..=SignedDuration::from_hours(36)).contains(&duration) {
@@ -277,7 +275,9 @@ pub async fn session_credentials(
 }
 
 /// Forgets the user's kept session, so the next command starts a new one.
-pub fn forget_session(integration: &str) -> anyhow::Result<()> {
+pub async fn forget_session(integration: &str) -> anyhow::Result<()> {
+    // Not while one is being started, which would be kept afterwards.
+    let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
     store::delete(&session_key(integration)).map(drop)
 }
 
@@ -362,7 +362,7 @@ pub async fn role_credentials(
 /// Forgets the kept session if it is still `session`, under the lock that
 /// starting one takes, so a session another process just started stays.
 async fn forget_session_if_current(integration: &str, session: &Credentials) -> Result<()> {
-    let _lock = store::lock(&format!("aws-iam-{integration}"), SESSION_LOCK_TIMEOUT).await?;
+    let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
     let kept = store::get::<crate::cache::Entry>(&session_key(integration))
         .ok()
         .flatten()

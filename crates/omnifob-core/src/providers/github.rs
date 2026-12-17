@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     Config, GitHubConfig, GitHubOauthApp, GitHubSignIn, GitHubTokenKind, Integration, scope_granted,
 };
+use crate::providers::sign_in;
 use crate::{Credentials, Error, Profile, Result, Target, store};
 
 const API: &str = "https://api.github.com";
@@ -128,12 +129,6 @@ pub(super) fn web_base() -> String {
 pub(super) fn token_key(integration: &str) -> String {
     format!("github/{integration}/token")
 }
-
-pub(super) fn lock_name(integration: &str) -> String {
-    format!("github-{integration}")
-}
-
-pub(super) const RENEW_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn pending_key(integration: &str) -> String {
     format!("github/{integration}/pending")
@@ -817,7 +812,7 @@ pub(crate) async fn keep_token(
         Some(refresh) => (Some(refresh.token), refresh.expires_at),
         None => (None, None),
     };
-    let _lock = store::lock(&lock_name(integration), RENEW_LOCK_TIMEOUT).await?;
+    let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
     store::set(
         &token_key(integration),
         &Stored {
@@ -1046,11 +1041,23 @@ async fn renew(integration: &str, config: &GitHubConfig) -> Result<Stored> {
         error_description: Option<String>,
     }
 
-    let _lock = store::lock(&lock_name(integration), RENEW_LOCK_TIMEOUT).await?;
+    let lock = sign_in::lock(integration, sign_in::FOR_A_RENEWAL).await;
     let current = stored(integration, config)?;
     if !due(&current) {
         return Ok(current);
     }
+    let _lock = match lock {
+        Ok(lock) => lock,
+        Err(e)
+            if current
+                .expires_at
+                .is_some_and(|at| at > jiff::Timestamp::now()) =>
+        {
+            tracing::debug!("using the GitHub token as it is: {e:#}");
+            return Ok(current);
+        }
+        Err(e) => return Err(e.into()),
+    };
     let Some(client_id) = current.client_id.as_deref() else {
         return Err(Error::needs_login(
             integration,

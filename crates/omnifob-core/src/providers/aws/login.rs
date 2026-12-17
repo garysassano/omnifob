@@ -14,7 +14,6 @@
 //! refresh returns a new refresh token.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, anyhow, bail};
 use aws_lc_rs::rand::SystemRandom;
@@ -34,6 +33,7 @@ use super::partition::Partition;
 use super::{service_endpoint, sts};
 use crate::config::AwsLoginConfig;
 use crate::profile::slug;
+use crate::providers::sign_in;
 use crate::{Credentials, Error, Profile, Result, Target, oauth, store};
 
 /// The OAuth clients AWS Sign-In knows the AWS CLI by, for a browser on this
@@ -47,9 +47,6 @@ const CALLBACK_PATH: &str = "/oauth/callback";
 /// Credentials expiring within this window are renewed before use, as the
 /// AWS CLI does.
 const REFRESH_WINDOW: SignedDuration = SignedDuration::from_mins(5);
-
-/// How long to wait for another process that is renewing the same session.
-const REFRESH_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The variable the AWS CLI and SDKs read for the Sign-In service's endpoint.
 const ENDPOINT_VARIABLE: &str = "AWS_ENDPOINT_URL_SIGNIN";
@@ -308,7 +305,7 @@ pub async fn login(
     };
     // Under the renewal's lock, so a renewal of the previous sign-in that
     // is under way cannot store the old session over this one.
-    let _lock = store::lock(&format!("aws-login-{integration}"), REFRESH_LOCK_TIMEOUT).await?;
+    let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
     crate::cache::replacing_sign_in(integration, || {
         store::set(&session_key(integration), &session)
     })?;
@@ -462,7 +459,7 @@ async fn current(integration: &str, renew: bool) -> Result<Session> {
     if !renew && fresh(&seen, Timestamp::now()) {
         return Ok(seen);
     }
-    let _lock = store::lock(&format!("aws-login-{integration}"), REFRESH_LOCK_TIMEOUT).await?;
+    let lock = sign_in::lock(integration, sign_in::FOR_A_RENEWAL).await;
     let session = load(integration)?;
     let now = Timestamp::now();
     let renewed_meanwhile =
@@ -470,6 +467,7 @@ async fn current(integration: &str, renew: bool) -> Result<Session> {
     if (renew && renewed_meanwhile) || (!renew && fresh(&session, now)) {
         return Ok(session);
     }
+    let _lock = lock?;
 
     let key = DpopKey::load(&session.dpop_key)?;
     let body = CreateOAuth2TokenRequestBody::builder()

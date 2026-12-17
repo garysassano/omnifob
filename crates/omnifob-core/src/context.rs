@@ -75,6 +75,7 @@ struct Inner {
     endpoints: Endpoints,
     agent: Option<Agent>,
     mark_agent: std::sync::atomic::AtomicBool,
+    lock_timeout: Option<std::time::Duration>,
 }
 
 /// How the encrypted file vault gets its key: a passphrase given up front
@@ -229,6 +230,7 @@ pub struct ContextBuilder {
     vault: VaultUnlock,
     endpoints: Endpoints,
     agent: Option<Agent>,
+    lock_timeout: Option<std::time::Duration>,
 }
 
 impl ContextBuilder {
@@ -309,6 +311,15 @@ impl ContextBuilder {
         self
     }
 
+    /// How long a call waits for another process or task that is renewing or
+    /// changing the same sign-in before it fails with
+    /// [`Code::Busy`](crate::Code::Busy); by default 30 seconds, and two
+    /// minutes where a person may be involved.
+    pub fn lock_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.lock_timeout = Some(timeout);
+        self
+    }
+
     pub fn build(self) -> Context {
         let http = self.shared_http.then(OnceLock::new);
         Context(Arc::new(Inner {
@@ -325,6 +336,7 @@ impl ContextBuilder {
                 self.agent.as_ref().is_some_and(|a| a.mark),
             ),
             agent: self.agent,
+            lock_timeout: self.lock_timeout,
         }))
     }
 }
@@ -367,6 +379,7 @@ impl Context {
             vault: VaultUnlock::default(),
             endpoints: Endpoints::default(),
             agent: None,
+            lock_timeout: None,
         }
     }
 
@@ -472,6 +485,10 @@ impl Context {
         self.0.agent.as_ref()
     }
 
+    pub(crate) fn lock_timeout(&self) -> Option<std::time::Duration> {
+        self.0.lock_timeout
+    }
+
     /// Whether to mark sessions and tokens on the provider's side as
     /// belonging to a coding agent. False unless an agent is active and
     /// marking was opted in (`Agent::mark` or `[agent] mark = true`).
@@ -496,12 +513,6 @@ impl Context {
             name: store.name().to_string(),
             store: store.inner().clone(),
         })
-    }
-
-    /// Whether secrets live in this process's memory only, so no other
-    /// process shares them, nor needs a lock file to guard them.
-    pub(crate) fn in_memory(&self) -> bool {
-        matches!(self.0.keychain, Keychain::Memory)
     }
 
     pub(crate) fn mfa_prompt(&self) -> Option<&MfaPrompt> {

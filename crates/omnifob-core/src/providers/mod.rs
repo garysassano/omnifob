@@ -9,6 +9,7 @@ pub mod ended;
 pub mod gcp;
 pub mod github;
 pub(crate) mod request;
+pub(crate) mod sign_in;
 pub mod token;
 
 use anyhow::Context;
@@ -169,7 +170,9 @@ pub async fn revoke_all(
 }
 
 /// Removes the stored sign-in of an integration; returns whether one existed.
-pub fn logout(name: &str, integration: &Integration) -> anyhow::Result<bool> {
+pub async fn logout(name: &str, integration: &Integration) -> anyhow::Result<bool> {
+    // Not while a renewal is under way, which would store it again.
+    let _lock = sign_in::lock(name, sign_in::FOR_A_PERSON).await?;
     // A sign-out the user asked for is just that: no ended session to tell of.
     ended::clear(name);
     crate::cache::replacing_sign_in(name, || match integration {
@@ -353,7 +356,9 @@ pub async fn credentials(
 
     // One fetch per profile at a time: parallel commands (credential_process
     // calls from one tool) then share the result, and ask for one MFA code.
-    let _lock = store::lock(
+    // After two minutes this one goes ahead: it fetches its own, and what
+    // either caches is good. The sign-in has a lock of its own.
+    let _lock = store::try_lock(
         &format!("credentials-{}", profile.id),
         std::time::Duration::from_secs(120),
     )
@@ -1226,7 +1231,7 @@ pub async fn revoke(config: &Config, profile: &Profile) -> Result<Revoked> {
     let integration = config.integration(&profile.integration)?;
     // Not while a command gets new credentials for it, which would cache
     // them afterwards and mint a token this does not see.
-    let lock = store::lock(&format!("credentials-{}", profile.id), REVOKE_LOCK_TIMEOUT).await?;
+    let lock = store::try_lock(&format!("credentials-{}", profile.id), REVOKE_LOCK_TIMEOUT).await?;
     if lock.is_none() {
         // One that takes longer must not cache them, at the price of the
         // integration's other profiles.
@@ -1239,7 +1244,7 @@ pub async fn revoke(config: &Config, profile: &Profile) -> Result<Revoked> {
         ),
         // The session profile hands out the kept session itself.
         (Integration::AwsIam(_), Target::AwsIamSession { .. }) => {
-            aws::iam::forget_session(&profile.integration)?;
+            aws::iam::forget_session(&profile.integration).await?;
             Revoked::CacheOnly
         }
         _ => Revoked::CacheOnly,
@@ -1248,7 +1253,17 @@ pub async fn revoke(config: &Config, profile: &Profile) -> Result<Revoked> {
 }
 
 /// Moves an integration's stored sign-in to a new integration name.
-pub fn rename_sign_in(old: &str, new: &str, integration: &Integration) -> anyhow::Result<bool> {
+pub async fn rename_sign_in(
+    old: &str,
+    new: &str,
+    integration: &Integration,
+) -> anyhow::Result<bool> {
+    // In one order, so two renames never wait for each other.
+    let _first = sign_in::lock(old.min(new), sign_in::FOR_A_PERSON).await?;
+    let _second = match old == new {
+        true => None,
+        false => Some(sign_in::lock(old.max(new), sign_in::FOR_A_PERSON).await?),
+    };
     let moved = crate::cache::replacing_sign_in(old, || {
         crate::cache::replacing_sign_in(new, || rename_stored_sign_in(old, new, integration))
     })?;

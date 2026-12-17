@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{AzureCloud, AzureConfig};
 use crate::oauth::{Loopback, Pkce};
+use crate::providers::sign_in;
 use crate::{Credentials, Error, Profile, Result, Target, store};
 
 /// The Azure CLI's client (`AZURE_CLI_CLIENT_ID` in `auth/constants.py`).
@@ -340,7 +341,7 @@ async fn keep_sign_in(
     };
     // Not while a token is being fetched, which would write back the
     // sign-in it read.
-    let _lock = store::lock(&lock_name(integration), TOKEN_LOCK_TIMEOUT).await?;
+    let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
     crate::cache::replacing_sign_in(integration, || store::set(&token_key(integration), &stored))?;
     crate::providers::ended::clear(integration);
     Ok(username)
@@ -474,14 +475,6 @@ fn stored(integration: &str) -> Result<Stored> {
         .ok_or_else(|| crate::providers::ended::not_signed_in(integration))
 }
 
-fn lock_name(integration: &str) -> String {
-    format!("azure-{integration}")
-}
-
-/// How long to wait for another process that is using the same refresh
-/// token, or storing a new sign-in.
-const TOKEN_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Deletes the stored sign-in if it still holds `refresh_token`, so one
 /// stored meanwhile is kept, and notes `reason` for the calls that come
 /// after.
@@ -538,7 +531,7 @@ pub async fn resource_token(
 /// request carries it as `client_session`, in the body and the query, as
 /// the Azure CLI sends it, so Entra ID marks the token as an agent's.
 async fn scope_token(integration: &str, tenant: &str, scope: &str) -> Result<(String, Timestamp)> {
-    let _lock = store::lock(&lock_name(integration), TOKEN_LOCK_TIMEOUT).await?;
+    let _lock = sign_in::lock(integration, sign_in::FOR_A_RENEWAL).await?;
     let mut stored = stored(integration)?;
     let now = Timestamp::now();
     let session = agent_session();

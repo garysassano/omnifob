@@ -16,7 +16,7 @@ impl App {
         };
         // Taken at once or not at all: a renewal already running will do.
         // The OS lets go of it when this process ends, however it ends.
-        let Some(_lock) = store::lock(&format!("renew-{id}"), Duration::ZERO).await? else {
+        let Some(_lock) = store::try_lock(&format!("renew-{id}"), Duration::ZERO).await? else {
             return Ok(());
         };
         providers::credentials(&self.config, &profile, false, None).await?;

@@ -856,3 +856,12 @@ async fn quota_project_exports_vars_and_sends_user_project_header() {
         .unwrap();
     assert_eq!(sa_creds.env["GOOGLE_CLOUD_QUOTA_PROJECT"], "billing-1");
 }
+
+#[tokio::test]
+async fn a_renewal_needs_the_sign_in_to_itself() {
+    let (guard, server) = setup().await;
+    let config = gcp_config("");
+    browser_login(&server, "held", &config).await;
+    let call = gcp::user_credentials("held", &config, "proj-a");
+    guard.refused_while_held("held", &server, call).await;
+}

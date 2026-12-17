@@ -967,3 +967,12 @@ async fn the_managed_identity_endpoint_takes_every_resource_form() {
     assert_eq!(tokens_got, ["vault", "arm", "aks"]);
     assert_eq!(refused, [400; 5]);
 }
+
+#[tokio::test]
+async fn a_token_request_needs_the_sign_in_to_itself() {
+    let (guard, server) = setup().await;
+    device_login(&server).await;
+    let config = azure_config("");
+    let call = azure::credentials("work", &config, "sub-a", HOME);
+    guard.refused_while_held("work", &server, call).await;
+}

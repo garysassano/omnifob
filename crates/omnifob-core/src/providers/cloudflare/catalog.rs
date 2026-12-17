@@ -227,12 +227,12 @@ pub(super) fn save_catalog(integration: &str, catalog: &Catalog) -> anyhow::Resu
 const CATALOG_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Holds the catalog lock of an integration. Synchronous, and never held
-/// across an API call. Unlike renewal locks it fails rather than going
-/// ahead without the lock: an unguarded update can drop the token IDs
+/// across an API call. It fails rather than going ahead
+/// without the lock: an unguarded update can drop the token IDs
 /// another process tracked meanwhile, and those tokens are never cleaned up.
 pub(super) fn lock_catalog(integration: &str) -> anyhow::Result<store::Lock> {
     let name = format!("cloudflare-catalog-{integration}");
-    store::lock_blocking(&name, CATALOG_LOCK_TIMEOUT)?.with_context(|| {
+    store::try_lock_blocking(&name, CATALOG_LOCK_TIMEOUT)?.with_context(|| {
         format!(
             "another omnifob process held the Cloudflare catalog lock of '{integration}' for {} s",
             CATALOG_LOCK_TIMEOUT.as_secs()

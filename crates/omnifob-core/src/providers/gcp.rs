@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{GcpConfig, GcpServiceAccount};
 use crate::oauth::{Loopback, Pkce};
+use crate::providers::sign_in;
 use crate::{Credentials, Error, Profile, Result, Target, store};
 
 /// The Cloud SDK's OAuth client (`CLOUDSDK_CLIENT_ID` and
@@ -260,7 +261,7 @@ pub async fn login(
     };
     // Not while a renewal is under way, which would write back the sign-in
     // it read.
-    let _lock = store::lock(&lock_name(integration), RENEW_LOCK_TIMEOUT).await?;
+    let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
     crate::cache::replacing_sign_in(integration, || store::set(&token_key(integration), &stored))?;
     crate::providers::ended::clear(integration);
     Ok(email)
@@ -327,32 +328,26 @@ fn stored(integration: &str) -> Result<Stored> {
         .ok_or_else(|| crate::providers::ended::not_signed_in(integration))
 }
 
-fn lock_name(integration: &str) -> String {
-    format!("gcp-{integration}")
-}
-
-/// How long to wait for another process that is renewing the same sign-in,
-/// or storing a new one.
-const RENEW_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
 /// A new access token from the refresh token, stored for omnifob's own calls.
 ///
 /// Under a lock that `login` takes too, so a sign-in stored while this one
 /// renews is never overwritten with the renewed old one.
 ///
-/// With `replacing`, the access token the caller found lacking: when the
-/// stored one is another, still fresh, a process renewed it meanwhile and it
-/// is used as it is.
+/// `replacing` is the access token the caller found lacking, by default the
+/// stored one: when another is stored by the time the lock is had, still
+/// fresh, a process renewed it meanwhile and it is used as it is.
 async fn renew(integration: &str, config: &GcpConfig, replacing: Option<&str>) -> Result<Stored> {
-    let _lock = store::lock(&lock_name(integration), RENEW_LOCK_TIMEOUT).await?;
+    let lacking = match replacing {
+        Some(token) => token.to_string(),
+        None => stored_for(integration, config)?.access_token,
+    };
+    let lock = sign_in::lock(integration, sign_in::FOR_A_RENEWAL).await;
     let mut stored = stored_for(integration, config)?;
     let now = Timestamp::now();
-    if let Some(lacking) = replacing
-        && stored.access_token != lacking
-        && stored.expires_at.duration_since(now) > RENEW_MARGIN
-    {
+    if stored.access_token != lacking && stored.expires_at.duration_since(now) > RENEW_MARGIN {
         return Ok(stored);
     }
+    let _lock = lock?;
     let (client_id, client_secret) = client(config);
     let response = exchange(&[
         ("grant_type", "refresh_token"),

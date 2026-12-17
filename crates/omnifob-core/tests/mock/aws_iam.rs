@@ -925,3 +925,14 @@ async fn discovery_evaluates_principal_org_id_via_describe_organization() {
         discovery.found[0].conditions
     );
 }
+
+#[tokio::test]
+async fn a_session_is_started_by_one_command_at_a_time() {
+    let (guard, server) = setup().await;
+    let (config, session, _) = whole_config("held");
+    login(&server, "held", &integration(&config, "held")).await;
+    let call = providers::credentials(&config, &session, true, None);
+    guard.refused_while_held("held", &server, call).await;
+    let revoke = providers::revoke(&config, &session);
+    guard.refused_while_held("held", &server, revoke).await;
+}

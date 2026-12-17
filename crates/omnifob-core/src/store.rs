@@ -75,6 +75,15 @@ impl Selected {
     pub(crate) fn inner(&self) -> &Arc<CredentialStore> {
         &self.store
     }
+
+    /// Whether secrets live in this process's memory only, so no other
+    /// process shares them, nor needs a lock file to guard them.
+    fn in_memory(&self) -> bool {
+        matches!(
+            self.store.persistence(),
+            keyring_core::api::CredentialPersistence::ProcessOnly
+        )
+    }
 }
 
 pub(crate) fn select(cx: &Context, keychain: &Keychain) -> anyhow::Result<Selected> {
@@ -981,19 +990,30 @@ enum Held {
     File(#[allow(dead_code)] std::fs::File),
     /// A lock within this process, for an in-memory keychain, which no
     /// other process shares; it needs no state directory.
-    Local(String),
+    Local(LocalName),
+}
+
+/// A lock's name among those of one in-memory keychain, which is kept alive
+/// so that no other takes its address.
+#[derive(Clone)]
+struct LocalName(Arc<CredentialStore>, String);
+
+impl LocalName {
+    fn key(&self) -> (usize, String) {
+        (Arc::as_ptr(&self.0).addr(), self.1.clone())
+    }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
         if let Held::Local(name) = self {
-            local_locks().remove(name.as_str());
+            local_locks().remove(&name.key());
         }
     }
 }
 
-fn local_locks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<String>> {
-    static LOCKS: std::sync::Mutex<std::collections::BTreeSet<String>> =
+fn local_locks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<(usize, String)>> {
+    static LOCKS: std::sync::Mutex<std::collections::BTreeSet<(usize, String)>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     LOCKS.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -1001,13 +1021,19 @@ fn local_locks() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<St
 /// The lock called `name`, being taken.
 enum Attempt {
     File(std::fs::File, std::path::PathBuf),
-    Local(String),
+    Local(LocalName),
 }
 
 impl Attempt {
     fn open(name: &str) -> anyhow::Result<Self> {
-        if Context::current().in_memory() {
-            return Ok(Attempt::Local(name.to_string()));
+        let cx = Context::current();
+        if let Ok(store) = cx.store()
+            && store.in_memory()
+        {
+            return Ok(Attempt::Local(LocalName(
+                store.inner().clone(),
+                name.to_string(),
+            )));
         }
         let (file, path) = open_lock(name)?;
         Ok(Attempt::File(file, path))
@@ -1017,12 +1043,12 @@ impl Attempt {
     /// the attempt to try again.
     fn take(self, deadline: std::time::Instant) -> anyhow::Result<Result<Option<Lock>, Attempt>> {
         match self {
-            Attempt::File(file, path) => Ok(match try_lock(&file, &path, deadline)? {
+            Attempt::File(file, path) => Ok(match try_lock_file(&file, &path, deadline)? {
                 Some(true) => Ok(Some(Lock(Held::File(file)))),
                 Some(false) => Ok(None),
                 None => Err(Attempt::File(file, path)),
             }),
-            Attempt::Local(name) => Ok(if local_locks().insert(name.clone()) {
+            Attempt::Local(name) => Ok(if local_locks().insert(name.key()) {
                 Ok(Some(Lock(Held::Local(name))))
             } else if std::time::Instant::now() < deadline {
                 Err(Attempt::Local(name))
@@ -1033,10 +1059,11 @@ impl Attempt {
     }
 }
 
-/// Takes the lock called `name`, waiting up to `timeout`. Returns `None` when
-/// another process holds it that long, so the caller can go ahead unguarded
-/// rather than hang.
-pub async fn lock(name: &str, timeout: std::time::Duration) -> anyhow::Result<Option<Lock>> {
+/// Takes the lock called `name`, waiting up to `timeout`; `None` when
+/// another holds it that long. The caller decides whether it can go ahead
+/// without: only where that costs a repeated request, never where it could
+/// undo what the other writes.
+pub async fn try_lock(name: &str, timeout: std::time::Duration) -> anyhow::Result<Option<Lock>> {
     let mut attempt = Attempt::open(name)?;
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -1048,9 +1075,9 @@ pub async fn lock(name: &str, timeout: std::time::Duration) -> anyhow::Result<Op
     }
 }
 
-/// [`lock`] for synchronous callers, which waits on this thread. Meant for
-/// locks held only as long as a file is read and written back.
-pub fn lock_blocking(name: &str, timeout: std::time::Duration) -> anyhow::Result<Option<Lock>> {
+/// [`try_lock`] for synchronous callers, which waits on this thread. Meant
+/// for locks held only as long as a file is read and written back.
+pub fn try_lock_blocking(name: &str, timeout: std::time::Duration) -> anyhow::Result<Option<Lock>> {
     let mut attempt = Attempt::open(name)?;
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -1077,7 +1104,7 @@ fn open_lock(name: &str) -> anyhow::Result<(std::fs::File, std::path::PathBuf)> 
 
 /// One attempt: `Some(true)` when taken, `Some(false)` when the deadline
 /// passed, `None` to try again.
-fn try_lock(
+fn try_lock_file(
     file: &std::fs::File,
     path: &std::path::Path,
     deadline: std::time::Instant,
@@ -1086,7 +1113,7 @@ fn try_lock(
         Ok(()) => Ok(Some(true)),
         Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => Ok(None),
         Err(std::fs::TryLockError::WouldBlock) => {
-            tracing::debug!("{} is still locked; going ahead", path.display());
+            tracing::debug!("{} is still locked", path.display());
             Ok(Some(false))
         }
         Err(std::fs::TryLockError::Error(e)) => {
@@ -1148,12 +1175,68 @@ mod tests {
             .build();
         let _entered = cx.enter();
         let short = std::time::Duration::from_millis(100);
-        let held = super::lock_blocking("renew-x", short).unwrap();
+        let held = super::try_lock_blocking("renew-x", short).unwrap();
         assert!(held.is_some());
-        assert!(super::lock_blocking("renew-x", short).unwrap().is_none());
-        assert!(super::lock_blocking("renew-y", short).unwrap().is_some());
+        assert!(
+            super::try_lock_blocking("renew-x", short)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            super::try_lock_blocking("renew-y", short)
+                .unwrap()
+                .is_some()
+        );
+        // Another in-memory keychain shares nothing, and a context sharing
+        // this one shares its locks.
+        let locked = |keychain| {
+            let cx = crate::Context::builder().keychain(keychain).build();
+            let _entered = cx.enter();
+            super::try_lock_blocking("renew-x", short).unwrap()
+        };
+        assert!(locked(super::Keychain::Memory).is_some());
+        assert!(locked(cx.shared_keychain().unwrap()).is_none());
         drop(held);
-        assert!(super::lock_blocking("renew-x", short).unwrap().is_some());
+        assert!(
+            super::try_lock_blocking("renew-x", short)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    /// In memory and with files alike, a lock is had by one at a time and
+    /// let go when its holder is dropped half-way, as a cancelled call is.
+    #[tokio::test]
+    async fn a_lock_is_let_go_when_its_holder_is_dropped() {
+        let state = std::env::temp_dir().join(format!("omnifob-lock-{}", std::process::id()));
+        let files =
+            super::test_files::NAME.to_string() + ":" + &state.join("keyring").to_string_lossy();
+        for keychain in [super::Keychain::Memory, super::Keychain::Named(files)] {
+            let cx = crate::Context::builder()
+                .state_dir(&state)
+                .keychain(keychain)
+                .build();
+            cx.scope(async {
+                let short = std::time::Duration::from_millis(100);
+                let taken = async || super::try_lock("sign-in-dropped", short).await.unwrap();
+                let holder = async {
+                    let _lock = taken().await.unwrap();
+                    std::future::pending::<()>().await;
+                };
+                let mut holder = Box::pin(holder);
+                tokio::select! {
+                    () = &mut holder => unreachable!(),
+                    second = async {
+                        tokio::time::sleep(short).await;
+                        taken().await
+                    } => assert!(second.is_none()),
+                }
+                drop(holder);
+                assert!(taken().await.is_some());
+            })
+            .await;
+        }
+        std::fs::remove_dir_all(&state).unwrap();
     }
 
     #[test]

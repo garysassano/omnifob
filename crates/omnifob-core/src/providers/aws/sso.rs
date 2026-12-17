@@ -29,6 +29,7 @@ use super::service_endpoint;
 use super::sts::{CHAINED_MAX, RoleRequest, SESSION_MIN, assume_role};
 use crate::config::AwsSsoConfig;
 use crate::oauth::percent_encode;
+use crate::providers::sign_in;
 use crate::{Credentials, Error, Profile, Result, Target, oauth, store};
 
 /// A token expiring within this window is refreshed before use. Matches the
@@ -53,9 +54,6 @@ const REGISTRATION_MARGIN: SignedDuration = SignedDuration::from_hours(24);
 
 /// How often `GetRoleCredentials` is retried on 403, waiting 1s, then 2s.
 const FORBIDDEN_RETRIES: u32 = 2;
-
-/// How long to wait for another process that is renewing the same session.
-const REFRESH_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How `fob login` signs in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,7 +381,7 @@ async fn keep_token(
     registration: Registration,
     token: &CreateTokenOutput,
 ) -> anyhow::Result<()> {
-    let _lock = store::lock(&format!("aws-sso-{integration}"), REFRESH_LOCK_TIMEOUT).await?;
+    let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
     let now = Timestamp::now();
     let stored = SsoToken {
         start_url: config.start_url.clone(),
@@ -772,12 +770,20 @@ async fn renewed_token(
     if !needs_renewal(&token, Timestamp::now(), rejected) {
         return Ok(token);
     }
-    let _lock = store::lock(&format!("aws-sso-{integration}"), REFRESH_LOCK_TIMEOUT).await?;
+    let lock = sign_in::lock(integration, sign_in::FOR_A_RENEWAL).await;
     let token = load(integration, config)?;
     let now = Timestamp::now();
     if !needs_renewal(&token, now, rejected) {
         return Ok(token);
     }
+    let _lock = match lock {
+        Ok(lock) => lock,
+        Err(e) if rejected.is_none() && token.expires_at > now => {
+            tracing::debug!("using the IAM Identity Center token as it is: {e:#}");
+            return Ok(token);
+        }
+        Err(e) => return Err(e.into()),
+    };
 
     let refused = if token.can_refresh(now) {
         match refresh(&token).await {

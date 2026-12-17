@@ -2,10 +2,12 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use omnifob_core::context::{ContextBuilder, Entered};
-use omnifob_core::store::Keychain;
-use omnifob_core::{Context, Endpoints};
+use omnifob_core::store::{self, Keychain};
+use omnifob_core::{Code, Context, Endpoints, classify};
+use wiremock::MockServer;
 
 /// A test's own context, entered on the test's thread until this is
 /// dropped: a scratch state directory, which is then removed even after a
@@ -54,6 +56,43 @@ impl Scratch {
             .endpoints(endpoints)
             .build();
         context.enter()
+    }
+}
+
+impl Scratch {
+    /// Enters a context like this one, sharing its state directory and
+    /// keychain, that waits only `timeout` for another to finish with a
+    /// sign-in.
+    pub fn waiting(&self, timeout: Duration) -> Entered {
+        Context::builder()
+            .state_dir(&self.state)
+            .keychain(self.context.shared_keychain().unwrap())
+            .endpoints(self.context.endpoints().clone())
+            .lock_timeout(timeout)
+            .build()
+            .enter()
+    }
+
+    /// Checks that `call`, which has to renew or change the sign-in of
+    /// `integration`, gives up while another holds it, saying to try again
+    /// and not to sign in, and asks the provider nothing.
+    pub async fn refused_while_held<T, E: Into<anyhow::Error>>(
+        &self,
+        integration: &str,
+        server: &MockServer,
+        call: impl Future<Output = Result<T, E>>,
+    ) {
+        let name = format!("sign-in-{integration}");
+        let _held = store::try_lock(&name, Duration::ZERO).await.unwrap();
+        assert!(_held.is_some());
+        let asked = server.received_requests().await.unwrap().len();
+        let _short = self.waiting(Duration::from_millis(100));
+        let Err(error) = call.await else {
+            panic!("went ahead without the lock");
+        };
+        let error = error.into();
+        assert_eq!(classify(&error).0, Code::Busy, "{error:#}");
+        assert_eq!(server.received_requests().await.unwrap().len(), asked);
     }
 }
 

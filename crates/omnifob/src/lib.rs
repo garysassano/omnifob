@@ -650,7 +650,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             })
             .await?
         }
-        Command::Rename { old, new } => app.rename(&old, &new)?,
+        Command::Rename { old, new } => app.rename(&old, &new).await?,
         Command::Sync {
             integrations,
             dry_run,

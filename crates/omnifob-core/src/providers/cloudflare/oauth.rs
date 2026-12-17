@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::CloudflareConfig;
 use crate::oauth::{Loopback, Pkce};
+use crate::providers::sign_in;
 use crate::{Error, Result, store};
 
 const DASH: &str = "https://dash.cloudflare.com";
@@ -256,7 +257,7 @@ pub async fn login(
     let stored = stored(response, now, None, session_ends, &requested, client_id)?;
     // Not while a renewal is under way, which would write back the sign-in
     // it read.
-    let _lock = store::lock(&lock_name(integration), RENEW_LOCK_TIMEOUT).await?;
+    let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
     crate::cache::replacing_sign_in(integration, || store::set(&token_key(integration), &stored))?;
     crate::providers::ended::clear(integration);
     Ok(session_ends)
@@ -347,13 +348,6 @@ fn stored(
     })
 }
 
-/// How long to wait for another process that is renewing the same sign-in.
-const RENEW_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-
-fn lock_name(integration: &str) -> String {
-    format!("cloudflare-oauth-{integration}")
-}
-
 fn load(integration: &str, config: &CloudflareConfig) -> Result<Stored> {
     let stored: Stored = store::get(&token_key(integration))?
         .ok_or_else(|| crate::providers::ended::not_signed_in(integration))?;
@@ -441,12 +435,20 @@ async fn current(
     if usable(&stored, Timestamp::now()) {
         return Ok(stored.access_token);
     }
-    let _lock = store::lock(&lock_name(integration), RENEW_LOCK_TIMEOUT).await?;
+    let lock = sign_in::lock(integration, sign_in::FOR_A_RENEWAL).await;
     let stored = load(integration, config)?;
     let now = Timestamp::now();
     if usable(&stored, now) {
         return Ok(stored.access_token);
     }
+    let _lock = match lock {
+        Ok(lock) => lock,
+        Err(e) if rejected.is_none() && stored.expires_at > now => {
+            tracing::debug!("using the Cloudflare sign-in as it is: {e:#}");
+            return Ok(stored.access_token);
+        }
+        Err(e) => return Err(e.into()),
+    };
     let Some(refresh) = stored.refresh_token.clone() else {
         return Err(Error::needs_login(
             integration,

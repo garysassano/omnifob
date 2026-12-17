@@ -518,3 +518,12 @@ async fn roles_are_assumed_with_the_console_credentials_for_at_most_an_hour() {
         assert!(error.contains(message), "{role}: {error}");
     }
 }
+
+#[tokio::test]
+async fn a_renewal_needs_the_sign_in_to_itself() {
+    let (guard, server) = setup().await;
+    browser_login(&server, "held", 120).await;
+    let config = config();
+    let call = aws::login::credentials("held", &config, false);
+    guard.refused_while_held("held", &server, call).await;
+}

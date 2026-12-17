@@ -61,8 +61,9 @@ async fn generation(key: &str) -> anyhow::Result<String> {
     if let Some(generation) = store::get::<String>(key)? {
         return Ok(generation);
     }
-    // Two commands making one each would lose one's credentials.
-    let _lock = store::lock(key, GENERATION_LOCK_TIMEOUT).await?;
+    // Two commands making one each would lose one's credentials, which is
+    // all that going ahead without the lock costs.
+    let _lock = store::try_lock(key, GENERATION_LOCK_TIMEOUT).await?;
     if let Some(generation) = store::get::<String>(key)? {
         return Ok(generation);
     }
