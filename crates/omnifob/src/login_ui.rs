@@ -2,12 +2,13 @@
 //!
 //! At an interactive human terminal, sign-ins render a compact card with
 //! aligned Link, Code, and Browser rows and inline copy/open/switch actions.
-//! Every screen binds each action to the same letter: `o` opens in the
-//! selected browser, `b` switches between configured `[browsers]` and the
-//! system default, `y` copies the link and `c` the code (with inline
-//! `✓ Copied` feedback), `v` expands a shortened URL and `d` switches to
-//! cross-device sign-in. Screens with an input box take the letters with
-//! `Ctrl`, since plain letters type into the box; waiting screens take both.
+//! While waiting, single letters act: `o` opens in the selected browser, `b`
+//! switches between configured `[browsers]` and the system default, `c` copies
+//! the link and `x` the code (with inline `✓ Copied` feedback), `v` expands a
+//! shortened URL and `d` switches to cross-device sign-in. Screens with an
+//! input box take `Ctrl+O`, `Ctrl+B` and `Ctrl+Y` (copy the link, as `Ctrl+C`
+//! cancels) instead, since plain letters type into the box; waiting screens
+//! take those too.
 //! `Ctrl+C`/`Esc` (and `q` while waiting) cancel.
 //!
 //! When running under a coding agent, in a script/pipe, or with `NO_COLOR`,
@@ -310,7 +311,7 @@ fn key_hint(p: Palette, key: &str, label: &str) -> String {
     )
 }
 
-/// Renders a compact inline action pill such as `[y] Copy link` or `✓ Copied`.
+/// Renders a compact inline action pill such as `[c] Copy link` or `✓ Copied`.
 fn button(p: Palette, key: &str, label: &str) -> String {
     format!(
         "{}[{}{}{}{key}{}{}] {label}{}",
@@ -516,7 +517,8 @@ fn render_card_lines(p: Palette, state: &CardState<'_>, cols: usize) -> Vec<Stri
         p.reset()
     );
 
-    let copy_link = button(p, &key('y'), "Copy link");
+    // `Ctrl+C` cancels, so the link takes another letter under an input box.
+    let copy_link = button(p, &key(if state.input { 'y' } else { 'c' }), "Copy link");
     let full_url = if state.input {
         String::new()
     } else {
@@ -586,7 +588,7 @@ fn render_card_lines(p: Palette, state: &CardState<'_>, cols: usize) -> Vec<Stri
         } else if state.code_copied {
             copied_badge(p)
         } else {
-            button(p, &key('c'), "Copy code")
+            button(p, &key('x'), "Copy code")
         };
         lines.push(format!(
             "  {}◈{} {}Code    {}  {}{}{code}{}{code_pad}  {code_action}",
@@ -1151,7 +1153,7 @@ fn run_waiting_loop(
                     let _ = action_tx.send(UiAction::Cancelled);
                     return;
                 }
-                // `o`, `b` and `y` also take `Ctrl`, as on screens with an input box.
+                // `o` and `b` also take `Ctrl`, as on screens with an input box.
                 (KeyCode::Char('b' | 'B'), m)
                     if !m.contains(KeyModifiers::ALT) && can_switch_browser =>
                 {
@@ -1192,7 +1194,7 @@ fn run_waiting_loop(
                     }
                     toast_until = Some(Instant::now() + Duration::from_secs(5));
                 }
-                (KeyCode::Char('c' | 'C'), KeyModifiers::NONE | KeyModifiers::SHIFT)
+                (KeyCode::Char('x' | 'X'), KeyModifiers::NONE | KeyModifiers::SHIFT)
                     if has_separate_code =>
                 {
                     if let Some(user_code) = &prompt.code {
@@ -1213,7 +1215,9 @@ fn run_waiting_loop(
                         }
                     }
                 }
-                (KeyCode::Char('y' | 'Y'), m) if !m.contains(KeyModifiers::ALT) => {
+                // `Ctrl+Y` as on screens with an input box.
+                (KeyCode::Char('c' | 'C'), KeyModifiers::NONE | KeyModifiers::SHIFT)
+                | (KeyCode::Char('y' | 'Y'), KeyModifiers::CONTROL) => {
                     match clipboard::write(&prompt.url) {
                         Ok(_) => {
                             link_copied_until = Some(Instant::now() + Duration::from_secs(3));
@@ -1698,13 +1702,22 @@ mod tests {
         let card = render_card_lines(p, &state, 80).join("\n");
         for part in [
             "https://github.com/login/device ",
-            "[y] Copy link",
-            "[c] Copy code",
+            "[c] Copy link",
+            "[x] Copy code",
             "[b] Switch",
             "[o] Open & copy code\n",
         ] {
             assert!(card.contains(part), "no {part:?} in:\n{card}");
         }
+
+        // `Ctrl+C` cancels under an input box, so the link's key differs.
+        let state = CardState {
+            code: None,
+            input: true,
+            ..state
+        };
+        let card = render_card_lines(p, &state, 80).join("\n");
+        assert!(card.contains("[Ctrl+Y] Copy link"), "{card}");
     }
 
     #[test]
