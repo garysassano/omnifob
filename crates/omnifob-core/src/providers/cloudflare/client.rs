@@ -8,8 +8,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::Owner;
 use crate::Result;
 use crate::config::{CloudflareConfig, CloudflareTokenType};
+use crate::http::Retry;
 
 pub const API_BASE: &str = "https://api.cloudflare.com/client/v4";
 
@@ -73,11 +75,8 @@ pub(super) struct Account {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Token {
-    pub(super) id: String,
     #[serde(default)]
     pub(super) name: String,
-    #[serde(default)]
-    pub(super) status: String,
     #[serde(default)]
     pub(super) expires_on: Option<Timestamp>,
     #[serde(default)]
@@ -86,12 +85,42 @@ pub(super) struct Token {
     pub(super) condition: Option<Value>,
 }
 
-/// Not `Debug`: it holds the new token's value.
+/// The API's answer to a new token. Not `Debug`: it holds the token's value.
 #[derive(Deserialize)]
 pub(super) struct CreatedToken {
     #[serde(default)]
-    pub(super) id: String,
-    pub(super) value: String,
+    pub(super) id: Value,
+    #[serde(default)]
+    pub(super) value: Value,
+}
+
+/// A request the API answered with an error.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub(super) struct Refused {
+    message: String,
+    status: reqwest::StatusCode,
+    codes: Vec<i64>,
+}
+
+impl Refused {
+    /// Whether this is how the API answers for an account-owned token that
+    /// does not exist: 404 with error 1003 alone, for GET and DELETE alike
+    /// (checked live 2026-12-17). Any other 404, such as 7003 for an account
+    /// it does not route to, says nothing about the token.
+    pub(super) fn no_such_token(&self) -> bool {
+        self.status == reqwest::StatusCode::NOT_FOUND && self.codes == [1003]
+    }
+
+    /// Whether the API may have done what it was asked before it failed.
+    pub(super) fn uncertain(&self) -> bool {
+        self.status.is_server_error()
+    }
+
+    /// Whether the API answered 404 for anything but a path it does not know.
+    pub(super) fn not_found(&self) -> bool {
+        self.status == reqwest::StatusCode::NOT_FOUND && !self.codes.contains(&7003)
+    }
 }
 
 impl Client {
@@ -146,8 +175,11 @@ impl Client {
         let (status, text) = loop {
             let token = self.token();
             let url = format!("{}{path}", self.base);
-            let retry_500 = method != Method::POST;
-            let response = crate::http::send_with_retry(retry_500, || {
+            let retry = match method {
+                Method::POST => Retry::Once,
+                _ => Retry::Repeatable,
+            };
+            let response = crate::http::send_with_retry(retry, || {
                 let mut request = self
                     .http
                     .request(method.clone(), &url)
@@ -191,7 +223,12 @@ impl Client {
                 .iter()
                 .map(|e| format!("{} (code {})", e.message, e.code))
                 .collect();
-            bail!("{method} {path} failed ({status}): {}", messages.join("; "));
+            return Err(Refused {
+                message: format!("{method} {path} failed ({status}): {}", messages.join("; ")),
+                status,
+                codes: envelope.errors.iter().map(|e| e.code).collect(),
+            }
+            .into());
         }
         let result = envelope
             .result
@@ -224,13 +261,6 @@ impl Client {
     }
 
     /// Path prefix for the token endpoints of either ownership model.
-    pub(super) fn tokens_path(token_type: CloudflareTokenType, account_id: &str) -> String {
-        match token_type {
-            CloudflareTokenType::User => "/user/tokens".to_string(),
-            CloudflareTokenType::Account => format!("/accounts/{account_id}/tokens"),
-        }
-    }
-
     /// Checks that the bootstrap token is active; returns its id.
     pub async fn verify(
         &self,
@@ -242,7 +272,10 @@ impl Client {
             id: String,
             status: String,
         }
-        let path = format!("{}/verify", Self::tokens_path(token_type, account_id));
+        let path = format!(
+            "{}/verify",
+            Owner::new(token_type, account_id).tokens_path()
+        );
         let verified: Verified = self.get(&path).await?;
         if verified.status != "active" {
             bail!("the token is {}, not active", verified.status);
@@ -257,7 +290,7 @@ impl Client {
     ) -> anyhow::Result<Vec<PermissionGroup>> {
         let path = format!(
             "{}/permission_groups",
-            Self::tokens_path(token_type, account_id)
+            Owner::new(token_type, account_id).tokens_path()
         );
         self.get_all(&path).await
     }

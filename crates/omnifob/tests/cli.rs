@@ -4320,8 +4320,14 @@ const CF_ACCOUNT: &str = "acct123";
 
 /// The Cloudflare API and dashboard: one account, "Acme", whose bootstrap
 /// token `boot` may mint tokens there; each minted token is `minted-<n>`,
-/// and listed until it is deleted.
+/// and exists until it is deleted.
 async fn mount_cloudflare(server: &MockServer) {
+    let no_such_token = || {
+        ResponseTemplate::new(404).set_body_json(json!({
+            "success": false,
+            "errors": [{ "code": 1003, "message": "no such token" }],
+        }))
+    };
     let minted = std::sync::atomic::AtomicUsize::new(0);
     let live = std::sync::Mutex::new(Vec::<String>::new());
     Mock::given(wiremock::matchers::any())
@@ -4359,14 +4365,6 @@ async fn mount_cloudflare(server: &MockServer) {
                     "id": "boot",
                     "policies": [{ "resources": { format!("com.cloudflare.api.account.{CF_ACCOUNT}"): "*" } }]
                 })),
-                ("GET", p) if p.ends_with("/tokens") => {
-                    let live = live.lock().unwrap();
-                    let tokens: Vec<Value> = live
-                        .iter()
-                        .map(|id| json!({ "id": id, "name": "omnifob dev", "status": "active" }))
-                        .collect();
-                    ok(json!(tokens))
-                }
                 ("POST", p) if p.ends_with("/tokens") => {
                     let n = minted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                     live.lock().unwrap().push(format!("minted-{n}"));
@@ -4374,8 +4372,20 @@ async fn mount_cloudflare(server: &MockServer) {
                 }
                 ("DELETE", p) if p.contains("/tokens/") => {
                     let id = p.rsplit('/').next().unwrap();
-                    live.lock().unwrap().retain(|t| t != id);
+                    let mut live = live.lock().unwrap();
+                    let Some(at) = live.iter().position(|t| t == id) else {
+                        return no_such_token();
+                    };
+                    live.remove(at);
                     ok(json!({ "id": id }))
+                }
+                ("GET", p) if p.contains("/tokens/") => {
+                    let id = p.rsplit('/').next().unwrap();
+                    if live.lock().unwrap().iter().any(|t| t == id) {
+                        ok(json!({ "id": id, "name": "omnifob dev" }))
+                    } else {
+                        no_such_token()
+                    }
                 }
                 _ => ResponseTemplate::new(404).set_body_json(json!({
                     "success": false,
@@ -4497,6 +4507,71 @@ async fn auto_revoke_mints_and_deletes_a_token_per_agent_command() {
     let printed = exec_child(&fob, "cf/acme/dev", &[], &["CLOUDFLARE_API_TOKEN"]);
     assert_eq!(printed, ["CLOUDFLARE_API_TOKEN=minted-secret-3"]);
     assert_eq!(deleted_tokens(&server).await, ["minted-1", "minted-2"]);
+}
+
+/// What goes wrong around a token for one command: without an ID to delete
+/// it by, the command never starts; after that, the token is deleted or the
+/// failure reported, and the command's own exit status kept.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_one_command_token_is_always_accounted_for() {
+    let server = MockServer::start().await;
+    mount_cloudflare(&server).await;
+    let fob = cloudflare_fob("cf-one-command", &server);
+    let config = std::fs::read_to_string(fob.config_file()).unwrap();
+    fob.write_config(&format!("[agent]\nauto_revoke = true\n\n{config}"));
+    fob.ok_with_stdin(&["login", "cf", "--token-stdin"], "boot-secret\n");
+
+    let output = fob.run(&["exec", "cf/acme/dev", "--revoke", "--", "no-such-command"]);
+    assert_eq!(output.status.code(), Some(127));
+    assert_eq!(deleted_tokens(&server).await, ["minted-1"]);
+
+    Mock::given(wiremock::matchers::method("DELETE"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "success": false,
+            "errors": [{ "code": 9109, "message": "not allowed" }],
+        })))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let exit_7 = [
+        "exec",
+        "cf/acme/dev",
+        "--revoke",
+        "--",
+        "sh",
+        "-c",
+        "exit 7",
+    ];
+    let output = fob.run(&exit_7);
+    let (_, stderr) = texts(&output);
+    assert_eq!(output.status.code(), Some(7), "{stderr}");
+    assert!(
+        stderr.contains("fob: warning: could not revoke the token minted-2"),
+        "{stderr}"
+    );
+    fob.ok(&["revoke", "cf/acme/dev"]);
+    assert_eq!(deleted_tokens(&server).await.last().unwrap(), "minted-2");
+
+    Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true, "errors": [], "result": { "value": "minted-secret" },
+        })))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let started = fob.root.join("started");
+    let script = format!("echo > '{}'", started.display());
+    let args = ["exec", "cf/acme/dev", "--", "sh", "-c", &script];
+    let by_hand = ["exec", "cf/acme/dev", "--revoke", "--", "sh", "-c", &script];
+    for output in [fob.run_as_agent(&args), fob.run(&by_hand)] {
+        let (stdout, stderr) = texts(&output);
+        assert_eq!(output.status.code(), Some(125), "{stderr}");
+        assert!(stderr.contains("may have been created"), "{stderr}");
+        assert!(!format!("{stdout}{stderr}").contains("minted-secret"));
+        assert!(!started.exists(), "the command ran");
+    }
 }
 
 /// `fob revoke --all` deletes the user tokens fob minted even when the

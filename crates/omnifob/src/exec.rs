@@ -375,26 +375,29 @@ impl App {
         command: &[String],
     ) -> anyhow::Result<ExitCode> {
         let ttl = self.agent_ttl(profile, ttl);
-        let creds = self
+        let providers::Revocable {
+            credentials: creds,
+            token_id,
+        } = self
             .with_login(|| providers::one_off_credentials(&self.config, profile, ttl))
             .await
             .with_context(|| format!("getting credentials for {}", profile.id))?;
         record_use(&profile.id);
         self.audit(
             profile,
-            "env, revoked after",
+            "env, for one command",
             creds.expires_at,
-            creds.token_id.as_deref(),
+            Some(&token_id),
         );
         let status = run_to_end(profile, &creds, command, Provision::default()).await;
-        if let Some(id) = &creds.token_id {
-            match providers::revoke_token(&self.config, profile, id).await {
-                Ok(()) => eprintln!("fob: revoked the token for {}", profile.id),
-                Err(e) => eprintln!(
-                    "fob: could not revoke the token for {} ({e:#}); run `fob revoke {}`",
-                    profile.id, profile.id
-                ),
-            }
+        match providers::revoke_token(&self.config, profile, &token_id).await {
+            Ok(true) => eprintln!("fob: revoked the token for {}", profile.id),
+            Ok(false) => eprintln!("fob: the token for {} was already gone", profile.id),
+            Err(e) => tracing::warn!(
+                "could not revoke the token {token_id} for {} ({e:#}); it stays tracked, and `fob revoke {}` tries again",
+                profile.id,
+                profile.id
+            ),
         }
         status
     }
@@ -414,15 +417,13 @@ impl App {
             let accounts = self.cloudflare_accounts(name);
             match providers::revoke_all(name, integration, &accounts).await {
                 Ok(n) => deleted += n,
-                // Not signing in just for this: `fob logout` deleted them
-                // when the sign-in ended, unless it lapsed on its own.
+                // Asked for only when tokens are tracked. Not signing in just
+                // for this: the sign-in lapsed on its own.
                 Err(omnifob_core::Error::NeedsLogin { .. }) => {
                     eprintln!(
                         "fob: '{name}' is not signed in, so its tokens were not deleted; `fob login {name}` and run this again"
                     );
-                    if providers::cloudflare::has_minted(name) {
-                        failed.push(name.as_str());
-                    }
+                    failed.push(name.as_str());
                 }
                 Err(e) => {
                     eprintln!("fob: deleting the tokens of '{name}': {e:#}");

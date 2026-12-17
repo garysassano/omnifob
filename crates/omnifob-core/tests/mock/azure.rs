@@ -1006,3 +1006,19 @@ async fn a_token_request_needs_the_sign_in_to_itself() {
     let call = azure::credentials("work", &config, "sub-a", HOME);
     guard.refused_while_held("work", &server, call).await;
 }
+
+/// A gateway's error while waiting for the approval is not the end of it.
+#[tokio::test]
+async fn device_polling_goes_on_past_a_server_error() {
+    let (_guard, server) = setup().await;
+    Mock::given(method("POST"))
+        .and(path("/organizations/oauth2/v2.0/token"))
+        .and(body_string_contains("device_code=dev-1"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("busy"))
+        .up_to_n_times(1)
+        .expect(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    device_login(&server).await;
+}

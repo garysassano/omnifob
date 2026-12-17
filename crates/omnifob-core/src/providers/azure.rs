@@ -27,6 +27,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{AzureCloud, AzureConfig};
+use crate::http::Retry;
 use crate::oauth::{Loopback, Pkce};
 use crate::providers::sign_in;
 use crate::{Credentials, Error, Profile, Result, Target, store};
@@ -171,7 +172,13 @@ async fn exchange(
 ) -> anyhow::Result<Exchange> {
     let url = format!("{}/token", authority(cloud, tenant));
     let http = crate::http::client();
-    let response = crate::http::send_with_retry(false, || {
+    // Entra ID keeps accepting a refresh token after it was used, while a
+    // code works once.
+    let retry = match form.contains(&("grant_type", "refresh_token")) {
+        true => Retry::Repeatable,
+        false => Retry::Once,
+    };
+    let response = crate::http::send_with_retry(retry, || {
         let mut request = http.post(&url);
         if let Some(session) = client_session {
             request = request.query(&[("client_session", session)]);
@@ -457,12 +464,17 @@ async fn poll_device(pending: &PendingDevice) -> anyhow::Result<TokenResponse> {
             ],
             None,
         )
-        .await?;
+        .await;
         match polled {
-            Exchange::Ok(r) => return Ok(r),
-            Exchange::Refused(e) if e.error == "authorization_pending" => {}
-            Exchange::Refused(e) if e.error == "slow_down" => interval += Duration::from_secs(5),
-            Exchange::Refused(e) => bail!("Entra ID refused the sign-in: {}", e.detail()),
+            Ok(Exchange::Ok(r)) => return Ok(r),
+            Ok(Exchange::Refused(e)) if e.error == "authorization_pending" => {}
+            Ok(Exchange::Refused(e)) if e.error == "slow_down" => {
+                interval += Duration::from_secs(5);
+            }
+            Ok(Exchange::Refused(e)) => bail!("Entra ID refused the sign-in: {}", e.detail()),
+            // The next poll asks again.
+            Err(e) if e.is::<Unavailable>() => tracing::debug!("polling for the sign-in: {e:#}"),
+            Err(e) => return Err(e),
         }
         if jiff::Timestamp::now() >= pending.expires_at {
             bail!("the sign-in was not approved in time");
@@ -666,7 +678,8 @@ async fn arm_list<T: serde::de::DeserializeOwned>(
     let mut next = Some(format!("{host}{path}?api-version={ARM_API_VERSION}"));
     while let Some(url) = next {
         let response =
-            crate::http::send_with_retry(true, || http.get(&url).bearer_auth(token)).await?;
+            crate::http::send_with_retry(Retry::Repeatable, || http.get(&url).bearer_auth(token))
+                .await?;
         let status = response.status();
         if !status.is_success() {
             bail!(
@@ -931,9 +944,10 @@ pub async fn check_subscription(config: &AzureConfig, creds: &Credentials) -> Re
         "{}/subscriptions/{id}?api-version={ARM_API_VERSION}",
         arm_host(config.cloud)
     );
-    let response = crate::http::send_with_retry(true, || http.get(&url).bearer_auth(token))
-        .await
-        .map_err(anyhow::Error::from)?;
+    let response =
+        crate::http::send_with_retry(Retry::Repeatable, || http.get(&url).bearer_auth(token))
+            .await
+            .map_err(anyhow::Error::from)?;
     if !response.status().is_success() {
         return Err(anyhow!("Resource Manager answered {}", response.status()).into());
     }

@@ -108,10 +108,11 @@ async fn discover_unchecked(name: &str, integration: &Integration) -> Result<Vec
     }
 }
 
-/// Deletes every token omnifob minted through a Cloudflare integration, in
-/// the given accounts; returns how many. Called before signing out. An
-/// account that fails does not stop the others; the first error is returned
-/// once every account has been tried.
+/// Deletes every token omnifob minted through a Cloudflare integration;
+/// returns how many. Called before signing out. A token that cannot be
+/// deleted does not stop the others and stays tracked; the first error is
+/// returned once every token has been tried. `account_ids` are the accounts
+/// known, for tokens minted before 0.29, which did not record theirs.
 pub async fn revoke_all(
     name: &str,
     integration: &Integration,
@@ -120,53 +121,7 @@ pub async fn revoke_all(
     let Integration::Cloudflare(config) = integration else {
         return Ok(0);
     };
-    // The configured account too: `profiles.json` may be missing or reset.
-    let mut accounts: Vec<String> = account_ids.to_vec();
-    if let Some(id) = &config.account_id
-        && !accounts.contains(id)
-    {
-        accounts.push(id.clone());
-    }
-    let user_tokens = config.minting() == crate::config::CloudflareTokenType::User;
-    if accounts.is_empty() {
-        if user_tokens {
-            // Listed once, under the user, whatever the account.
-            accounts.push(String::new());
-        } else if cloudflare::has_minted(name) {
-            // Without an account the tokens cannot be listed, and forgetting
-            // them would leave them alive and untracked.
-            return Err(anyhow::anyhow!(
-                "no Cloudflare account is known for '{name}', so its tokens cannot be listed; \
-                 run `fob sync {name}` and try again"
-            )
-            .into());
-        } else {
-            return Ok(0);
-        }
-    }
-    let mut deleted = 0;
-    let mut result = Ok(());
-    for account_id in &accounts {
-        match cloudflare::revoke(name, config, None, account_id).await {
-            Ok(n) => deleted += n,
-            Err(e) => {
-                // Without a sign-in no other account can be reached either.
-                let stop = matches!(e, Error::NeedsLogin { .. });
-                if result.is_ok() {
-                    result = Err(e);
-                }
-                if stop {
-                    break;
-                }
-            }
-        }
-        if user_tokens {
-            break; // user tokens are listed once, not per account
-        }
-    }
-    result?;
-    cloudflare::forget_minted(name)?;
-    Ok(deleted)
+    cloudflare::revoke(name, config, None, account_ids).await
 }
 
 /// Removes the stored sign-in of an integration; returns whether one existed.
@@ -693,6 +648,14 @@ async fn fetch(
     Ok(fresh)
 }
 
+/// Credentials that can be revoked on their own.
+#[derive(Debug)]
+pub struct Revocable {
+    pub credentials: Credentials,
+    /// What [`revoke_token`] takes.
+    pub token_id: String,
+}
+
 /// Mints credentials for one command and does not cache them, so they can be
 /// revoked with [`revoke_token`] when the command ends. Only Cloudflare
 /// tokens can be revoked early.
@@ -700,7 +663,7 @@ pub async fn one_off_credentials(
     config: &Config,
     profile: &Profile,
     ttl: Option<jiff::SignedDuration>,
-) -> Result<Credentials> {
+) -> Result<Revocable> {
     if !matches!(profile.target, Target::Cloudflare { .. }) {
         return Err(anyhow::anyhow!(
             "only Cloudflare tokens can be revoked when the command ends; {} expires on its own",
@@ -708,18 +671,26 @@ pub async fn one_off_credentials(
         )
         .into());
     }
-    let mut fresh = fetch(config, profile, ttl, true).await?;
-    fresh.issued_at = Some(Timestamp::now());
-    Ok(fresh)
+    let mut credentials = fetch(config, profile, ttl, true).await?;
+    credentials.issued_at = Some(Timestamp::now());
+    let token_id = credentials
+        .token_id
+        .clone()
+        .with_context(|| format!("the credentials of {} cannot be revoked", profile.id))?;
+    Ok(Revocable {
+        credentials,
+        token_id,
+    })
 }
 
-/// Revokes one set of credentials from [`one_off_credentials`].
-pub async fn revoke_token(config: &Config, profile: &Profile, token_id: &str) -> Result<()> {
+/// Revokes one set of credentials from [`one_off_credentials`]; returns
+/// whether they were still there to revoke.
+pub async fn revoke_token(config: &Config, profile: &Profile, token_id: &str) -> Result<bool> {
     match (config.integration(&profile.integration)?, &profile.target) {
         (Integration::Cloudflare(c), Target::Cloudflare { account_id, .. }) => {
             cloudflare::revoke_token(&profile.integration, c, account_id, token_id).await
         }
-        _ => Ok(()),
+        _ => Ok(false),
     }
 }
 
@@ -1240,7 +1211,13 @@ pub async fn revoke(config: &Config, profile: &Profile) -> Result<Revoked> {
     store::delete(&store::credentials_key(&profile.id))?;
     let revoked = match (integration, &profile.target) {
         (Integration::Cloudflare(c), Target::Cloudflare { account_id, .. }) => Revoked::Tokens(
-            cloudflare::revoke(&profile.integration, c, Some(&profile.id), account_id).await?,
+            cloudflare::revoke(
+                &profile.integration,
+                c,
+                Some(&profile.id),
+                std::slice::from_ref(account_id),
+            )
+            .await?,
         ),
         // The session profile hands out the kept session itself.
         (Integration::AwsIam(_), Target::AwsIamSession { .. }) => {

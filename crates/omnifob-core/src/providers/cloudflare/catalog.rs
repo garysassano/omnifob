@@ -45,9 +45,9 @@ pub struct Catalog {
     pub permission_groups: BTreeMap<String, Groups>,
     #[serde(default)]
     pub user_tag: Option<String>,
-    /// IDs of the tokens minted for each profile that may still exist.
+    /// The tokens minted for each profile that may still exist.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub minted: BTreeMap<String, Vec<String>>,
+    pub minted: BTreeMap<String, Vec<MintedToken>>,
     /// The stored bootstrap token's ID and expiry, when it has a session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<Bootstrap>,
@@ -57,6 +57,84 @@ pub struct Catalog {
 pub struct Bootstrap {
     pub id: String,
     pub expires_at: Option<Timestamp>,
+}
+
+/// Who a token belongs to, and so where the API keeps it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Owner {
+    User,
+    /// The account with this ID.
+    Account(String),
+}
+
+impl Owner {
+    pub(super) fn new(token_type: CloudflareTokenType, account_id: &str) -> Self {
+        match token_type {
+            CloudflareTokenType::User => Owner::User,
+            CloudflareTokenType::Account => Owner::Account(account_id.to_string()),
+        }
+    }
+
+    /// The API path of its tokens.
+    pub(super) fn tokens_path(&self) -> String {
+        match self {
+            Owner::User => "/user/tokens".to_string(),
+            Owner::Account(id) => format!("/accounts/{id}/tokens"),
+        }
+    }
+}
+
+/// A token omnifob minted, with what deleting it later takes: the config
+/// may name another account, or another kind of token, by then.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(from = "StoredToken")]
+pub struct MintedToken {
+    pub id: String,
+    /// `None` only for tokens minted before 0.29, until a cleanup finds out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<Owner>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+}
+
+impl MintedToken {
+    pub(super) fn expired(&self, now: Timestamp) -> bool {
+        self.expires_at.is_some_and(|at| at <= now)
+    }
+}
+
+/// Releases before 0.29 stored the ID alone; dropping those would leave live
+/// tokens nobody deletes.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredToken {
+    Id(String),
+    Whole {
+        id: String,
+        #[serde(default)]
+        owner: Option<Owner>,
+        #[serde(default)]
+        expires_at: Option<Timestamp>,
+    },
+}
+
+impl From<StoredToken> for MintedToken {
+    fn from(stored: StoredToken) -> Self {
+        let (id, owner, expires_at) = match stored {
+            StoredToken::Id(id) => (id, None, None),
+            StoredToken::Whole {
+                id,
+                owner,
+                expires_at,
+            } => (id, owner, expires_at),
+        };
+        Self {
+            id,
+            owner,
+            expires_at,
+        }
+    }
 }
 
 /// One list of permission groups and when it was fetched.
@@ -76,33 +154,27 @@ pub fn groups_key(token_type: CloudflareTokenType, account_id: &str) -> String {
 }
 
 impl Catalog {
-    pub(super) fn track(&mut self, profile_id: &str, token_id: &str) {
+    pub fn track(&mut self, profile_id: &str, token: MintedToken) {
         self.minted
             .entry(profile_id.to_string())
             .or_default()
-            .push(token_id.to_string());
+            .push(token);
+    }
+
+    /// The tokens minted for `profile_id`, or for every profile.
+    pub(super) fn tracked(&self, profile_id: Option<&str>) -> Vec<MintedToken> {
+        self.minted
+            .iter()
+            .filter(|(profile, _)| profile_id.is_none_or(|p| p == *profile))
+            .flat_map(|(_, tokens)| tokens.iter().cloned())
+            .collect()
     }
 
     pub(super) fn untrack(&mut self, token_id: &str) {
         for ids in self.minted.values_mut() {
-            ids.retain(|id| id != token_id);
+            ids.retain(|t| t.id != token_id);
         }
         self.minted.retain(|_, ids| !ids.is_empty());
-    }
-
-    /// Forgets the tracked IDs that `listed` (every account's tokens) lacks:
-    /// those tokens were deleted outside omnifob.
-    pub fn forget_missing(&mut self, listed: &[String]) {
-        for ids in self.minted.values_mut() {
-            ids.retain(|id| listed.contains(id));
-        }
-        self.minted.retain(|_, ids| !ids.is_empty());
-    }
-
-    pub(super) fn is_tracked(&self, token_id: &str) -> bool {
-        self.minted
-            .values()
-            .any(|ids| ids.iter().any(|id| id == token_id))
     }
 }
 
@@ -126,70 +198,11 @@ pub(super) fn groups_in<'a>(
     groups.get(key).map_or(&[], |g| g.groups.as_slice())
 }
 
-/// What a mint, revocation or cleanup changed in the catalog it loaded,
-/// applied to the catalog as it is on disk once the lock is held: another
-/// process may have tracked or untracked tokens meanwhile, and both
-/// processes' changes are kept.
-#[derive(Debug, Default)]
-struct CatalogChanges {
-    groups: BTreeMap<String, Groups>,
-    pub(super) user_tag: Option<Option<String>>,
-    tracked: Vec<(String, String)>,
-    untracked: Vec<String>,
-}
-
-impl CatalogChanges {
-    fn between(before: &Catalog, after: &Catalog) -> Self {
-        let ids = |c: &Catalog| -> Vec<String> { c.minted.values().flatten().cloned().collect() };
-        let (was, is) = (ids(before), ids(after));
-        Self {
-            groups: after
-                .permission_groups
-                .iter()
-                .filter(|(k, g)| before.permission_groups.get(*k) != Some(g))
-                .map(|(k, g)| (k.clone(), g.clone()))
-                .collect(),
-            user_tag: (before.user_tag != after.user_tag).then(|| after.user_tag.clone()),
-            tracked: after
-                .minted
-                .iter()
-                .flat_map(|(p, ids)| ids.iter().map(move |id| (p, id)))
-                .filter(|(_, id)| !was.contains(id))
-                .map(|(p, id)| (p.clone(), id.clone()))
-                .collect(),
-            untracked: was.into_iter().filter(|id| !is.contains(id)).collect(),
-        }
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.groups.is_empty()
-            && self.user_tag.is_none()
-            && self.tracked.is_empty()
-            && self.untracked.is_empty()
-    }
-
-    pub(super) fn apply(self, catalog: &mut Catalog) {
-        catalog.permission_groups.extend(self.groups);
-        if let Some(tag) = self.user_tag {
-            catalog.user_tag = tag;
-        }
-        for (profile, id) in &self.tracked {
-            if !catalog.is_tracked(id) {
-                catalog.track(profile, id);
-            }
-        }
-        for id in &self.untracked {
-            catalog.untrack(id);
-        }
-    }
-}
-
 fn catalog_file(integration: &str) -> anyhow::Result<std::path::PathBuf> {
     Ok(crate::paths::state_dir()?.join(format!("cloudflare-{integration}.json")))
 }
 
-/// The catalog for reading only, such as the copy a mint starts from:
-/// empty when it is missing or unreadable. Never written back as it is;
+/// The catalog for reading only, where doing without it is fine: empty when it is missing or unreadable. Never written back as it is;
 /// updates go through [`update_catalog`], which reads with [`read_catalog`].
 pub(super) fn load_catalog(integration: &str) -> Catalog {
     read_catalog(integration).unwrap_or_else(|e| {
@@ -254,18 +267,25 @@ pub fn update_catalog(integration: &str, change: impl FnOnce(&mut Catalog)) -> a
     save_catalog(integration, &catalog)
 }
 
-/// Stores what changed between `before` (as loaded) and `after`, merged
-/// into the catalog as it is now.
-pub(super) fn save_changes(
+/// Stores the groups and user tag a mint looked up, which `before` lacks.
+pub(super) fn save_lookups(
     integration: &str,
     before: &Catalog,
     after: &Catalog,
 ) -> anyhow::Result<()> {
-    let changes = CatalogChanges::between(before, after);
-    if changes.is_empty() {
+    let groups: BTreeMap<String, Groups> = after
+        .permission_groups
+        .iter()
+        .filter(|(k, g)| before.permission_groups.get(*k) != Some(g))
+        .map(|(k, g)| (k.clone(), g.clone()))
+        .collect();
+    if groups.is_empty() && before.user_tag == after.user_tag {
         return Ok(());
     }
-    update_catalog(integration, |c| changes.apply(c))
+    update_catalog(integration, |c| {
+        c.permission_groups.extend(groups);
+        c.user_tag.clone_from(&after.user_tag);
+    })
 }
 
 /// Moves the stored catalog to a renamed integration, with the IDs of the
@@ -303,44 +323,5 @@ pub fn rename_catalog(old: &str, new: &str) -> anyhow::Result<()> {
 pub fn forget_catalog(integration: &str) {
     if let Ok(file) = catalog_file(integration) {
         let _ = std::fs::remove_file(file);
-    }
-}
-
-/// Forgets every tracked token ID, once all the accounts' minted tokens are
-/// deleted: the IDs left belong to tokens no listing showed.
-/// Whether the catalog tracks any token omnifob minted.
-pub fn has_minted(integration: &str) -> bool {
-    !load_catalog(integration).minted.is_empty()
-}
-
-pub fn forget_minted(integration: &str) -> anyhow::Result<()> {
-    update_catalog(integration, |c| c.minted.clear())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn catalog_changes_merge_into_what_others_stored_meanwhile() {
-        let mut before = Catalog::default();
-        before.track("cf/a/t", "old");
-        before.track("cf/a/t", "expired");
-        // This process mints `mine` and prunes `expired`.
-        let mut ours = before.clone();
-        ours.track("cf/a/t", "mine");
-        ours.untrack("expired");
-        ours.user_tag = Some("tag".into());
-        // Meanwhile another process minted `theirs` and revoked `old`.
-        let mut on_disk = before.clone();
-        on_disk.track("cf/b/t", "theirs");
-        on_disk.untrack("old");
-
-        CatalogChanges::between(&before, &ours).apply(&mut on_disk);
-        let mut ids: Vec<_> = on_disk.minted.values().flatten().cloned().collect();
-        ids.sort();
-        assert_eq!(ids, ["mine", "theirs"]);
-        assert_eq!(on_disk.user_tag.as_deref(), Some("tag"));
-        assert!(CatalogChanges::between(&ours, &ours).is_empty());
     }
 }
