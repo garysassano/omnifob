@@ -13,8 +13,8 @@ use omnifob_core::{Config, Profile};
 pub(crate) struct Target {
     /// Key in `[browsers]`, or `None` for the system's default browser.
     pub(crate) key: Option<String>,
-    /// Human-readable description, e.g. `Firefox (browser 'work')` or
-    /// `Google Chrome (default browser)`.
+    /// Human-readable description, e.g. `Firefox (browser 'work')`,
+    /// `Firefox` or `Google Chrome (default browser)`.
     pub(crate) label: String,
     /// `true` when the target names a `[browsers]` entry rather than the
     /// system's default browser. Clicking a terminal OSC 8 link would open the
@@ -24,50 +24,51 @@ pub(crate) struct Target {
 }
 
 fn target_for_browser(key: &str, browser: &Browser) -> Target {
-    let label = match browser.kind {
-        BrowserType::Command => format!("browser '{key}'"),
-        kind => format!("{} (browser '{key}')", kind.name()),
-    };
     Target {
         key: Some(key.to_string()),
-        label,
+        label: entry_name(key, browser),
         custom: true,
     }
 }
 
-fn default_target() -> Target {
-    let label = default_browser()
-        .map(|kind| format!("{} (default browser)", kind.name()))
-        .unwrap_or_else(|| "your browser".to_string());
+fn default_target(default: Option<BrowserType>) -> Target {
     Target {
         key: None,
-        label,
+        label: default.map_or_else(|| "your browser".to_string(), default_name),
         custom: false,
     }
 }
 
-/// Describes where `open` will send URLs for integration `name`.
-pub(crate) fn target(config: &Config, name: &str) -> Target {
-    if let Ok(Some((key, browser))) = configured_browser(config, name) {
-        return target_for_browser(key, browser);
-    }
-    default_target()
-}
-
 /// Every browser target the user can pick from on the sign-in screen: the
 /// integration's own target first, followed by every other `[browsers]` entry,
-/// then the system default (if not already first).
+/// then the system default (if not already first). An entry that opens
+/// sign-ins where the system default does is not listed next to it.
 pub(crate) fn targets(config: &Config, name: &str) -> Vec<Target> {
-    let first = target(config, name);
-    let mut list = vec![first.clone()];
-    for (key, browser) in &config.browsers {
-        if first.key.as_deref() == Some(key.as_str()) {
-            continue;
-        }
-        list.push(target_for_browser(key, browser));
-    }
-    if first.custom {
-        list.push(default_target());
+    targets_with(config, name, default_browser())
+}
+
+/// [`targets`], with `default` as the system's default browser.
+fn targets_with(config: &Config, name: &str, default: Option<BrowserType>) -> Vec<Target> {
+    // Without a path or profile, an entry opens its browser as the system does.
+    let is_default = |browser: &Browser| {
+        default == Some(browser.kind) && browser.path.is_none() && browser.profile.is_none()
+    };
+    let own = configured_browser(config, name).ok().flatten();
+    let mut list = vec![match own {
+        Some((key, browser)) => target_for_browser(key, browser),
+        None => default_target(default),
+    }];
+    list.extend(
+        config
+            .browsers
+            .iter()
+            .filter(|(key, browser)| {
+                own.is_none_or(|(own, _)| own != key.as_str()) && !is_default(browser)
+            })
+            .map(|(key, browser)| target_for_browser(key, browser)),
+    );
+    if own.is_some_and(|(_, browser)| !is_default(browser)) {
+        list.push(default_target(default));
     }
     list
 }
@@ -142,19 +143,36 @@ fn configured_browser<'a>(
     Ok(Some((key, browser)))
 }
 
+/// What to call browser `key` from `[browsers]`: "Google Chrome (browser
+/// 'work')", "Google Chrome" when its key only repeats its type (`chrome`),
+/// or "browser 'work'" for a `command` one.
+fn entry_name(key: &str, browser: &Browser) -> String {
+    match browser.kind {
+        BrowserType::Command => format!("browser '{key}'"),
+        kind if BrowserType::known(key) == Some(kind) => kind.name().to_string(),
+        kind => format!("{} (browser '{key}')", kind.name()),
+    }
+}
+
+/// What to call the system's default browser: "Firefox (default browser)".
+fn default_name(kind: BrowserType) -> String {
+    format!("{} (default browser)", kind.name())
+}
+
 /// Where a page opened in browser `key` from `[browsers]`: "in Google Chrome
 /// (browser 'work')", or "with browser 'work'" for a `command` one.
 fn configured(key: &str, browser: &Browser) -> String {
-    match browser.kind {
-        BrowserType::Command => format!("with browser '{key}'"),
-        kind => format!("in {} (browser '{key}')", kind.name()),
-    }
+    let preposition = match browser.kind {
+        BrowserType::Command => "with",
+        _ => "in",
+    };
+    format!("{preposition} {}", entry_name(key, browser))
 }
 
 /// Where a page opened in the system's default browser: "in Firefox (default
 /// browser)".
 fn default(kind: BrowserType) -> String {
-    format!("in {} (default browser)", kind.name())
+    format!("in {}", default_name(kind))
 }
 
 /// Opens an AWS console in the system's default browser, kept apart from
@@ -301,6 +319,11 @@ mod tests {
             configured("work", &browser("chrome")),
             "in Google Chrome (browser 'work')"
         );
+        assert_eq!(configured("chrome", &browser("chrome")), "in Google Chrome");
+        assert_eq!(
+            configured("chrome", &browser("firefox")),
+            "in Firefox (browser 'chrome')"
+        );
         assert_eq!(
             configured("flatpak", &browser("command")),
             "with browser 'flatpak'"
@@ -333,7 +356,7 @@ username = "octocat"
         )
         .unwrap();
 
-        let acme = targets(&config, "acme");
+        let acme = targets_with(&config, "acme", None);
         assert_eq!(acme.len(), 3);
         assert_eq!(acme[0].key.as_deref(), Some("work"));
         assert!(acme[0].custom);
@@ -342,12 +365,77 @@ username = "octocat"
         assert_eq!(acme[2].key, None);
         assert!(!acme[2].custom);
 
-        let plain = targets(&config, "plain");
+        let plain = targets_with(&config, "plain", None);
         assert_eq!(plain.len(), 3);
         assert_eq!(plain[0].key, None);
         assert!(!plain[0].custom);
         assert_eq!(plain[1].key.as_deref(), Some("personal"));
         assert_eq!(plain[2].key.as_deref(), Some("work"));
+    }
+
+    #[test]
+    fn targets_list_the_default_browser_once() {
+        let config = Config::parse(
+            r#"
+[browsers.work]
+type = "firefox"
+profile = "work"
+
+[integrations.fox]
+type = "github"
+username = "octocat"
+browser = "firefox"
+
+[integrations.chrome]
+type = "github"
+username = "octocat"
+browser = "chrome"
+
+[integrations.plain]
+type = "github"
+username = "octocat"
+"#,
+        )
+        .unwrap();
+        let labels = |name: &str, default| -> Vec<String> {
+            targets_with(&config, name, default)
+                .into_iter()
+                .map(|target| target.label)
+                .collect()
+        };
+
+        // A Firefox profile of its own is another place, so it stays.
+        let firefox = Some(BrowserType::Firefox);
+        assert_eq!(
+            labels("fox", firefox),
+            ["Firefox", "Google Chrome", "Firefox (browser 'work')"]
+        );
+        assert_eq!(
+            labels("chrome", firefox),
+            [
+                "Google Chrome",
+                "Firefox (browser 'work')",
+                "Firefox (default browser)"
+            ]
+        );
+        assert_eq!(
+            labels("plain", firefox),
+            [
+                "Firefox (default browser)",
+                "Google Chrome",
+                "Firefox (browser 'work')"
+            ]
+        );
+        // With an unknown default, nothing is known to repeat it.
+        assert_eq!(
+            labels("fox", None),
+            [
+                "Firefox",
+                "Google Chrome",
+                "Firefox (browser 'work')",
+                "your browser"
+            ]
+        );
     }
 
     #[test]
