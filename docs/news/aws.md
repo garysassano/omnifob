@@ -5,6 +5,9 @@ Status: 🆕 not looked at yet, 👀 watching, ⬜ wanted, ✅ done, ➖ does no
 
 | Date | Item | Status | AWS News | AWS Blog | Notes |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-16 | AWS IAM Identity Center now supports multiple external identity providers | 🆕 | [News](https://aws.amazon.com/about-aws/whats-new/2026/12/iam-identity-center-multiple-idps/) |  |  |
+| 2026-12-16 | AWS Identity and Access Management launches Cross Organization Delegation and Access | 🆕 | [News](https://aws.amazon.com/about-aws/whats-new/2026/12/aws-iam-crossorgdelegationaccess/) |  |  |
+| 2026-12-15 | AWS Quick extends trusted identity propagation to IAM-federated users | 🆕 | [News](https://aws.amazon.com/about-aws/whats-new/2026/12/aws-quick-extends-trusted-identity-propagation-iam-federated-users/) |  |  |
 | 2026-12-11 | AWS IAM extends the no-cost unused access analyzer to all accounts that disable role manager | 🆕 | [News](https://aws.amazon.com/about-aws/whats-new/2026/12/iam-extends-no-cost-analyzer/) |  | |
 | 2026-12-11 | AWS Sign-In now supports interface VPC endpoints in AWS GovCloud (US) Regions | 🆕 | [News](https://aws.amazon.com/about-aws/whats-new/2026/12/aws-sign-in-vpc-govcloud-us/) |  | |
 | 2026-12-09 | AWS Workload Credentials Provider now supports Region failover for AWS Secrets Manager | 🆕 | [News](https://aws.amazon.com/about-aws/whats-new/2026/12/aws-workload-credentials-provider-failover/) |  | |
