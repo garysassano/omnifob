@@ -506,8 +506,8 @@ mod keyutils {
     /// in a shape this release cannot read.
     #[cfg(any(target_os = "linux", test))]
     pub fn is_expired(payload: &[u8]) -> bool {
-        serde_json::from_slice::<crate::credentials::Credentials>(payload)
-            .map_or(true, |c| !c.is_fresh(jiff::Timestamp::now()))
+        serde_json::from_slice::<crate::cache::Entry>(payload)
+            .map_or(true, |e| !e.credentials.is_fresh(jiff::Timestamp::now()))
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -553,19 +553,16 @@ mod keyutils {
                     ),
                     ..Credentials::default()
                 };
-                serde_json::to_vec(&c).unwrap()
+                serde_json::to_vec(&serde_json::json!({ "bound_to": "x", "credentials": c }))
+                    .unwrap()
             };
             assert!(is_expired(&at(-60)));
             assert!(!is_expired(&at(3600)));
-            assert!(!is_expired(
-                &serde_json::to_vec(&Credentials::default()).unwrap()
-            ));
+            assert!(!is_expired(br#"{"bound_to":"x","credentials":{"env":{}}}"#));
             assert!(is_expired(b"not json"));
-            assert!(!is_expired(
-                br#"{"env":{"PAD":"x"},"expires_at":"2099-01-01T00:00:00Z"}"#
-            ));
+            // An earlier release's, which nothing uses any more.
             assert!(is_expired(
-                br#"{"env":{"PAD":"x"},"expires_at":"2020-01-01T00:00:00Z"}"#
+                br#"{"env":{"PAD":"x"},"expires_at":"2099-01-01T00:00:00Z"}"#
             ));
         }
 
@@ -621,8 +618,10 @@ mod wsl {
         Ok(cx.state_dir()?.join("vault"))
     }
 
+    /// Not cached credentials, nor the generations they belong to: both may
+    /// go when the kernel's keyring does.
     pub fn persisted(key: &str) -> bool {
-        !key.starts_with("credentials/")
+        !key.starts_with("credentials/") && !key.starts_with(super::GENERATION_PREFIX)
     }
 
     fn file(cx: &Context, key: &str) -> anyhow::Result<PathBuf> {
@@ -1109,6 +1108,10 @@ pub fn lock_dir() -> anyhow::Result<std::path::PathBuf> {
 pub fn lock_file_name(name: &str) -> String {
     format!("{}.lock", crate::files::encode_key_filename(name))
 }
+
+/// Starts the keys of the generations cached credentials belong to
+/// ([`crate::cache`]).
+pub(crate) const GENERATION_PREFIX: &str = "generation/";
 
 /// Key for the cached credentials of a profile.
 pub fn credentials_key(profile_id: &str) -> String {

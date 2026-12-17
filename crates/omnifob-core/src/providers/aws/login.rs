@@ -309,7 +309,9 @@ pub async fn login(
     // Under the renewal's lock, so a renewal of the previous sign-in that
     // is under way cannot store the old session over this one.
     let _lock = store::lock(&format!("aws-login-{integration}"), REFRESH_LOCK_TIMEOUT).await?;
-    store::set(&session_key(integration), &session)?;
+    crate::cache::replacing_sign_in(integration, || {
+        store::set(&session_key(integration), &session)
+    })?;
     crate::providers::ended::clear(integration);
     Ok(login_session)
 }
@@ -703,6 +705,11 @@ fn identity_name(arn: &str) -> &str {
 pub fn session_matches(integration: &str, config: &AwsLoginConfig) -> anyhow::Result<bool> {
     Ok(store::get::<Session>(&session_key(integration))?
         .is_some_and(|s| s.region == config.login_region))
+}
+
+/// The account of the signed-in identity.
+pub(crate) fn account_id(integration: &str) -> anyhow::Result<Option<String>> {
+    Ok(store::get::<Session>(&session_key(integration))?.map(|s| s.account_id))
 }
 
 /// Whether a session is stored, and until when its credentials last.

@@ -1512,14 +1512,12 @@ async fn cross_partition_roles_exchange_a_web_identity_token() {
     assert_eq!(header_value(request, "x-amz-security-token"), None);
 
     // Cached under the profile, like any other.
-    let cached = store::get::<omnifob_core::Credentials>(&store::credentials_key(&profile.id))
+    let cached = store::get::<serde_json::Value>(&store::credentials_key(&profile.id))
         .unwrap()
         .unwrap();
-    assert_eq!(cached.env["AWS_ACCESS_KEY_ID"], "ASIAGOV");
+    assert_eq!(cached["credentials"]["env"]["AWS_ACCESS_KEY_ID"], "ASIAGOV");
     assert!(
-        !serde_json::to_string(&cached)
-            .unwrap()
-            .contains(&web_identity_jwt()),
+        !cached.to_string().contains(&web_identity_jwt()),
         "the token is never cached"
     );
     let again = providers::credentials(&config, &profile, true, None)

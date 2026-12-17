@@ -97,9 +97,11 @@ pub async fn login(
     // Under the session's lock, so a session being started with the
     // earlier key is not stored after this one is gone.
     let _lock = store::lock(&format!("aws-iam-{integration}"), SESSION_LOCK_TIMEOUT).await?;
-    store::set(&key_key(integration), &key)?;
-    // A session from an earlier key must not outlive it.
-    store::delete(&session_key(integration))?;
+    crate::cache::replacing_sign_in(integration, || {
+        store::set(&key_key(integration), &key)?;
+        // A session from an earlier key must not outlive it.
+        store::delete(&session_key(integration))
+    })?;
     Ok(arn)
 }
 
@@ -227,11 +229,12 @@ pub async fn session_credentials(
     // `renew` (`--no-cache`, `fob renew`) starts a new session, as it gets
     // new credentials for every other profile.
     let reuse = ttl.is_none() && !renew;
-    if reuse && let Some(session) = fresh_session(integration) {
+    let request = crate::providers::request::iam_session(integration, config)?;
+    if reuse && let Some(session) = request.cached(&session_key(integration)) {
         return Ok(session);
     }
     let _lock = store::lock(&format!("aws-iam-{integration}"), SESSION_LOCK_TIMEOUT).await?;
-    if reuse && let Some(session) = fresh_session(integration) {
+    if reuse && let Some(session) = request.cached(&session_key(integration)) {
         return Ok(session);
     }
 
@@ -239,6 +242,12 @@ pub async fn session_credentials(
     if !(SESSION_MIN..=SignedDuration::from_hours(36)).contains(&duration) {
         return Err(anyhow!("an IAM user's session lasts 15 minutes to 36 hours").into());
     }
+    // A `ttl` session is for this call only: kept, it would become the
+    // session every role is assumed with until it ends.
+    let binding = match ttl {
+        None => Some(request.bind().await?),
+        Some(_) => None,
+    };
     let key = stored_key(integration)?;
     let mut call = sts::sts_client(&key_credentials(&key), sts_region(config))?
         .get_session_token()
@@ -261,10 +270,8 @@ pub async fn session_credentials(
         issued_at: Some(Timestamp::now()),
         ..session
     };
-    // A `ttl` session is for this call only: kept, it would become the
-    // session every role is assumed with until it ends.
-    if ttl.is_none() {
-        store::set(&session_key(integration), &session)?;
+    if let Some(binding) = binding {
+        crate::cache::keep(&session_key(integration), &binding, &session)?;
     }
     Ok(session)
 }
@@ -272,17 +279,6 @@ pub async fn session_credentials(
 /// Forgets the user's kept session, so the next command starts a new one.
 pub fn forget_session(integration: &str) -> anyhow::Result<()> {
     store::delete(&session_key(integration)).map(drop)
-}
-
-fn fresh_session(integration: &str) -> Option<Credentials> {
-    match store::get::<Credentials>(&session_key(integration)) {
-        Ok(Some(session)) if session.is_fresh(Timestamp::now()) => Some(session),
-        Ok(_) => None,
-        Err(e) => {
-            tracing::debug!("ignoring an unreadable session: {e:#}");
-            None
-        }
-    }
 }
 
 /// A role assumed with the user's session. `ttl` overrides the role's
@@ -333,7 +329,9 @@ pub async fn role_credentials(
     }
     // The role's credentials outlive the session they came from (tried
     // live), so the duration is not shortened to what is left of it.
-    let cached = fresh_session(integration).is_some();
+    let cached = crate::providers::request::iam_session(integration, config)?
+        .cached(&session_key(integration))
+        .is_some();
     let session = session_credentials(integration, config, profile_id, None, false).await?;
     let request = RoleRequest {
         role_arn: &role.role_arn,
@@ -365,9 +363,10 @@ pub async fn role_credentials(
 /// starting one takes, so a session another process just started stays.
 async fn forget_session_if_current(integration: &str, session: &Credentials) -> Result<()> {
     let _lock = store::lock(&format!("aws-iam-{integration}"), SESSION_LOCK_TIMEOUT).await?;
-    let kept = store::get::<Credentials>(&session_key(integration))
+    let kept = store::get::<crate::cache::Entry>(&session_key(integration))
         .ok()
-        .flatten();
+        .flatten()
+        .map(|entry| entry.credentials);
     let token = |c: &Credentials| c.env.get("AWS_SESSION_TOKEN").cloned();
     if kept.is_some_and(|kept| token(&kept) == token(session)) {
         store::delete(&session_key(integration))?;

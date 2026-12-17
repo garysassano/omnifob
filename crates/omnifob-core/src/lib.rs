@@ -10,6 +10,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod audit;
+pub(crate) mod cache;
 pub mod config;
 pub mod context;
 pub mod credentials;

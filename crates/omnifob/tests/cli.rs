@@ -1353,6 +1353,101 @@ async fn a_command_integration_runs_its_program_and_caches_by_expiry() {
     assert!(stderr.contains("set `ttl` on 'wrapped'"), "{stderr}");
 }
 
+/// Cached credentials are used only for what they were asked for: not once
+/// the config behind an unchanged profile id changes, synced or not, nor
+/// after another sign-in.
+#[tokio::test(flavor = "multi_thread")]
+async fn cached_credentials_are_used_only_for_the_request_they_answered() {
+    let (fob, server) = synced_portal("cache-binding").await;
+    let config = |account: &str, extra: &str| {
+        format!(
+            "{}\n[integrations.wrapped]\ntype = \"command\"\ncommand = ['{FOB}', \"creds\", \"acme/{account}/Admin\", \"--format\", \"credential-process\", \"--no-cache\"]\nformat = \"credential-process\"\n{extra}",
+            portal_config("acme")
+        )
+    };
+    let fetches = || async {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/federation/credentials")
+            .count()
+    };
+    let creds = |config_file: &Path, state: &str, profile: &str| -> Value {
+        let output = fob
+            .command(&["creds", profile])
+            .env("OMNIFOB_CONFIG", config_file)
+            .env("XDG_STATE_HOME", fob.root.join(state))
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{:?}", texts(&output));
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let here = fob.config_file();
+    let mut asked = fetches().await;
+    // Each change is fetched at its first use, and kept for the second.
+    for (account, extra, sync, key, region) in [
+        ("prod", "", true, "ASIA222222222222", None),
+        ("dev", "", false, "ASIA111111111111", None),
+        ("prod", "", true, "ASIA222222222222", None),
+        (
+            "prod",
+            "region = \"eu-west-3\"\n",
+            false,
+            "ASIA222222222222",
+            Some("eu-west-3"),
+        ),
+    ] {
+        fob.write_config(&config(account, extra));
+        if sync {
+            fob.ok(&["sync"]);
+        }
+        for _ in 0..2 {
+            let value = creds(&here, "state", "wrapped/default/fob");
+            assert_eq!(value["env"]["AWS_ACCESS_KEY_ID"], key, "{account} {extra}");
+            assert_eq!(value["env"]["AWS_REGION"].as_str(), region);
+        }
+        asked += 1;
+        assert_eq!(fetches().await, asked, "{account} {extra}");
+    }
+    // What only fob itself uses keeps them.
+    fob.write_config(&config(
+        "prod",
+        "region = \"eu-west-3\"\ntimeout = \"20s\"\nconsole = \"https://console.example.test/\"\n",
+    ));
+    creds(&here, "state", "wrapped/default/fob");
+    assert_eq!(fetches().await, asked);
+
+    // Another config, sharing the state directory and the keychain.
+    let other = fob.root.join("other.toml");
+    std::fs::write(&other, config("dev", "")).unwrap();
+    let value = creds(&other, "state", "wrapped/default/fob");
+    assert_eq!(value["env"]["AWS_ACCESS_KEY_ID"], "ASIA111111111111");
+    let value = creds(&here, "state", "wrapped/default/fob");
+    assert_eq!(value["env"]["AWS_ACCESS_KEY_ID"], "ASIA222222222222");
+
+    // The same config with another state directory shares the keychain's
+    // credentials, and learns there of a sign-in replaced elsewhere.
+    std::fs::create_dir_all(fob.root.join("state-2")).unwrap();
+    let synced = fob
+        .command(&["sync"])
+        .env("XDG_STATE_HOME", fob.root.join("state-2"))
+        .output()
+        .unwrap();
+    assert!(synced.status.success(), "{:?}", texts(&synced));
+    creds(&here, "state", "acme/dev/Admin");
+    let asked = fetches().await;
+    creds(&here, "state-2", "acme/dev/Admin");
+    assert_eq!(fetches().await, asked);
+    mount_device_sign_in(&server).await;
+    fob.ok(&["login", "acme", "--force", "--device-code", "--no-browser"]);
+    creds(&here, "state-2", "acme/dev/Admin");
+    assert_eq!(fetches().await, asked + 1);
+    creds(&here, "state", "acme/dev/Admin");
+    assert_eq!(fetches().await, asked + 1);
+}
+
 #[test]
 fn the_encrypted_vault_keeps_secrets_sealed_with_a_passphrase() {
     let fob = Fob::new("vault");

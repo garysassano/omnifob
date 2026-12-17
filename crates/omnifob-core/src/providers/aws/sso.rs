@@ -385,22 +385,20 @@ async fn keep_token(
 ) -> anyhow::Result<()> {
     let _lock = store::lock(&format!("aws-sso-{integration}"), REFRESH_LOCK_TIMEOUT).await?;
     let now = Timestamp::now();
-    store::set(
-        &token_key(integration),
-        &SsoToken {
-            start_url: config.start_url.clone(),
-            region: config.sso_region.clone(),
-            access_token: token
-                .access_token()
-                .context("no access token returned")?
-                .to_string(),
-            expires_at: after_secs(now, token.expires_in().into()),
-            refresh_token: token.refresh_token().map(str::to_string),
-            client_id: registration.client_id,
-            client_secret: registration.client_secret,
-            client_expires_at: registration.expires_at,
-        },
-    )?;
+    let stored = SsoToken {
+        start_url: config.start_url.clone(),
+        region: config.sso_region.clone(),
+        access_token: token
+            .access_token()
+            .context("no access token returned")?
+            .to_string(),
+        expires_at: after_secs(now, token.expires_in().into()),
+        refresh_token: token.refresh_token().map(str::to_string),
+        client_id: registration.client_id,
+        client_secret: registration.client_secret,
+        client_expires_at: registration.expires_at,
+    };
+    crate::cache::replacing_sign_in(integration, || store::set(&token_key(integration), &stored))?;
     crate::providers::ended::clear(integration);
     Ok(())
 }

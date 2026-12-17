@@ -257,7 +257,7 @@ pub async fn login(
     // Not while a renewal is under way, which would write back the sign-in
     // it read.
     let _lock = store::lock(&lock_name(integration), RENEW_LOCK_TIMEOUT).await?;
-    store::set(&token_key(integration), &stored)?;
+    crate::cache::replacing_sign_in(integration, || store::set(&token_key(integration), &stored))?;
     crate::providers::ended::clear(integration);
     Ok(session_ends)
 }

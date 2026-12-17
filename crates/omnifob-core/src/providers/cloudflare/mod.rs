@@ -220,7 +220,9 @@ pub async fn login(
         Some(session) => Some(start_session(&client, &tokens, &id, session, None).await?),
         None => None,
     };
-    store::set(&bootstrap_key(integration), &token.trim())?;
+    crate::cache::replacing_sign_in(integration, || {
+        store::set(&bootstrap_key(integration), &token.trim())
+    })?;
     update_catalog(integration, |c| {
         c.bootstrap = Some(Bootstrap { id, expires_at });
         // Another token may belong to another user, with other groups.

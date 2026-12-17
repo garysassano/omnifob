@@ -371,6 +371,42 @@ async fn a_ttl_request_leaves_the_cache_alone() {
     assert_eq!(key(&config, &session, None).await, "ASIASESSION");
 }
 
+/// The kept session is an earlier answer too: not used once the config asks
+/// for another one, nor after another key is stored.
+#[tokio::test]
+async fn a_kept_session_is_used_only_as_it_was_asked_for() {
+    let (_guard, server) = setup().await;
+    let (before, session, role) = whole_config("bound");
+    login(&server, "bound", &integration(&before, "bound")).await;
+    mock_sts(&server, "GetSessionToken", 28_800, "ASIASESSION").await;
+    assert_eq!(key(&before, &session, None).await, "ASIASESSION");
+    assert_eq!(key(&before, &session, None).await, "ASIASESSION");
+
+    let after = Config::parse(
+        "[integrations.bound]\ntype = \"aws-iam\"\nregion = \"eu-west-3\"\nsession_duration = \"1h\"\n\
+         [integrations.bound.roles.prod]\nrole_arn = \"arn:aws:iam::222222222222:role/Deploy\"\nduration = \"45m\"\n",
+    )
+    .unwrap();
+    mock_sts(&server, "GetSessionToken", 3_600, "ASIANEWSESSION").await;
+    let creds = providers::credentials(&after, &session, true, None)
+        .await
+        .unwrap();
+    assert_eq!(creds.env["AWS_ACCESS_KEY_ID"], "ASIANEWSESSION");
+    assert_eq!(creds.env["AWS_REGION"], "eu-west-3");
+
+    // The role's credentials, from the session of the key before.
+    mock_sts(&server, "AssumeRole", 2_700, "ASIAROLE").await;
+    assert_eq!(key(&after, &role, None).await, "ASIAROLE");
+    server.verify().await;
+    server.reset().await;
+    login(&server, "bound", &integration(&after, "bound")).await;
+    mock_sts(&server, "GetSessionToken", 3_600, "ASIAOTHERSESSION").await;
+    mock_sts(&server, "AssumeRole", 2_700, "ASIAOTHERROLE").await;
+    assert_eq!(key(&after, &role, None).await, "ASIAOTHERROLE");
+    assert_eq!(key(&after, &role, None).await, "ASIAOTHERROLE");
+    assert_eq!(key(&after, &session, None).await, "ASIAOTHERSESSION");
+}
+
 /// The access key ID of a profile's credentials, from the cache if fresh.
 async fn key(config: &Config, profile: &Profile, ttl: Option<jiff::SignedDuration>) -> String {
     let creds = providers::credentials(config, profile, true, ttl)

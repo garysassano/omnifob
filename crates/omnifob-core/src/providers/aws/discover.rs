@@ -507,19 +507,24 @@ async fn source_credentials(
         } => return crate::providers::credentials(config, profile, true, None).await,
     };
     let key = crate::store::credentials_key(&source.profile_id);
-    let now = jiff::Timestamp::now();
-    match crate::store::get::<Credentials>(&key) {
-        Ok(Some(cached)) if cached.is_fresh(now) => return Ok(cached),
-        Ok(_) => {}
-        Err(e) => tracing::debug!("ignoring unreadable cached credentials: {e:#}"),
+    let request = crate::providers::request::sso_role(
+        integration,
+        config,
+        &source.account_id,
+        &source.via_role,
+    )?;
+    if let Some(cached) = request.cached(&key) {
+        return Ok(cached);
     }
+    let now = jiff::Timestamp::now();
+    let binding = request.bind().await;
     let fresh =
         super::sso::credentials(integration, config, &source.account_id, &source.via_role).await?;
     let fresh = Credentials {
         issued_at: Some(now),
         ..fresh
     };
-    if let Err(e) = crate::store::set(&key, &fresh) {
+    if let Err(e) = binding.and_then(|b| crate::cache::keep(&key, &b, &fresh)) {
         tracing::warn!("could not cache credentials: {e:#}");
     }
     Ok(fresh)
