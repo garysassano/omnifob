@@ -400,9 +400,11 @@ impl App {
     }
 
     /// Revokes everything omnifob handed out: deletes the tokens every
-    /// Cloudflare integration minted, and clears every profile's cached
-    /// credentials. Sign-ins stay.
+    /// Cloudflare integration minted, and makes everything cached unusable,
+    /// whether or not `profiles.json` knows of it. Sign-ins stay.
     pub(crate) async fn revoke_all(&mut self) -> anyhow::Result<()> {
+        // First, so nothing revoked below is handed out meanwhile.
+        let mut invalidated = providers::invalidate_cached_credentials();
         let mut failed = Vec::new();
         let mut deleted = 0;
         for (name, integration) in &self.config.integrations {
@@ -414,23 +416,43 @@ impl App {
                 Ok(n) => deleted += n,
                 // Not signing in just for this: `fob logout` deleted them
                 // when the sign-in ended, unless it lapsed on its own.
-                Err(omnifob_core::Error::NeedsLogin { .. }) => eprintln!(
-                    "fob: '{name}' is not signed in, so its tokens were not deleted; `fob login {name}` and run this again"
-                ),
+                Err(omnifob_core::Error::NeedsLogin { .. }) => {
+                    eprintln!(
+                        "fob: '{name}' is not signed in, so its tokens were not deleted; `fob login {name}` and run this again"
+                    );
+                    if providers::cloudflare::has_minted(name) {
+                        failed.push(name.as_str());
+                    }
+                }
                 Err(e) => {
                     eprintln!("fob: deleting the tokens of '{name}': {e:#}");
                     failed.push(name.as_str());
                 }
             }
         }
-        let profiles: Vec<&Profile> = self.cache.all().collect();
-        providers::forget_credentials(profiles.iter().copied());
+        // Again, for a token minted and cached since and then deleted.
+        invalidated = invalidated.and(providers::invalidate_cached_credentials());
+        let forgotten = providers::forget_credentials(self.cache.all());
+        if forgotten.failed > 0 {
+            tracing::warn!(
+                "the keychain could not delete {} cached credential(s)",
+                forgotten.failed
+            );
+        }
+        let tokens = (!failed.is_empty())
+            .then(|| format!("could not delete the tokens of {}", failed.join(", ")));
+        if let Err(e) = invalidated {
+            let message = "could not clear the cached credentials, which fob may still hand out";
+            return Err(e.context(match tokens {
+                Some(tokens) => format!("{tokens}, and {message}"),
+                None => message.to_string(),
+            }));
+        }
         eprintln!(
-            "fob: deleted {deleted} token(s) and cleared the cache of {} profile(s); other credentials already handed out stay valid until they expire",
-            profiles.len()
+            "fob: deleted {deleted} token(s) and invalidated all cached credentials; other credentials already handed out stay valid until they expire"
         );
-        if !failed.is_empty() {
-            anyhow::bail!("could not delete the tokens of {}", failed.join(", "));
+        if let Some(tokens) = tokens {
+            anyhow::bail!(tokens);
         }
         Ok(())
     }

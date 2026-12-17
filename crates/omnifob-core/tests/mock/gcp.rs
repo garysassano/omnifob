@@ -895,3 +895,12 @@ async fn a_malformed_token_answer_does_not_show_the_token() {
         drop(answer);
     }
 }
+
+#[tokio::test]
+async fn a_renewal_needs_the_sign_in_to_itself() {
+    let (guard, server) = setup().await;
+    let config = gcp_config("");
+    browser_login(&server, "held", &config).await;
+    let call = gcp::user_credentials("held", &config, "proj-a");
+    guard.refused_while_held("held", &server, call).await;
+}

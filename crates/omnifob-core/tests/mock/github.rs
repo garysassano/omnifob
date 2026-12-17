@@ -5,7 +5,7 @@
 use crate::support::Scratch;
 use omnifob_core::config::{Config, GitHubConfig, Integration};
 use omnifob_core::providers::github::{self, GitChoice};
-use omnifob_core::{Endpoints, Error, Target};
+use omnifob_core::{Endpoints, Error, Target, store};
 use wiremock::matchers::{header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -769,4 +769,39 @@ async fn a_refused_oauth_app_refresh_asks_for_a_new_sign_in() {
     assert!(matches!(error, Error::NeedsLogin { .. }), "{error}");
     assert!(error.to_string().contains("bad_refresh_token"), "{error}");
     assert!(!github::is_signed_in("gh").unwrap());
+}
+
+/// While another command renews, the token is used as long as it is valid.
+#[tokio::test]
+async fn a_renewal_needs_the_sign_in_to_itself() {
+    let (guard, server) = setup_web().await;
+    let gh = config_with_app("app-1");
+    let expires_in = |seconds: i64| {
+        let at = jiff::Timestamp::now() + jiff::SignedDuration::from_secs(seconds);
+        store::set(
+            "github/held/token",
+            &serde_json::json!({
+                "token": "ghu_first",
+                "login": "octocat",
+                "expires_at": at,
+                "refresh_token": "ghr_first",
+                "sign_in": "oauth",
+                "client_id": "app-1",
+            }),
+        )
+        .unwrap();
+    };
+    expires_in(-10);
+    let call = github::credentials("held", &gh);
+    guard.refused_while_held("held", &server, call).await;
+
+    expires_in(60);
+    let _held = store::try_lock("sign-in-held", std::time::Duration::ZERO)
+        .await
+        .unwrap();
+    assert!(_held.is_some());
+    let _short = guard.waiting(std::time::Duration::from_millis(100));
+    let creds = github::credentials("held", &gh).await.unwrap();
+    assert_eq!(creds.env["GH_TOKEN"], "ghu_first");
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

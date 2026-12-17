@@ -329,10 +329,12 @@ async fn an_ended_session_asks_for_sign_in_and_is_forgotten() {
     );
 
     // A rename takes the note along; a sign-out the user asks for drops it.
-    providers::rename_sign_in("ended", "renamed", &integration).unwrap();
+    providers::rename_sign_in("ended", "renamed", &integration)
+        .await
+        .unwrap();
     assert!(providers::ended::get("ended").is_none());
     assert!(providers::ended::get("renamed").is_some());
-    providers::logout("renamed", &integration).unwrap();
+    providers::logout("renamed", &integration).await.unwrap();
     let err = aws::sso::credentials("renamed", &config(), "111111111111", "Admin")
         .await
         .unwrap_err();
@@ -1512,14 +1514,12 @@ async fn cross_partition_roles_exchange_a_web_identity_token() {
     assert_eq!(header_value(request, "x-amz-security-token"), None);
 
     // Cached under the profile, like any other.
-    let cached = store::get::<omnifob_core::Credentials>(&store::credentials_key(&profile.id))
+    let cached = store::get::<serde_json::Value>(&store::credentials_key(&profile.id))
         .unwrap()
         .unwrap();
-    assert_eq!(cached.env["AWS_ACCESS_KEY_ID"], "ASIAGOV");
+    assert_eq!(cached["credentials"]["env"]["AWS_ACCESS_KEY_ID"], "ASIAGOV");
     assert!(
-        !serde_json::to_string(&cached)
-            .unwrap()
-            .contains(&web_identity_jwt()),
+        !cached.to_string().contains(&web_identity_jwt()),
         "the token is never cached"
     );
     let again = providers::credentials(&config, &profile, true, None)
@@ -3007,4 +3007,116 @@ async fn discovery_asks_the_simulator_100_roles_at_a_time() {
         .map(|f| f.role.role_arn.as_str())
         .collect();
     assert_eq!(found, ["arn:aws:iam::111111111111:role/role-142"]);
+}
+
+/// A renewal that takes longer than another command waits: that one never
+/// spends the refresh token too. It uses the token while it is valid, and
+/// otherwise says to try again, which then works.
+#[tokio::test]
+async fn a_caller_that_cannot_wait_for_a_renewal_does_not_renew() {
+    use omnifob_core::{Code, classify};
+    use std::time::Duration;
+    for (name, expires_in) in [("slow-valid", 300), ("slow-expired", -10)] {
+        let (guard, server) = setup().await;
+        device_login(&server, name, expires_in).await;
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_partial_json(json!({ "grantType": "refresh_token" })))
+            .respond_with(token("a2", "r2", 3600).set_delay(Duration::from_millis(1500)))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/federation/credentials"))
+            .respond_with(role_credentials())
+            .mount(&server)
+            .await;
+        let config = config();
+        let call = || aws::sso::credentials(name, &config, "111111111111", "Admin");
+        let impatient = async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let result = {
+                let context = Context::builder()
+                    .state_dir(&guard.state)
+                    .keychain(guard.context.shared_keychain().unwrap())
+                    .endpoints(guard.context.endpoints().clone())
+                    .lock_timeout(Duration::from_millis(100))
+                    .build();
+                context.scope(call()).await
+            };
+            (result, std::time::Instant::now())
+        };
+        let patient = async { (call().await, std::time::Instant::now()) };
+        let ((first, renewed), (second, gave_up)) = tokio::join!(patient, impatient);
+        first.unwrap();
+        assert!(gave_up < renewed, "{name}");
+        if expires_in > 0 {
+            second.unwrap();
+        } else {
+            let error = anyhow::Error::from(second.unwrap_err());
+            assert_eq!(classify(&error).0, Code::Busy, "{error:#}");
+        }
+        call().await.unwrap();
+        let stored = store::get::<serde_json::Value>(&format!("aws-sso/{name}/token"));
+        assert_eq!(stored.unwrap().unwrap()["refresh_token"], "r2");
+        server.verify().await;
+    }
+}
+
+/// Signing out waits for a renewal under way, which would otherwise store
+/// the session again.
+#[tokio::test]
+async fn signing_out_during_a_renewal_stays_signed_out() {
+    use std::time::Duration;
+    let (_guard, server) = setup().await;
+    device_login(&server, "leaving", 300).await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .and(body_partial_json(json!({ "grantType": "refresh_token" })))
+        .respond_with(token("a2", "r2", 3600).set_delay(Duration::from_millis(500)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/federation/credentials"))
+        .respond_with(role_credentials())
+        .mount(&server)
+        .await;
+    let config = config();
+    let integration = omnifob_core::Integration::AwsSso(config.clone());
+    let logout = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        omnifob_core::providers::logout("leaving", &integration).await
+    };
+    let renewal = aws::sso::credentials("leaving", &config, "111111111111", "Admin");
+    let (_, existed) = tokio::join!(renewal, logout);
+    assert!(existed.unwrap());
+    assert!(
+        store::get::<serde_json::Value>("aws-sso/leaving/token")
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn signing_out_and_renaming_need_the_sign_in_to_themselves() {
+    let (guard, server) = setup().await;
+    device_login(&server, "held", 3600).await;
+    let integration = omnifob_core::Integration::AwsSso(config());
+    let logout = omnifob_core::providers::logout("held", &integration);
+    guard.refused_while_held("held", &server, logout).await;
+    for (old, new) in [("held", "other"), ("held", "a-name-before")] {
+        let rename = omnifob_core::providers::rename_sign_in(old, new, &integration);
+        guard.refused_while_held("held", &server, rename).await;
+    }
+    assert!(
+        aws::sso::credentials("held", &config(), "1", "x")
+            .await
+            .is_err()
+    );
+    assert!(
+        store::get::<serde_json::Value>("aws-sso/held/token")
+            .unwrap()
+            .is_some()
+    );
 }

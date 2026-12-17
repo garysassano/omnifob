@@ -997,3 +997,12 @@ async fn a_malformed_token_answer_does_not_show_the_token() {
         assert!(msg.contains(says), "{says}");
     }
 }
+
+#[tokio::test]
+async fn a_token_request_needs_the_sign_in_to_itself() {
+    let (guard, server) = setup().await;
+    device_login(&server).await;
+    let config = azure_config("");
+    let call = azure::credentials("work", &config, "sub-a", HOME);
+    guard.refused_while_held("work", &server, call).await;
+}

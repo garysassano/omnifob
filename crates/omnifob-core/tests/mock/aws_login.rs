@@ -542,3 +542,12 @@ async fn an_unreadable_token_answer_does_not_show_the_credentials() {
     );
     assert!(msg.contains("could not renew the sign-in for 'broken'"));
 }
+
+#[tokio::test]
+async fn a_renewal_needs_the_sign_in_to_itself() {
+    let (guard, server) = setup().await;
+    browser_login(&server, "held", 120).await;
+    let config = config();
+    let call = aws::login::credentials("held", &config, false);
+    guard.refused_while_held("held", &server, call).await;
+}

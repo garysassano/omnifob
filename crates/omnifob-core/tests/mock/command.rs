@@ -91,6 +91,56 @@ async fn credentials_with_an_expiry_are_cached_and_others_are_not() {
     assert_eq!(runs(&counter), 2, "no expiry: run each time");
 }
 
+/// Credentials that cannot be cached still replace those cached before them:
+/// the program has moved on, and the old ones must not come back.
+#[tokio::test]
+async fn uncacheable_credentials_replace_the_cached_ones() {
+    let scratch = Scratch::new("omnifob-command-uncacheable", Endpoints::default());
+    let dir = scratch.state.join("bin");
+    let answer = dir.join("answer");
+    let helper = script(&dir, "helper", &format!("cat '{}'", answer.display()));
+    let (config, profile) = helper_config(
+        &["/bin/sh", helper.to_str().unwrap()],
+        "name = \"helper\"\nttl = \"1h\"",
+    );
+    let says = |token: &str, expiry: &str| {
+        std::fs::write(
+            &answer,
+            format!("{{\"env\":{{\"TOKEN\":\"{token}\"}}{expiry}}}"),
+        )
+        .unwrap();
+    };
+    let expiring = ",\"expires_at\":\"2100-01-01T00:00:00Z\"";
+    let token = async |use_cache: bool, ttl: Option<SignedDuration>| {
+        providers::credentials(&config, &profile, use_cache, ttl)
+            .await
+            .unwrap()
+            .env["TOKEN"]
+            .clone()
+    };
+    says("a", expiring);
+    assert_eq!(token(true, None).await, "a");
+    // A `--ttl` request leaves the cache alone, expiry or not.
+    says("short", "");
+    let short = Some(SignedDuration::from_mins(30));
+    assert_eq!(token(true, short).await, "short");
+    assert_eq!(token(true, None).await, "a");
+
+    says("b", "");
+    assert_eq!(token(false, None).await, "b");
+    assert_eq!(token(true, None).await, "b");
+    // A refresh that fails keeps what is cached.
+    says("c", expiring);
+    assert_eq!(token(true, None).await, "c");
+    std::fs::write(&answer, "not json").unwrap();
+    assert!(
+        providers::credentials(&config, &profile, false, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(token(true, None).await, "c");
+}
+
 #[tokio::test]
 async fn a_ttl_is_passed_to_the_program_and_capped() {
     let scratch = Scratch::new("omnifob-command-ttl", Endpoints::default());

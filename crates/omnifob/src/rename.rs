@@ -7,7 +7,7 @@ use crate::files::{aws_config_file, write_atomically};
 use crate::{App, profiles_file};
 
 impl App {
-    pub(crate) fn rename(&mut self, old: &str, new: &str) -> anyhow::Result<()> {
+    pub(crate) async fn rename(&mut self, old: &str, new: &str) -> anyhow::Result<()> {
         let path = paths::config_file()?;
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
@@ -17,10 +17,10 @@ impl App {
         if let Some(synced) = self.cache.integrations.get(old) {
             providers::forget_credentials(&synced.profiles);
         }
-        let moved = providers::rename_sign_in(old, new, &integration)?;
+        let moved = providers::rename_sign_in(old, new, &integration).await?;
         if let Err(e) = write_atomically(&path, &renamed.text) {
             // Put the sign-in back so nothing is left half renamed.
-            let _ = providers::rename_sign_in(new, old, &integration);
+            let _ = providers::rename_sign_in(new, old, &integration).await;
             return Err(e);
         }
         self.cache.rename_integration(old, new);

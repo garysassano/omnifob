@@ -8,6 +8,8 @@ pub mod command;
 pub mod ended;
 pub mod gcp;
 pub mod github;
+pub(crate) mod request;
+pub(crate) mod sign_in;
 pub mod token;
 
 use anyhow::Context;
@@ -168,10 +170,12 @@ pub async fn revoke_all(
 }
 
 /// Removes the stored sign-in of an integration; returns whether one existed.
-pub fn logout(name: &str, integration: &Integration) -> anyhow::Result<bool> {
+pub async fn logout(name: &str, integration: &Integration) -> anyhow::Result<bool> {
+    // Not while a renewal is under way, which would store it again.
+    let _lock = sign_in::lock(name, sign_in::FOR_A_PERSON).await?;
     // A sign-out the user asked for is just that: no ended session to tell of.
     ended::clear(name);
-    match integration {
+    crate::cache::replacing_sign_in(name, || match integration {
         Integration::AwsSso(_) => aws::sso::logout(name),
         Integration::AwsIam(_) => aws::iam::logout(name),
         Integration::AwsLogin(_) => aws::login::logout(name),
@@ -182,7 +186,7 @@ pub fn logout(name: &str, integration: &Integration) -> anyhow::Result<bool> {
         Integration::GitHub(_) => github::logout(name),
         // Nothing is stored but cached credentials, which logout clears.
         Integration::Command(_) => Ok(false),
-    }
+    })
 }
 
 /// Why an integration has no usable sign-in stored.
@@ -237,7 +241,10 @@ fn stored_sign_in(name: &str, integration: &Integration) -> anyhow::Result<SignI
     }
 }
 
-/// Returns credentials for a profile, reusing cached ones while they are fresh.
+/// Returns credentials for a profile, reusing cached ones while they are
+/// fresh and were issued for the same request: the same role, command,
+/// permissions, Region and so on as the config has now, with the same
+/// sign-in. Fails for a profile the config no longer has.
 ///
 /// `ttl` asks for a lifetime other than the configured one: minted
 /// Cloudflare tokens, AWS sessions omnifob starts itself (chained and
@@ -341,31 +348,29 @@ pub async fn credentials(
         return github::credentials(&profile.integration, c).await;
     }
 
+    let request = request::resolve(config.integration(&profile.integration)?, profile)?;
     let key = store::credentials_key(&profile.id);
-    if use_cache {
-        match store::get::<Credentials>(&key) {
-            Ok(Some(cached)) if cached.is_fresh(Timestamp::now()) => {
-                return Ok(cached);
-            }
-            Ok(_) => {}
-            Err(e) => tracing::debug!("ignoring unreadable cached credentials: {e:#}"),
-        }
+    if use_cache && let Some(cached) = request.cached(&key) {
+        return Ok(cached);
     }
 
     // One fetch per profile at a time: parallel commands (credential_process
     // calls from one tool) then share the result, and ask for one MFA code.
-    let _lock = store::lock(
+    // After two minutes this one goes ahead: it fetches its own, and what
+    // either caches is good. The sign-in has a lock of its own.
+    let _lock = store::try_lock(
         &format!("credentials-{}", profile.id),
         std::time::Duration::from_secs(120),
     )
     .await?;
-    if use_cache
-        && let Ok(Some(cached)) = store::get::<Credentials>(&key)
-        && cached.is_fresh(Timestamp::now())
-    {
+    if use_cache && let Some(cached) = request.cached(&key) {
         return Ok(cached);
     }
 
+    let binding = match ttl {
+        None => Some(request.bind().await),
+        Some(_) => None,
+    };
     let fresh = fetch(config, profile, ttl, !use_cache).await?;
     // Console sign-in credentials and an IAM user's session may come from
     // the stored session, issued earlier; the others were issued now.
@@ -382,11 +387,23 @@ pub async fn credentials(
     // A program's credentials without an expiry are fetched for each use:
     // omnifob cannot tell when they stop working.
     let cacheable = fresh.expires_at.is_some() || !matches!(profile.target, Target::Command { .. });
-    if ttl.is_none()
-        && cacheable
-        && let Err(e) = store::set(&key, &fresh)
-    {
-        tracing::warn!("could not cache credentials: {e:#}");
+    if let Some(binding) = binding {
+        let kept = if cacheable {
+            binding
+                .and_then(|b| crate::cache::keep(&key, &b, &fresh))
+                .inspect_err(|e| tracing::warn!("could not cache credentials: {e:#}"))
+                .is_ok()
+        } else {
+            false
+        };
+        // What was cached before has been replaced all the same, and would
+        // otherwise be handed out again by the next call.
+        if !kept && let Err(e) = store::delete(&key) {
+            tracing::warn!(
+                "could not delete the earlier credentials of {}, which the next command may get: {e:#}",
+                profile.id
+            );
+        }
     }
     Ok(fresh)
 }
@@ -612,8 +629,17 @@ async fn fetch(
         (Integration::AwsIam(c), Target::AwsIamRole { label, .. }) => {
             aws::iam::role_credentials(&profile.integration, c, label, &profile.id, ttl).await?
         }
-        (Integration::AwsLogin(c), Target::AwsLogin { .. }) => {
-            aws::login::credentials(&profile.integration, c, renew).await?
+        (Integration::AwsLogin(c), Target::AwsLogin { account_id }) => {
+            let creds = aws::login::credentials(&profile.integration, c, renew).await?;
+            if aws::login::account_id(&profile.integration)?.as_ref() != Some(account_id) {
+                return Err(anyhow::anyhow!(
+                    "'{}' is signed in to another account than when {} was synced; run `fob sync`",
+                    profile.integration,
+                    profile.id
+                )
+                .into());
+            }
+            creds
         }
         (Integration::AwsLogin(c), Target::AwsLoginRole { label, .. }) => {
             aws::login::role_credentials(&profile.integration, c, label, &profile.id, ttl).await?
@@ -1196,27 +1222,51 @@ pub enum Revoked {
     CacheOnly,
 }
 
-/// Revokes what omnifob handed out for a profile and clears its cache.
+/// How long to wait for a command that is getting a profile's credentials.
+const REVOKE_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Revokes what omnifob handed out for a profile and clears its cache, which
+/// stays cleared when the provider fails to revoke.
 pub async fn revoke(config: &Config, profile: &Profile) -> Result<Revoked> {
     let integration = config.integration(&profile.integration)?;
+    // Not while a command gets new credentials for it, which would cache
+    // them afterwards and mint a token this does not see.
+    let lock = store::try_lock(&format!("credentials-{}", profile.id), REVOKE_LOCK_TIMEOUT).await?;
+    if lock.is_none() {
+        // One that takes longer must not cache them, at the price of the
+        // integration's other profiles.
+        crate::cache::invalidate(&profile.integration)?;
+    }
+    store::delete(&store::credentials_key(&profile.id))?;
     let revoked = match (integration, &profile.target) {
         (Integration::Cloudflare(c), Target::Cloudflare { account_id, .. }) => Revoked::Tokens(
             cloudflare::revoke(&profile.integration, c, Some(&profile.id), account_id).await?,
         ),
         // The session profile hands out the kept session itself.
         (Integration::AwsIam(_), Target::AwsIamSession { .. }) => {
-            aws::iam::forget_session(&profile.integration)?;
+            aws::iam::forget_session(&profile.integration).await?;
             Revoked::CacheOnly
         }
         _ => Revoked::CacheOnly,
     };
-    store::delete(&store::credentials_key(&profile.id))?;
     Ok(revoked)
 }
 
 /// Moves an integration's stored sign-in to a new integration name.
-pub fn rename_sign_in(old: &str, new: &str, integration: &Integration) -> anyhow::Result<bool> {
-    let moved = rename_stored_sign_in(old, new, integration)?;
+pub async fn rename_sign_in(
+    old: &str,
+    new: &str,
+    integration: &Integration,
+) -> anyhow::Result<bool> {
+    // In one order, so two renames never wait for each other.
+    let _first = sign_in::lock(old.min(new), sign_in::FOR_A_PERSON).await?;
+    let _second = match old == new {
+        true => None,
+        false => Some(sign_in::lock(old.max(new), sign_in::FOR_A_PERSON).await?),
+    };
+    let moved = crate::cache::replacing_sign_in(old, || {
+        crate::cache::replacing_sign_in(new, || rename_stored_sign_in(old, new, integration))
+    })?;
     ended::rename(old, new);
     Ok(moved)
 }
@@ -1275,11 +1325,41 @@ fn rename_stored_sign_in(old: &str, new: &str, integration: &Integration) -> any
     }
 }
 
-/// Drops cached credentials for every profile in `profiles`.
-pub fn forget_credentials<'a>(profiles: impl IntoIterator<Item = &'a Profile>) {
+/// Makes every cached credential in the keychain unusable, also those of
+/// profiles and integrations that are not known here, those another config
+/// or state directory cached, and those a running command is about to cache.
+/// The kept sessions of IAM users go too; sign-ins stay.
+///
+/// What tokens the provider can revoke is up to [`revoke_all`], and deleting
+/// the entries, which saves space, to [`forget_credentials`].
+pub fn invalidate_cached_credentials() -> anyhow::Result<()> {
+    crate::cache::invalidate_store()
+}
+
+/// What [`forget_credentials`] did with the entries it was asked to delete.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Forgotten {
+    pub deleted: usize,
+    pub absent: usize,
+    /// Still in the keychain.
+    pub failed: usize,
+}
+
+/// Deletes the cached credentials of every profile in `profiles`, going on
+/// past those the keychain fails to delete.
+pub fn forget_credentials<'a>(profiles: impl IntoIterator<Item = &'a Profile>) -> Forgotten {
+    let mut forgotten = Forgotten::default();
     for profile in profiles {
-        let _ = store::delete(&store::credentials_key(&profile.id));
+        match store::delete(&store::credentials_key(&profile.id)) {
+            Ok(true) => forgotten.deleted += 1,
+            Ok(false) => forgotten.absent += 1,
+            Err(e) => {
+                tracing::debug!("cached credentials of {}: {e:#}", profile.id);
+                forgotten.failed += 1;
+            }
+        }
     }
+    forgotten
 }
 
 /// Drops cached credentials of the profiles in `before` that are not in

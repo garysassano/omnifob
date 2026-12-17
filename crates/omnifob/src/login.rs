@@ -1246,7 +1246,7 @@ impl App {
                 Err(e) => eprintln!("fob: could not delete the session's bootstrap token: {e:#}"),
             }
         }
-        let existed = providers::logout(name, &integration)?;
+        let existed = providers::logout(name, &integration).await?;
         if let Some(synced) = self.cache.integrations.get(name) {
             providers::forget_credentials(&synced.profiles);
         }

@@ -10,6 +10,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 pub mod audit;
+pub(crate) mod cache;
 pub mod config;
 pub mod context;
 pub mod credentials;
@@ -102,6 +103,9 @@ pub enum Code {
     ConfigInvalid,
     /// No integration of that name is configured.
     IntegrationNotFound,
+    /// Another command is using what this one needs, such as a sign-in being
+    /// renewed: try again.
+    Busy,
     /// Anything else; the message says what.
     Other,
 }
@@ -119,6 +123,7 @@ impl Code {
             Code::UseExec => "use_exec",
             Code::ConfigInvalid => "config_invalid",
             Code::IntegrationNotFound => "integration_not_found",
+            Code::Busy => "busy",
             Code::Other => "other",
         }
     }

@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{AzureCloud, AzureConfig};
 use crate::oauth::{Loopback, Pkce};
+use crate::providers::sign_in;
 use crate::{Credentials, Error, Profile, Result, Target, store};
 
 /// The Azure CLI's client (`AZURE_CLI_CLIENT_ID` in `auth/constants.py`).
@@ -340,8 +341,8 @@ async fn keep_sign_in(
     };
     // Not while a token is being fetched, which would write back the
     // sign-in it read.
-    let _lock = store::lock(&lock_name(integration), TOKEN_LOCK_TIMEOUT).await?;
-    store::set(&token_key(integration), &stored)?;
+    let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
+    crate::cache::replacing_sign_in(integration, || store::set(&token_key(integration), &stored))?;
     crate::providers::ended::clear(integration);
     Ok(username)
 }
@@ -474,14 +475,6 @@ fn stored(integration: &str) -> Result<Stored> {
         .ok_or_else(|| crate::providers::ended::not_signed_in(integration))
 }
 
-fn lock_name(integration: &str) -> String {
-    format!("azure-{integration}")
-}
-
-/// How long to wait for another process that is using the same refresh
-/// token, or storing a new sign-in.
-const TOKEN_LOCK_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Deletes the stored sign-in if it still holds `refresh_token`, so one
 /// stored meanwhile is kept, and notes `reason` for the calls that come
 /// after.
@@ -538,14 +531,10 @@ pub async fn resource_token(
 /// request carries it as `client_session`, in the body and the query, as
 /// the Azure CLI sends it, so Entra ID marks the token as an agent's.
 async fn scope_token(integration: &str, tenant: &str, scope: &str) -> Result<(String, Timestamp)> {
-    let _lock = store::lock(&lock_name(integration), TOKEN_LOCK_TIMEOUT).await?;
+    let _lock = sign_in::lock(integration, sign_in::FOR_A_RENEWAL).await?;
     let mut stored = stored(integration)?;
     let now = Timestamp::now();
-    let cx = crate::Context::current();
-    let session = cx
-        .mark_agent()
-        .then(|| cx.agent().and_then(|a| a.session_id.clone()))
-        .flatten();
+    let session = agent_session();
     let mut form = vec![
         ("client_id", CLIENT_ID),
         ("grant_type", "refresh_token"),
@@ -633,6 +622,14 @@ fn same_tenant(integration: &str, config: &AzureConfig) -> Result<()> {
 
 pub fn account(integration: &str) -> anyhow::Result<Option<String>> {
     Ok(store::get::<Stored>(&token_key(integration))?.map(|s| s.username))
+}
+
+/// The coding agent's session that tokens are marked with, if any.
+pub(crate) fn agent_session() -> Option<String> {
+    let cx = crate::Context::current();
+    cx.mark_agent()
+        .then(|| cx.agent().and_then(|a| a.session_id.clone()))
+        .flatten()
 }
 
 /// Forgets the sign-in. Entra ID offers public clients no revocation, so,
