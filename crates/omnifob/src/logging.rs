@@ -162,11 +162,13 @@ pub(crate) fn build_subscriber<W>(
 where
     W: for<'a> MakeWriter<'a> + Clone + Send + Sync + 'static,
 {
+    // Collected whatever `OMNIFOB_LOG` shows.
     let warn_layer = WarningLayer {
         writer: writer.clone(),
         print: !debug_format,
         collected,
-    };
+    }
+    .with_filter(tracing_subscriber::filter::LevelFilter::WARN);
     let fmt_layer = tracing_subscriber::fmt::layer()
         .with_writer(writer)
         .with_ansi(colors_on_stderr())
@@ -175,10 +177,10 @@ where
             // In default mode, omnifob's WARN events are printed by WarningLayer
             // as `fob: warning: <message>` instead of `WARN target: <message>`.
             debug_format || *meta.level() != Level::WARN || !is_omnifob_target(meta.target())
-        }));
+        }))
+        .with_filter(filter);
 
     tracing_subscriber::registry()
-        .with(filter)
         .with(tracing_subscriber::filter::filter_fn(|meta| {
             !logs_http_bodies(meta)
         }))

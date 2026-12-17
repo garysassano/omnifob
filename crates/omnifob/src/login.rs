@@ -771,7 +771,7 @@ impl App {
                         if let Some(client_id) = saved_client_id.take()
                             && let Err(e) = save_github_client_id(name, &client_id)
                         {
-                            eprintln!("fob: could not save client_id to config: {e:#}");
+                            tracing::warn!("could not save client_id to config: {e:#}");
                         }
                         show(UrlPrompt {
                             header: header(name, format!("GitHub · {username}"), step),
@@ -1219,20 +1219,20 @@ impl App {
         match providers::revoke_all(name, &integration, &accounts).await {
             Ok(0) | Err(Error::NeedsLogin { .. }) => {}
             Ok(n) => eprintln!("fob: deleted {n} token(s) omnifob had minted"),
-            Err(e) => eprintln!("fob: could not delete minted tokens: {e:#}"),
+            Err(e) => tracing::warn!("could not delete minted tokens: {e:#}"),
         }
         if let Integration::AwsSso(config) = &integration {
             match aws::sso::end_session(name, config).await {
                 Ok(true) => eprintln!("fob: ended the IAM Identity Center session"),
                 Ok(false) => {}
-                Err(e) => eprintln!("fob: could not end the IAM Identity Center session: {e:#}"),
+                Err(e) => tracing::warn!("could not end the IAM Identity Center session: {e:#}"),
             }
         }
         if let Integration::Gcp(_) = &integration {
             match gcp::end_session(name).await {
                 Ok(true) => eprintln!("fob: revoked the Google sign-in"),
                 Ok(false) => {}
-                Err(e) => eprintln!("fob: could not revoke the Google sign-in: {e:#}"),
+                Err(e) => tracing::warn!("could not revoke the Google sign-in: {e:#}"),
             }
         }
         if let Integration::Cloudflare(config) = &integration {
@@ -1241,9 +1241,9 @@ impl App {
                 Ok(true) => eprintln!("fob: deleted the session's bootstrap token"),
                 Ok(false) | Err(Error::NeedsLogin { .. }) => {}
                 Err(e) if config.uses_oauth() => {
-                    eprintln!("fob: could not revoke the browser sign-in: {e:#}")
+                    tracing::warn!("could not revoke the browser sign-in: {e:#}")
                 }
-                Err(e) => eprintln!("fob: could not delete the session's bootstrap token: {e:#}"),
+                Err(e) => tracing::warn!("could not delete the session's bootstrap token: {e:#}"),
             }
         }
         let existed = providers::logout(name, &integration).await?;

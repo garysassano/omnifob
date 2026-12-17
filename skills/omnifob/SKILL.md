@@ -59,6 +59,7 @@ When fob fails, the last line of its stderr is `fob-error: ` followed by JSON: a
 - `use_exec` (`run`, `profile`): the command would print credentials or change a shell you do not keep; run what you need as `fob exec <profile> -- <command>`, or, for a console URL, what `run` says (`fob console <profile>`, which opens the user's browser).
 - `config_invalid` (`path`): the message names the key and why (`chained.prod: duration must be...`). Tell the user; do not edit the config yourself.
 - `integration_not_found` (`integration`, `configured`): use one of the configured names.
+- Several integrations at once (`fob sync`): `failures` has a row for each with its own `code` and values; act on each row. The `code` beside it is the one they share, or `other`.
 - `busy` (`integration`): another command was renewing or changing the sign-in and took too long. Run the command again; no sign-in is needed.
 - `other`: read the message. Some it may be:
   - "would both be the profile" or "two profiles of '...' would both be": two accounts or configured roles would share a profile id. Report it; the user renames one.

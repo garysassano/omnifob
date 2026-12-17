@@ -292,6 +292,76 @@ pub async fn credentials(
     use_cache: bool,
     ttl: Option<jiff::SignedDuration>,
 ) -> Result<Credentials> {
+    let answer = credentials_with_source(config, profile, use_cache, ttl).await?;
+    Ok(answer.credentials)
+}
+
+/// Credentials and whether they came from the cache.
+#[derive(Debug)]
+pub struct Answer {
+    pub credentials: Credentials,
+    pub cached: bool,
+}
+
+impl Answer {
+    fn new(credentials: Credentials) -> Self {
+        Self {
+            credentials,
+            cached: false,
+        }
+    }
+
+    /// Whether a [`renew`] in the background now saves the next command from
+    /// waiting: for cached credentials near their end, unless someone has to
+    /// enter a code. Those that were just fetched are as good as a renewal's.
+    pub fn renewal_is_due(&self, config: &Config, profile: &Profile) -> bool {
+        self.cached
+            && self.credentials.wants_renewal(Timestamp::now())
+            && !asks_for_a_code(config, profile)
+    }
+}
+
+/// Replaces a profile's cached credentials when that is due, for a
+/// background process; returns whether it did. Nothing is fetched when
+/// another command did it meanwhile, or when nothing that counts is cached
+/// any more (the sign-in was replaced, or everything revoked).
+pub async fn renew(config: &Config, profile: &Profile) -> Result<bool> {
+    if matches!(profile.target, Target::Token {} | Target::GitHub { .. })
+        || asks_for_a_code(config, profile)
+    {
+        return Ok(false);
+    }
+    let request = request::resolve(config.integration(&profile.integration)?, profile)?;
+    let key = store::credentials_key(&profile.id);
+    let _lock = fetching(profile).await?;
+    let due = |creds: Credentials| creds.wants_renewal(Timestamp::now());
+    if !request.kept(&key).is_some_and(due) {
+        return Ok(false);
+    }
+    fetch_and_keep(config, profile, &request, &key, None, true).await?;
+    Ok(true)
+}
+
+/// One fetch per profile at a time: parallel commands (credential_process
+/// calls from one tool) then share the result, and ask for one MFA code.
+/// After two minutes this one goes ahead: it fetches its own, and what
+/// either caches is good. The sign-in has a lock of its own.
+async fn fetching(profile: &Profile) -> anyhow::Result<Option<store::Lock>> {
+    store::try_lock(
+        &format!("credentials-{}", profile.id),
+        std::time::Duration::from_secs(120),
+    )
+    .await
+}
+
+/// [`credentials`], saying whether they came from the cache, which decides
+/// whether to [`renew`] them.
+pub async fn credentials_with_source(
+    config: &Config,
+    profile: &Profile,
+    use_cache: bool,
+    ttl: Option<jiff::SignedDuration>,
+) -> Result<Answer> {
     if let Some(ttl) = ttl {
         match profile.target {
             Target::Aws { .. } => return Err(anyhow::anyhow!(
@@ -343,38 +413,53 @@ pub async fn credentials(
     if let (Integration::Token(c), Target::Token {}) =
         (config.integration(&profile.integration)?, &profile.target)
     {
-        return token::credentials(&profile.integration, c);
+        return token::credentials(&profile.integration, c).map(Answer::new);
     }
     if let (Integration::GitHub(c), Target::GitHub { .. }) =
         (config.integration(&profile.integration)?, &profile.target)
     {
-        return github::credentials(&profile.integration, c).await;
+        return github::credentials(&profile.integration, c)
+            .await
+            .map(Answer::new);
     }
 
     let request = request::resolve(config.integration(&profile.integration)?, profile)?;
     let key = store::credentials_key(&profile.id);
-    if use_cache && let Some(cached) = request.cached(&key) {
-        return Ok(cached);
+    let cached = || {
+        let credentials = request.cached(&key).filter(|_| use_cache)?;
+        Some(Answer {
+            credentials,
+            cached: true,
+        })
+    };
+    if let Some(answer) = cached() {
+        return Ok(answer);
     }
 
-    // One fetch per profile at a time: parallel commands (credential_process
-    // calls from one tool) then share the result, and ask for one MFA code.
-    // After two minutes this one goes ahead: it fetches its own, and what
-    // either caches is good. The sign-in has a lock of its own.
-    let _lock = store::try_lock(
-        &format!("credentials-{}", profile.id),
-        std::time::Duration::from_secs(120),
-    )
-    .await?;
-    if use_cache && let Some(cached) = request.cached(&key) {
-        return Ok(cached);
+    let _lock = fetching(profile).await?;
+    if let Some(answer) = cached() {
+        return Ok(answer);
     }
 
+    fetch_and_keep(config, profile, &request, &key, ttl, !use_cache)
+        .await
+        .map(Answer::new)
+}
+
+/// Gets new credentials and replaces the cached ones, unless `ttl` is given.
+async fn fetch_and_keep(
+    config: &Config,
+    profile: &Profile,
+    request: &crate::cache::Request,
+    key: &str,
+    ttl: Option<jiff::SignedDuration>,
+    renew: bool,
+) -> Result<Credentials> {
     let binding = match ttl {
         None => Some(request.bind().await),
         Some(_) => None,
     };
-    let fresh = fetch(config, profile, ttl, !use_cache).await?;
+    let fresh = fetch(config, profile, ttl, renew).await?;
     // Console sign-in credentials and an IAM user's session may come from
     // the stored session, issued earlier; the others were issued now.
     let issued_at = match profile.target {
@@ -393,7 +478,7 @@ pub async fn credentials(
     if let Some(binding) = binding {
         let kept = if cacheable {
             binding
-                .and_then(|b| crate::cache::keep(&key, &b, &fresh))
+                .and_then(|b| crate::cache::keep(key, &b, &fresh))
                 .inspect_err(|e| tracing::warn!("could not cache credentials: {e:#}"))
                 .is_ok()
         } else {
@@ -401,7 +486,7 @@ pub async fn credentials(
         };
         // What was cached before has been replaced all the same, and would
         // otherwise be handed out again by the next call.
-        if !kept && let Err(e) = store::delete(&key) {
+        if !kept && let Err(e) = store::delete(key) {
             tracing::warn!(
                 "could not delete the earlier credentials of {}, which the next command may get: {e:#}",
                 profile.id
@@ -411,15 +496,39 @@ pub async fn credentials(
     Ok(fresh)
 }
 
+/// Whether someone has to enter an MFA code each time new credentials are
+/// requested: a chained or console sign-in's role with `mfa_serial`, and an
+/// IAM user's session and `no_session` roles when the user has `mfa_serial`.
+/// Not the user's other roles: they are assumed with its session, for which
+/// the code was entered, so they are renewed while that lasts.
+fn asks_for_a_code(config: &Config, profile: &Profile) -> bool {
+    match (config.integration(&profile.integration), &profile.target) {
+        (Ok(Integration::AwsSso(c)), Target::AwsChained { label, account_id }) => c
+            .chained_role(label, account_id)
+            .is_some_and(|role| role.mfa_serial.is_some()),
+        (Ok(Integration::AwsIam(c)), Target::AwsIamRole { label, .. }) => {
+            c.mfa_serial.is_some() && c.roles.get(label).is_some_and(|role| role.no_session)
+        }
+        (Ok(Integration::AwsIam(c)), Target::AwsIamSession { .. }) => c.mfa_serial.is_some(),
+        (Ok(Integration::AwsLogin(c)), Target::AwsLoginRole { label, .. }) => c
+            .roles
+            .get(label)
+            .is_some_and(|role| role.mfa_serial.is_some()),
+        _ => false,
+    }
+}
+
 /// The lifetime omnifob asks for when it gets a profile's credentials, for
 /// the profiles whose lifetime it chooses and that take `ttl`: Cloudflare
 /// tokens, chained, cross-partition, IAM users' and console sign-ins' roles,
-/// and IAM user sessions, except those that ask for an MFA code (with MFA,
-/// each new session asks for a code, and an agent's capped request, which is
-/// not cached, would ask every time: IAM user sessions, `no_session` roles
-/// of a user with `mfa_serial`, and chained and console sign-ins' roles with
-/// `mfa_serial`), Google service accounts, and programs given a `ttl`. `None` for the others, whose provider sets it.
+/// and IAM user sessions, Google service accounts, and programs given a
+/// `ttl`. `None` for the others, whose provider sets it, and for those that
+/// ask for an MFA code: an agent's capped request is not cached, so it would
+/// ask every time.
 pub fn chosen_lifetime(config: &Config, profile: &Profile) -> Option<jiff::SignedDuration> {
+    if asks_for_a_code(config, profile) {
+        return None;
+    }
     use jiff::SignedDuration;
     let hour = SignedDuration::from_hours(1);
     match (
@@ -434,9 +543,6 @@ pub fn chosen_lifetime(config: &Config, profile: &Profile) -> Option<jiff::Signe
         ),
         (Integration::AwsSso(c), Target::AwsChained { label, account_id }) => {
             let role = c.chained_role(label, account_id)?;
-            if role.mfa_serial.is_some() {
-                return None;
-            }
             Some(role.duration.unwrap_or(hour))
         }
         (Integration::AwsSso(c), Target::AwsCrossPartition { label, .. }) => {
@@ -444,14 +550,9 @@ pub fn chosen_lifetime(config: &Config, profile: &Profile) -> Option<jiff::Signe
         }
         (Integration::AwsIam(c), Target::AwsIamRole { label, .. }) => {
             let role = c.roles.get(label)?;
-            // Assumed with the access key, each session asks for the user's
-            // MFA code.
-            if role.no_session && c.mfa_serial.is_some() {
-                return None;
-            }
             Some(role.duration.unwrap_or(hour))
         }
-        (Integration::AwsIam(c), Target::AwsIamSession { .. }) if c.mfa_serial.is_none() => {
+        (Integration::AwsIam(c), Target::AwsIamSession { .. }) => {
             Some(c.session_duration.unwrap_or(SignedDuration::from_hours(8)))
         }
         (Integration::Gcp(c), Target::GcpServiceAccount { label, .. }) => {
@@ -459,9 +560,6 @@ pub fn chosen_lifetime(config: &Config, profile: &Profile) -> Option<jiff::Signe
         }
         (Integration::AwsLogin(c), Target::AwsLoginRole { label, .. }) => {
             let role = c.roles.get(label)?;
-            if role.mfa_serial.is_some() {
-                return None;
-            }
             Some(role.duration.unwrap_or(hour))
         }
         (Integration::Command(c), Target::Command { .. }) => c.ttl,
@@ -1582,6 +1680,8 @@ mod tests {
         // Each capped request would ask for a code, which nobody can give
         // an agent.
         assert_eq!(chosen_lifetime(&config, &chained("mfa")), None);
+        assert!(asks_for_a_code(&config, &chained("mfa")));
+        assert!(!asks_for_a_code(&config, &chained("plain")));
         assert_eq!(capped_ttl(&config, &chained("mfa"), None, max), None);
 
         let config = Config::parse(
@@ -1612,6 +1712,20 @@ mod tests {
         assert_eq!(chosen_lifetime(&config, &role("u", "key")), None);
         assert!(chosen_lifetime(&config, &role("c", "plain")).is_some());
         assert_eq!(chosen_lifetime(&config, &role("c", "mfa")), None);
+        let session = Profile::new(
+            "u",
+            "x",
+            "s",
+            Target::AwsIamSession {
+                account_id: "1".into(),
+            },
+        );
+        assert_eq!(chosen_lifetime(&config, &session), None);
+        for asks in [role("u", "key"), role("c", "mfa"), session] {
+            assert!(asks_for_a_code(&config, &asks), "{}", asks.id);
+        }
+        assert!(!asks_for_a_code(&config, &role("u", "session")));
+        assert!(!asks_for_a_code(&config, &role("c", "plain")));
     }
 
     #[test]

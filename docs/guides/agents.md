@@ -96,6 +96,31 @@ fob-error: {"code":"login_required","integration":"acme","message":"getting cred
 
 `fob check --json` (`{ "results": [...], "warnings": [...] }`) gives a failed check's `code` too, and `--json` outputs on `status`, `list`, `sync`, `check` and `discover aws` include a `warnings` array (`message`, plus `integration` and `run` where one applies). On stderr, warnings print as `fob: warning: <message>` unless `OMNIFOB_LOG` is set for debugging. Outside `fob exec` (which keeps exit status `125` per `env`'s convention), commands exit with status `3` when sign-in is required (`login_required`) and `1` on other failures, so scripts can detect expired sign-ins without parsing stderr. Codes keep their meaning across releases; new ones may be added.
 
+`fob sync --json` prints one object whether all, some or none of the integrations synced:
+
+```json
+{
+  "integrations": [{ "name": "acme", "profiles": 12 }],
+  "dropped": [],
+  "failures": [
+    {
+      "integration": "cf",
+      "stage": "discover",
+      "code": "login_required",
+      "message": "not signed in to 'cf'; run `fob login cf`",
+      "run": "fob login cf"
+    }
+  ],
+  "warnings": []
+}
+```
+
+- `integrations` has those whose profiles were saved, also when nothing about them changed. `dropped` names those a full sync removed because the config no longer has them.
+- `failures` has a row per integration that was not updated, with its code and values. Its `stage` is `discover` when the provider did not answer with its profiles, and `save` when they were found but not saved. The profiles of an earlier sync stay in use.
+- The exit status is `0` when every integration synced, `3` when all that failed need a sign-in, and `1` otherwise, as for `fob check`.
+- When several fail, the `fob-error` line has their common code, or `other` when they differ, the values they share, and the same rows as `failures`.
+- When the command cannot start (a config that does not load, an unknown integration), it prints no object, only the error.
+
 ## Audit log
 
 ```toml

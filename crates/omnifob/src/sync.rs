@@ -26,8 +26,124 @@ fn active_config_file() -> anyhow::Result<PathBuf> {
     Ok(file.canonicalize().unwrap_or(file))
 }
 
-/// The integrations that did not sync, and why.
-type Failures = Vec<(String, anyhow::Error)>;
+/// An integration that did not sync, and why.
+struct Failure {
+    integration: String,
+    /// Whether its profiles were found but could not be saved.
+    found: bool,
+    error: anyhow::Error,
+}
+
+impl Failure {
+    fn to_json(&self) -> serde_json::Value {
+        let mut row = crate::error_json(&self.error);
+        row["integration"] = self.integration.as_str().into();
+        row["stage"] = if self.found { "save" } else { "discover" }.into();
+        row
+    }
+}
+
+/// What a sync did.
+#[derive(Default)]
+struct Report {
+    /// The integrations whose profiles were saved, and how many each has.
+    synced: Vec<(String, usize)>,
+    /// The integrations dropped, as the config no longer has them.
+    dropped: Vec<String>,
+    failures: Vec<Failure>,
+    /// Why the last write of the profiles failed. The integrations it would
+    /// have saved are among the failures.
+    unsaved: Option<anyhow::Error>,
+}
+
+impl Report {
+    fn fails(&mut self, integration: &str, error: impl Into<anyhow::Error>) {
+        self.failures.push(Failure {
+            integration: integration.to_string(),
+            found: false,
+            error: error.into(),
+        });
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        let synced = self.synced.iter();
+        let synced =
+            synced.map(|(name, count)| serde_json::json!({ "name": name, "profiles": count }));
+        serde_json::json!({
+            "integrations": synced.collect::<Vec<_>>(),
+            "dropped": self.dropped,
+            "failures": self.failures.iter().map(Failure::to_json).collect::<Vec<_>>(),
+            "warnings": crate::logging::warnings_json(),
+        })
+    }
+
+    /// The command's result. Every failure but the one returned is printed,
+    /// last, so none of them scrolls away.
+    fn result(mut self) -> anyhow::Result<()> {
+        let total = self.synced.len() + self.failures.len();
+        if let Some(unsaved) = self.unsaved {
+            // Said once, not for each integration.
+            print_failures(self.failures.iter().filter(|f| !f.found));
+            return Err(unsaved.context("saving the synced profiles"));
+        }
+        // The person left a sign-in, which ends the command as `Ctrl+C` does.
+        if let Some(left) = self
+            .failures
+            .iter()
+            .position(|f| f.error.is::<ui::Cancelled>())
+        {
+            let left = self.failures.remove(left);
+            print_failures(self.failures.iter());
+            return Err(left.error);
+        }
+        match self.failures.len() {
+            0 => Ok(()),
+            1 => {
+                // As context, so a needed login or a locked vault keeps its
+                // code.
+                let failure = self.failures.remove(0);
+                Err(failure
+                    .error
+                    .context(format!("syncing '{}'", failure.integration)))
+            }
+            _ => {
+                print_failures(self.failures.iter());
+                Err(aggregate(&self.failures, total))
+            }
+        }
+    }
+}
+
+fn print_failures<'a>(failures: impl Iterator<Item = &'a Failure>) {
+    for failure in failures {
+        eprintln!(
+            "fob: syncing '{}': {:#}",
+            failure.integration, failure.error
+        );
+    }
+}
+
+/// Several failures as one: with their code when they share it, as when
+/// every sign-in has ended or the one vault is locked, and the values they
+/// agree on. `failures` has each with its own.
+fn aggregate(failures: &[Failure], total: usize) -> anyhow::Error {
+    let mut codes = failures.iter().map(|f| crate::classify(&f.error));
+    let (mut code, mut common) = codes.next().unwrap_or((Code::Other, Default::default()));
+    for (other, details) in codes {
+        if other != code {
+            (code, common) = (Code::Other, Default::default());
+            break;
+        }
+        common.retain(|key, value| details.get(key) == Some(value));
+    }
+    let message = format!("{} of {total} integrations did not sync", failures.len());
+    let rows: Vec<_> = failures.iter().map(Failure::to_json).collect();
+    let mut error = Coded::new(code, message).with("failures", rows);
+    for (key, value) in common {
+        error = error.with(&key, value);
+    }
+    error.into()
+}
 
 impl App {
     pub(crate) async fn sync(
@@ -75,13 +191,14 @@ impl App {
             discover_all.await
         };
         let mut found: Vec<(String, Vec<Profile>)> = Vec::new();
-        let mut failures: Failures = Vec::new();
+        let mut report = Report::default();
+        let mut left = false;
         for ((name, integration), result) in integrations.iter().zip(discovered) {
             let result = match result {
                 Err(Error::NeedsLogin {
                     integration: login,
                     reason,
-                }) if interactive() => match self.sign_in_again(&login, &reason).await {
+                }) if interactive() && !left => match self.sign_in_again(&login, &reason).await {
                     Ok(()) => {
                         let discover = providers::discover(name, integration);
                         if !json {
@@ -95,13 +212,17 @@ impl App {
                             discover.await.map_err(anyhow::Error::from)
                         }
                     }
-                    Err(e) => Err(e),
+                    Err(e) => {
+                        // Whoever leaves one sign-in is not asked for the next.
+                        left = e.is::<ui::Cancelled>();
+                        Err(e)
+                    }
                 },
                 other => other.map_err(anyhow::Error::from),
             };
             match result {
                 Ok(profiles) => found.push((name.clone(), profiles)),
-                Err(e) => failures.push((name.clone(), e)),
+                Err(e) => report.fails(name, e),
             }
         }
         if names.is_empty() {
@@ -110,44 +231,15 @@ impl App {
                 self.gone()?.join(", ")
             );
         }
-        let (synced, outrun) = self.publish(found, everything).await?;
-        failures.extend(outrun);
-        let mut synced_summary: Vec<serde_json::Value> = Vec::new();
-        for (name, count) in &synced {
-            if !json {
+        self.publish(found, everything, &mut report).await?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&report.to_json())?);
+        } else {
+            for (name, count) in &report.synced {
                 crate::login_ui::print_synced(name, *count);
             }
-            synced_summary.push(serde_json::json!({ "name": name, "profiles": count }));
         }
-        // The integrations that synced are saved; the others keep their old
-        // profiles and are reported last, so none of them scrolls away.
-        if failures.len() == 1 {
-            // As context, so a needed login or a locked vault keeps its code.
-            let (name, e) = failures.remove(0);
-            return Err(e.context(format!("syncing '{name}'")));
-        }
-        match failures.as_slice() {
-            [] => {
-                if json {
-                    let value = serde_json::json!({
-                        "integrations": synced_summary,
-                        "warnings": crate::logging::warnings_json(),
-                    });
-                    println!("{}", serde_json::to_string_pretty(&value)?);
-                }
-                Ok(())
-            }
-            _ => {
-                for (name, e) in &failures {
-                    eprintln!("fob: syncing '{name}': {e:#}");
-                }
-                bail!(
-                    "{} of {} integrations did not sync",
-                    failures.len(),
-                    integrations.len()
-                )
-            }
-        }
+        report.result()
     }
 
     /// The synced integrations a full sync drops, as the config no longer
@@ -164,24 +256,24 @@ impl App {
     /// Writes what the discoveries that began with `self.stored` found, and
     /// with `prune` drops the integrations removed from the config. One that
     /// another command synced meanwhile is discovered again, as there is no
-    /// telling whose result is the newer. Returns the profile count of those
-    /// written and the errors of the others.
+    /// telling whose result is the newer. What was written and what was not
+    /// goes into `report`.
     async fn publish(
         &mut self,
         mut found: Vec<(String, Vec<Profile>)>,
         prune: bool,
-    ) -> anyhow::Result<(Vec<(String, usize)>, Failures)> {
+        report: &mut Report,
+    ) -> anyhow::Result<()> {
         let file = profiles_file()?;
         let config_file = active_config_file()?;
-        let mut synced = Vec::new();
-        let mut failures = Vec::new();
         for attempt in 1.. {
             let (config, since) = (&self.config, &self.stored);
+            let names: Vec<String> = found.iter().map(|(name, _)| name.clone()).collect();
             let update = ProfileCache::update(&file, |cache| {
                 if prune {
                     cache.prune(config, &config_file);
                 }
-                let mut outrun = Vec::new();
+                let (mut synced, mut outrun) = (Vec::new(), Vec::new());
                 for (name, profiles) in found {
                     let count = profiles.len();
                     let found =
@@ -192,32 +284,54 @@ impl App {
                         outrun.push(name);
                     }
                 }
-                outrun
-            })?;
+                (synced, outrun)
+            });
+            let update = match update {
+                Ok(update) => update,
+                Err(e) => {
+                    let unsaved = names.into_iter().map(|integration| Failure {
+                        integration,
+                        found: true,
+                        error: anyhow::anyhow!("{e:#}"),
+                    });
+                    report.failures.extend(unsaved);
+                    report.unsaved = Some(e);
+                    break;
+                }
+            };
             // Profiles that went away leave no cached credentials behind.
             providers::forget_removed_credentials(update.before.all(), update.after.all());
+            let before = update.before.integrations.into_keys();
+            let dropped = before.filter(|name| !update.after.integrations.contains_key(name));
+            report.dropped.extend(dropped);
             self.reload(update.after);
+            let (synced, outrun) = update.value;
+            report.synced.extend(synced);
             found = Vec::new();
-            for name in update.value {
+            for name in outrun {
                 if attempt == PUBLISH_ATTEMPTS {
                     let busy = Coded::new(
                         Code::Busy,
                         "other commands keep syncing it at the same time; try again",
                     )
                     .with("integration", name.as_str());
-                    failures.push((name, busy.into()));
+                    report.failures.push(Failure {
+                        integration: name,
+                        found: true,
+                        error: busy.into(),
+                    });
                     continue;
                 }
                 match providers::discover(&name, self.config.integration(&name)?).await {
                     Ok(profiles) => found.push((name, profiles)),
-                    Err(e) => failures.push((name, e.into())),
+                    Err(e) => report.fails(&name, e),
                 }
             }
             if found.is_empty() {
                 break;
             }
         }
-        Ok((synced, failures))
+        Ok(())
     }
 
     /// Evaluates the configured rules offline against cached discovery results
@@ -1152,5 +1266,47 @@ mod tests {
             ["111111111111  admin", "              read"]
         );
         assert!(aligned(Vec::new()).is_empty());
+    }
+
+    fn failures(errors: Vec<(&str, anyhow::Error)>) -> Report {
+        let mut report = Report::default();
+        for (name, error) in errors {
+            report.fails(name, error);
+        }
+        report
+    }
+
+    #[test]
+    fn several_failures_keep_the_code_and_values_they_share() {
+        let login = |name: &str| (Error::needs_login(name, "ended")).into();
+        let locked = || {
+            Coded::new(Code::VaultLocked, "locked")
+                .with("vault", "/v")
+                .into()
+        };
+        let classified = |errors| crate::classify(&failures(errors).result().unwrap_err());
+
+        let (code, details) = classified(vec![("a", login("a")), ("b", login("b"))]);
+        assert_eq!(code, Code::LoginRequired);
+        assert!(!details.contains_key("integration") && !details.contains_key("run"));
+        assert_eq!(details["failures"][1]["integration"], "b");
+        assert_eq!(details["failures"][1]["run"], "fob login b");
+        assert_eq!(details["failures"][1]["stage"], "discover");
+
+        let (code, details) = classified(vec![("a", locked()), ("b", locked())]);
+        assert_eq!(code, Code::VaultLocked);
+        assert_eq!(details["vault"], "/v");
+
+        let (code, details) = classified(vec![("a", locked()), ("b", login("b"))]);
+        assert_eq!(code, Code::Other);
+        assert!(!details.contains_key("vault"));
+        assert_eq!(details["failures"][0]["code"], "vault_locked");
+    }
+
+    #[test]
+    fn leaving_a_sign_in_ends_the_sync_as_cancelled() {
+        let login = || Error::needs_login("a", "ended").into();
+        let report = failures(vec![("a", login()), ("b", ui::Cancelled.into())]);
+        assert!(report.result().unwrap_err().is::<ui::Cancelled>());
     }
 }

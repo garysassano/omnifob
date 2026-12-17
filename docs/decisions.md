@@ -906,3 +906,23 @@ A key's file name spells it with `%XX` for capitals, so that APFS and NTFS keep 
 - Profiles and usage history follow the rename, and a failure there is a warning, as a sync finds the profiles again.
 - **Every edit of the config** (`add`, `rename`, templates, the GitHub client ID, `import` and `discover --write`) and of the AWS config goes through one editor: it holds a lock from reading to writing, checks that the file is still what it read, and refuses a result that does not parse. An editor saving in the instant between that check and the replacement can still lose, which no portable file operation prevents.
 - **omnifob's block in the AWS config** is replaced only when both markers are there once, in order, each on a line of its own. A missing begin marker used to add a second block.
+
+## 2026-12-17: A renewal starts from the cache hit, and checks again before it fetches
+
+Every command that got credentials near their end started a renewal in the background, also when it had just fetched them. Credentials that last five minutes or less are always near their end, so each use ran the provider or the program twice. The renewal itself then fetched whatever was cached by then.
+
+- `providers::credentials_with_source` says whether the credentials **came from the cache**, and only those start a renewal. An agent's shortened copy no longer decides it either: the cached original does.
+- The background process takes the lock on the profile's fetch and **looks again**: it fetches only if what is cached still counts and is still due. One that waited for another does nothing, and `fob revoke --all` in between no longer ends with a newly minted token.
+- The threshold stays a quarter of the lifetime before the five-minute margin, capped at **half of the time the credentials can be handed out**. Six-minute credentials were due from the start.
+- The five-minute margin stays. Reusing credentials closer to their end would hand out ones that expire during a command, and no provider was measured to need less.
+- Which profiles ask for an MFA code each time is now decided in one place, for renewals and for an agent's capped lifetime.
+
+## 2026-12-17: A sync reports each integration, also when some fail
+
+`fob sync --json` printed its object only when every integration synced. With one failure the object was missing although the others had been saved, and with several the error had no code, so a program could not tell three ended sign-ins from a full disk.
+
+- The object is **always printed** once a sync ran, with a row per failure: its code, its values, and whether finding or saving the profiles failed. The existing keys keep their meaning.
+- **Several failures with one code keep it**, with the values they share, so one locked vault reads as `vault_locked` and not as many errors. Different codes become `other`. The exit status follows from that and matches `fob check`.
+- `saved: true` was considered and left out: `integrations` lists only what was saved, and two statements of one fact can disagree.
+- Leaving a sign-in (Esc) no longer brings up the next one. What was found is saved, and the command ends as cancelled.
+- **Warnings** are what the person may have to act on although the command went on, and all of them go through one path, so they read alike and are in every `--json` output, whatever `OMNIFOB_LOG` shows. Progress, notes on what was done and prompts stay plain lines on stderr.
