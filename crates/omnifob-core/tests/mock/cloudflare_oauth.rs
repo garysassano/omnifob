@@ -208,6 +208,8 @@ async fn a_passing_failure_keeps_the_sign_in() {
     Mock::given(method("POST"))
         .and(path("/oauth2/token"))
         .respond_with(ResponseTemplate::new(503).set_body_string("upstream unavailable"))
+        // Once per renewal: the refresh token may be spent already.
+        .expect(2)
         .mount(&server)
         .await;
     // Expiring but still valid: handed out, renewal tried next time.
@@ -224,6 +226,7 @@ async fn a_passing_failure_keeps_the_sign_in() {
     assert!(matches!(err, Error::Other(_)), "{err}");
     assert!(format!("{err:#}").contains("503"), "{err:#}");
     assert_eq!(stored().unwrap()["refresh_token"], "refresh-1", "kept");
+    server.verify().await;
 }
 
 #[tokio::test]

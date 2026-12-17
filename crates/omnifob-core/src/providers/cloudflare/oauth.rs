@@ -13,6 +13,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::config::CloudflareConfig;
+use crate::http::Retry;
 use crate::oauth::{Loopback, Pkce};
 use crate::providers::sign_in;
 use crate::{Error, Result, store};
@@ -290,7 +291,8 @@ async fn exchange(form: &[(&str, &str)]) -> std::result::Result<TokenResponse, E
     let http = crate::http::client();
     let endpoint = format!("{}/oauth2/token", dash());
     let encoded = body.query().unwrap_or_default().to_string();
-    let response = crate::http::send_with_retry(false, || {
+    // A code works once, and so does a refresh token, which is replaced.
+    let response = crate::http::send_with_retry(Retry::Once, || {
         http.post(&endpoint)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .header("Accept", "application/json")

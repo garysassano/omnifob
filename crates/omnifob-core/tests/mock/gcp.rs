@@ -904,3 +904,44 @@ async fn a_renewal_needs_the_sign_in_to_itself() {
     let call = gcp::user_credentials("held", &config, "proj-a");
     guard.refused_while_held("held", &server, call).await;
 }
+
+/// A code works once, so a lost answer is not asked for again; a refresh
+/// token can be used again, so a renewal recovers.
+#[tokio::test]
+async fn a_code_is_exchanged_once_and_a_renewal_is_repeated() {
+    let (_guard, server) = setup().await;
+    let config = gcp_config("");
+    let busy = async |grant: &str| {
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .and(body_string_contains(format!("grant_type={grant}")))
+            .respond_with(ResponseTemplate::new(503).set_body_string("busy"))
+            .up_to_n_times(1)
+            .expect(1)
+            .with_priority(1)
+            .mount(&server)
+            .await;
+    };
+    busy("authorization_code").await;
+    mock_code_exchange(&server).await;
+    let login = || gcp::login("g", &config, false, |_| {}, || Ok("code".to_string()));
+    let err = login().await.unwrap_err();
+    assert!(format!("{err:#}").contains("503"), "{err:#}");
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+
+    login().await.unwrap();
+    busy("refresh_token").await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "user-access-2",
+            "expires_in": 3599,
+            "id_token": id_token_until(4_000_000_000),
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    gcp::id_token("g", &config).await.unwrap();
+    server.verify().await;
+}

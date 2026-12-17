@@ -27,6 +27,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{GcpConfig, GcpServiceAccount};
+use crate::http::Retry;
 use crate::oauth::{Loopback, Pkce};
 use crate::providers::sign_in;
 use crate::{Credentials, Error, Profile, Result, Target, store};
@@ -281,7 +282,12 @@ fn id_token_email(id_token: &str) -> Option<String> {
 async fn exchange(form: &[(&str, &str)]) -> std::result::Result<TokenResponse, ExchangeError> {
     let http = crate::http::client();
     let endpoint = url(Endpoint::Token);
-    let response = crate::http::send_with_retry(false, || http.post(&endpoint).form(form))
+    // Google's refresh tokens do not change with use, while a code works once.
+    let retry = match form.contains(&("grant_type", "refresh_token")) {
+        true => Retry::Repeatable,
+        false => Retry::Once,
+    };
+    let response = crate::http::send_with_retry(retry, || http.post(&endpoint).form(form))
         .await
         .map_err(|e| ExchangeError::Other(e.into()))?;
     let status = response.status();
@@ -299,12 +305,12 @@ async fn exchange(form: &[(&str, &str)]) -> std::result::Result<TokenResponse, E
             error_description: Option<String>,
         }
         return Err(match serde_json::from_str::<Body>(&text) {
-            Ok(b) => ExchangeError::Refused(OauthError {
+            Ok(b) if status.is_client_error() => ExchangeError::Refused(OauthError {
                 error: b.error,
                 subtype: b.error_subtype,
                 description: b.error_description.unwrap_or_default(),
             }),
-            Err(_) => ExchangeError::Other(anyhow!(
+            _ => ExchangeError::Other(anyhow!(
                 "token endpoint answered {status}: {}",
                 crate::redact::provider_error(&text)
             )),
@@ -595,7 +601,7 @@ async fn list_projects_with(
     let mut page_token: Option<String> = None;
     loop {
         let endpoint = url(Endpoint::Projects);
-        let response = crate::http::send_with_retry(true, || {
+        let response = crate::http::send_with_retry(Retry::Repeatable, || {
             let mut request = http
                 .get(&endpoint)
                 .bearer_auth(token)
@@ -867,7 +873,7 @@ async fn impersonate(
         url(Endpoint::GenerateAccessToken),
         sa.email
     );
-    let response = crate::http::send_with_retry(false, || {
+    let response = crate::http::send_with_retry(Retry::Repeatable, || {
         let mut call = http.post(&endpoint).bearer_auth(token).json(&request);
         if let Some(qp) = quota_project {
             call = call.header("x-goog-user-project", qp);

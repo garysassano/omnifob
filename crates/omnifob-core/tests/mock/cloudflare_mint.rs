@@ -6,7 +6,7 @@ use crate::support::Scratch;
 use jiff::Timestamp;
 use omnifob_core::config::{CloudflareConfig, Config, Integration};
 use omnifob_core::providers::cloudflare::{
-    self, Catalog, Client, Groups, mint, revoke_minted, start_session,
+    self, Catalog, Client, Groups, MintedToken, Owner, mint, start_session,
 };
 use omnifob_core::{Endpoints, paths, providers, store};
 use serde_json::{Value, json};
@@ -97,7 +97,7 @@ fn posted_body(server_requests: &[Request], path_: &str) -> Value {
 }
 
 #[tokio::test]
-async fn user_token_is_scoped_named_and_old_tokens_are_pruned() {
+async fn user_token_is_scoped_and_named() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
         .and(path("/user/tokens/permission_groups"))
@@ -123,69 +123,17 @@ async fn user_token_is_scoped_named_and_old_tokens_are_pruned() {
         .expect(1)
         .mount(&server)
         .await;
-    Mock::given(method("GET"))
-        .and(path("/user/tokens"))
-        .and(query_param("page", "1"))
-        .respond_with(ok(json!([
-            { "id": "tracked-expired", "name": "omnifob t", "status": "expired" },
-            { "id": "tracked-past-expiry", "name": "omnifob t", "status": "active", "expires_on": "2026-10-06T11:00:00Z" },
-            { "id": "tracked-fresh", "name": "omnifob t", "status": "active", "expires_on": "2026-10-06T13:00:00Z" },
-            { "id": "theirs", "name": "terraform", "status": "expired" },
-            { "id": "untracked-prefix", "name": "omnifob:cf/a/t@2026-10-01T00:00:00Z", "status": "expired" },
-            { "id": "bootstrap", "name": "omnifob bootstrap", "status": "expired" }
-        ])))
-        .mount(&server)
-        .await;
-    for id in ["tracked-expired", "tracked-past-expiry"] {
-        Mock::given(method("DELETE"))
-            .and(path(format!("/user/tokens/{id}")))
-            .respond_with(ok(json!({ "id": id })))
-            .expect(1)
-            .mount(&server)
-            .await;
-    }
-    // Never touched: a live tracked token, someone else's token, and
-    // untracked omnifob-looking names (such as a bootstrap token).
-    for id in ["tracked-fresh", "theirs", "untracked-prefix", "bootstrap"] {
-        Mock::given(method("DELETE"))
-            .and(path(format!("/user/tokens/{id}")))
-            .respond_with(ok(json!({})))
-            .expect(0)
-            .mount(&server)
-            .await;
-    }
-
     let client = Client::new(server.uri(), "bootstrap");
     let config = config(
         "user",
         r#""Workers Scripts Edit", "DNS Write", "Zone Read", "User Details Read""#,
     );
     let mut catalog = Catalog::default();
-    catalog.minted.insert(
-        "cf/a/t".into(),
-        vec![
-            "tracked-expired".into(),
-            "tracked-past-expiry".into(),
-            "tracked-fresh".into(),
-        ],
-    );
-    let creds = mint(
-        &client,
-        &config,
-        "cf/a/t",
-        ACCOUNT,
-        "t",
-        now(),
-        &mut catalog,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        catalog.minted["cf/a/t"],
-        ["tracked-fresh", "new"],
-        "the live and new tokens are tracked, the deleted ones forgotten"
-    );
-
+    let creds = mint(&client, &config, ACCOUNT, "t", now(), &mut catalog)
+        .await
+        .unwrap()
+        .credentials()
+        .unwrap();
     assert_eq!(creds.env["CLOUDFLARE_API_TOKEN"], "minted-secret");
     assert_eq!(
         creds.token_id.as_deref(),
@@ -269,7 +217,7 @@ async fn account_tokens_use_account_endpoints() {
     Mock::given(method("POST"))
         .and(path(base.clone()))
         .and(header("user-agent", user_agent))
-        .respond_with(ok(json!({ "value": "acct-secret" })))
+        .respond_with(ok(json!({ "id": "new", "value": "acct-secret" })))
         .expect(1)
         .mount(&server)
         .await;
@@ -283,13 +231,14 @@ async fn account_tokens_use_account_endpoints() {
     let creds = mint(
         &client,
         &config("account", r#""Zone Read""#),
-        "cf/a/t",
         ACCOUNT,
         "t",
         now(),
         &mut Catalog::default(),
     )
     .await
+    .unwrap()
+    .credentials()
     .unwrap();
     assert_eq!(creds.env["CLOUDFLARE_API_TOKEN"], "acct-secret");
 }
@@ -317,7 +266,7 @@ async fn tokens_minted_for_an_agent_are_unmarked_by_default_and_marked_when_opte
         let mock = Mock::given(method("POST"))
             .and(path(base.clone()))
             .and(body_partial_json(json!({ "name": "omnifob t" })))
-            .respond_with(ok(json!({ "value": "acct-secret" })))
+            .respond_with(ok(json!({ "id": "new", "value": "acct-secret" })))
             .expect(1)
             .mount_as_scoped(&server)
             .await;
@@ -325,7 +274,6 @@ async fn tokens_minted_for_an_agent_are_unmarked_by_default_and_marked_when_opte
         mint(
             &client,
             &config("account", r#""Zone Read""#),
-            "cf/a/t",
             ACCOUNT,
             "t",
             now(),
@@ -346,7 +294,7 @@ async fn tokens_minted_for_an_agent_are_unmarked_by_default_and_marked_when_opte
     Mock::given(method("POST"))
         .and(path(base.clone()))
         .and(body_partial_json(json!({ "name": "omnifob-agent t" })))
-        .respond_with(ok(json!({ "value": "acct-secret" })))
+        .respond_with(ok(json!({ "id": "new", "value": "acct-secret" })))
         .expect(1)
         .mount(&server)
         .await;
@@ -354,7 +302,6 @@ async fn tokens_minted_for_an_agent_are_unmarked_by_default_and_marked_when_opte
     mint(
         &client,
         &config("account", r#""Zone Read""#),
-        "cf/a/t",
         ACCOUNT,
         "t",
         now(),
@@ -396,7 +343,6 @@ async fn account_tokens_leave_out_user_permissions() {
             r#""Workers Scripts Write""#,
             r#""User Details Read", "Browser Run Write""#,
         ),
-        "p",
         ACCOUNT,
         "t",
         now(),
@@ -439,7 +385,6 @@ async fn unknown_permissions_fail_before_minting() {
     let err = mint(
         &client,
         &config("user", r#""Workers Script Write""#),
-        "p",
         ACCOUNT,
         "t",
         now(),
@@ -469,7 +414,6 @@ async fn api_errors_are_reported_with_their_message() {
     let err = mint(
         &client,
         &config("user", r#""Zone Read""#),
-        "p",
         ACCOUNT,
         "t",
         now(),
@@ -491,7 +435,6 @@ async fn unknown_template_is_an_error() {
     let err = mint(
         &client,
         &config("user", r#""Zone Read""#),
-        "p",
         ACCOUNT,
         "nope",
         now(),
@@ -517,7 +460,7 @@ async fn waits_until_d1_accepts_a_new_token() {
         .await;
     Mock::given(method("POST"))
         .and(path("/user/tokens"))
-        .respond_with(ok(json!({ "value": "fresh" })))
+        .respond_with(ok(json!({ "id": "new", "value": "fresh" })))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -548,14 +491,15 @@ async fn waits_until_d1_accepts_a_new_token() {
     mint(
         &client,
         &config("user", r#""D1 Write""#),
-        "p",
         ACCOUNT,
         "t",
         now(),
         &mut Catalog::default(),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .accepted(&client)
+    .await;
 
     let requests = server.received_requests().await.unwrap();
     let d1_auth: Vec<_> = requests
@@ -595,7 +539,7 @@ async fn a_current_catalog_saves_the_lookups() {
         .await;
     Mock::given(method("POST"))
         .and(path("/user/tokens"))
-        .respond_with(ok(json!({ "value": "minted" })))
+        .respond_with(ok(json!({ "id": "new", "value": "minted" })))
         .expect(2)
         .mount(&server)
         .await;
@@ -609,7 +553,7 @@ async fn a_current_catalog_saves_the_lookups() {
     let config = config("user", r#""Zone Read", "User Details Read""#);
     let mut catalog = Catalog::default();
     for _ in 0..2 {
-        mint(&client, &config, "p", ACCOUNT, "t", now(), &mut catalog)
+        mint(&client, &config, ACCOUNT, "t", now(), &mut catalog)
             .await
             .unwrap();
     }
@@ -628,7 +572,7 @@ async fn a_catalog_missing_a_permission_is_refreshed() {
         .await;
     Mock::given(method("POST"))
         .and(path("/user/tokens"))
-        .respond_with(ok(json!({ "value": "minted" })))
+        .respond_with(ok(json!({ "id": "new", "value": "minted" })))
         .mount(&server)
         .await;
     Mock::given(method("GET"))
@@ -657,7 +601,6 @@ async fn a_catalog_missing_a_permission_is_refreshed() {
     mint(
         &client,
         &config("user", r#""DNS Write""#),
-        "p",
         ACCOUNT,
         "t",
         now(),
@@ -668,49 +611,214 @@ async fn a_catalog_missing_a_permission_is_refreshed() {
     assert_eq!(catalog.permission_groups["user"].fetched_at, now());
 }
 
-#[tokio::test]
-async fn revoke_deletes_only_this_profiles_tokens() {
-    let server = MockServer::start().await;
-    Mock::given(method("GET"))
-        .and(path("/user/tokens"))
-        .respond_with(ok(json!([
-            { "id": "n1", "name": "omnifob workers", "status": "active" },
-            { "id": "n2", "name": "omnifob workers", "status": "active" },
-            { "id": "n3", "name": "omnifob workers", "status": "active" },
-            { "id": "u1", "name": "omnifob:cf/acct/workers@2026-10-06T12:00:00Z", "status": "active" },
-            { "id": "d1", "name": "terraform", "status": "active" }
-        ])))
-        .mount(&server)
-        .await;
-    // n1 and n3 are tracked for this profile; n2 has the same name but belongs
-    // to another profile; u1 and d1 are untracked.
-    for (id, times) in [("n1", 1), ("n2", 0), ("n3", 1), ("u1", 0), ("d1", 0)] {
-        Mock::given(method("DELETE"))
-            .and(path(format!("/user/tokens/{id}")))
-            .respond_with(ok(json!({ "id": id })))
-            .expect(times)
-            .mount(&server)
+/// Where `credentials` mints: `acct`, with the template `t`.
+impl SignedIn {
+    fn minting(&self) -> CloudflareConfig {
+        let mut config = self.config().clone();
+        config.templates.insert(
+            "t".into(),
+            omnifob_core::config::CloudflareTemplate {
+                permissions: vec!["Workers Scripts Write".into()],
+                ..Default::default()
+            },
+        );
+        config
+    }
+
+    /// Answers the creation of a token in `acct` with `created`.
+    async fn creates(&self, created: ResponseTemplate) {
+        Mock::given(method("GET"))
+            .and(path("/accounts/acct/tokens/permission_groups"))
+            .respond_with(ok(account_permission_groups()))
+            .mount(&self.server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/accounts/acct/tokens"))
+            .respond_with(created)
+            .expect(1)
+            .mount(&self.server)
             .await;
     }
-    let mut catalog = Catalog::default();
-    catalog
-        .minted
-        .insert("cf/acct/workers".into(), vec!["n1".into(), "n3".into()]);
-    catalog
-        .minted
-        .insert("cf/other/workers".into(), vec!["n2".into()]);
-    let client = Client::new(server.uri(), "bootstrap");
-    let n = revoke_minted(
-        &client,
-        "/user/tokens",
-        Some("cf/acct/workers"),
-        &mut catalog,
-    )
-    .await
-    .unwrap();
+
+    async fn credentials(&self, name: &str) -> anyhow::Result<omnifob_core::Credentials> {
+        let config = self.minting();
+        Ok(cloudflare::credentials(name, &config, "cf/acct/t", "acct", "t").await?)
+    }
+}
+
+/// A new token is tracked next to what others tracked meanwhile, and the
+/// account's expired ones are deleted.
+#[tokio::test]
+async fn minting_tracks_the_token_and_prunes_expired_ones() {
+    let cf = SignedIn::new("mint-tracks").await;
+    let mut catalog = tracked(&[("cf/acct/t", "fresh")]);
+    let account = |id: &str| Owner::Account(id.into());
+    catalog.track("cf/acct/t", token("expired", account("acct"), PAST));
+    catalog.track("cf/else/t", token("elsewhere", account("else"), PAST));
+    SignedIn::save_catalog(&catalog);
+    cf.creates(ok(json!({ "id": "new", "value": "minted-secret" })))
+        .await;
+    cf.deletes("acct", "expired", ok(json!({})), 1).await;
+    let creds = cf.credentials("cf").await.unwrap();
+    assert_eq!(creds.token_id.as_deref(), Some("new"));
+    let saved = SignedIn::load_catalog().unwrap();
+    assert_eq!(ids(&saved), ["fresh", "new", "elsewhere"]);
+    let new = &saved.minted["cf/acct/t"][1];
+    assert_eq!(new.owner, Some(account("acct")));
+    assert_eq!(new.expires_at, creds.expires_at);
+    cf.server.verify().await;
+}
+
+/// Without an ID the token could never be deleted, so it is not handed out;
+/// its value stays out of the message, which says what to look for.
+#[tokio::test]
+async fn a_token_without_an_id_is_refused() {
+    for (name, created) in [
+        ("omitted", json!({ "value": "minted-secret" })),
+        ("blank", json!({ "id": " ", "value": "minted-secret" })),
+        ("number", json!({ "id": 7, "value": "minted-secret" })),
+    ] {
+        let cf = SignedIn::new(&format!("no-id-{name}")).await;
+        cf.creates(ok(created)).await;
+        let err = format!("{:#}", cf.credentials("cf").await.unwrap_err());
+        assert!(err.contains("'omnifob t' may have been created"), "{err}");
+        assert!(
+            err.contains("https://dash.cloudflare.com/acct/api-tokens"),
+            "{err}"
+        );
+        assert!(!err.contains("minted-secret"), "{err}");
+        // Not created again, and no other token deleted for it.
+        cf.server.verify().await;
+        let requests = cf.server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() != "DELETE"));
+        assert_eq!(ids(&SignedIn::load_catalog().unwrap()), [""; 0], "{name}");
+    }
+}
+
+/// Only an answer that the token was not created is certain.
+#[tokio::test]
+async fn a_creation_that_may_have_worked_says_so() {
+    for (name, answer, uncertain) in [
+        ("refused", refusal(403, &[9109]), false),
+        ("server-error", refusal(500, &[1000]), true),
+        ("gateway", ResponseTemplate::new(502), true),
+        ("timeout", refusal(504, &[1000]), true),
+        (
+            "garbled",
+            ResponseTemplate::new(200).set_body_string("{"),
+            true,
+        ),
+    ] {
+        let cf = SignedIn::new(&format!("uncertain-{name}")).await;
+        cf.creates(answer).await;
+        let err = format!("{:#}", cf.credentials("cf").await.unwrap_err());
+        assert_eq!(err.contains("may have been created"), uncertain, "{err}");
+        cf.server.verify().await;
+    }
+}
+
+/// Looking things up recovers from a bad gateway, and a creation turned
+/// away with 429 is sent again.
+#[tokio::test]
+async fn minting_recovers_from_what_is_safe_to_repeat() {
+    let cf = SignedIn::new("mint-recovers").await;
+    for (verb, at, answer) in [
+        (
+            "GET",
+            "/accounts/acct/tokens/permission_groups",
+            ResponseTemplate::new(502),
+        ),
+        (
+            "POST",
+            "/accounts/acct/tokens",
+            refusal(429, &[971]).insert_header("Retry-After", "0"),
+        ),
+    ] {
+        Mock::given(method(verb))
+            .and(path(at))
+            .respond_with(answer)
+            .up_to_n_times(1)
+            .expect(1)
+            .with_priority(1)
+            .mount(&cf.server)
+            .await;
+    }
+    cf.creates(ok(json!({ "id": "new", "value": "minted-secret" })))
+        .await;
+    cf.credentials("cf").await.unwrap();
+    assert_eq!(ids(&SignedIn::load_catalog().unwrap()), ["new"]);
+    cf.server.verify().await;
+}
+
+#[tokio::test]
+async fn a_token_without_a_value_is_deleted() {
+    let cf = SignedIn::new("no-value").await;
+    cf.creates(ok(json!({ "id": "new", "value": "" }))).await;
+    cf.deletes("acct", "new", ok(json!({ "id": "new" })), 1)
+        .await;
+    let err = format!("{:#}", cf.credentials("cf").await.unwrap_err());
+    assert!(err.contains("has been deleted"), "{err}");
+    assert_eq!(ids(&SignedIn::load_catalog().unwrap()), [""; 0]);
+    cf.server.verify().await;
+}
+
+/// A token whose ID cannot be stored is deleted at once; when that fails
+/// too, the message has the ID.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_token_that_cannot_be_tracked_is_deleted() {
+    // The catalog of a name this long cannot be written, see
+    // `signing_out_keeps_the_catalog_when_it_cannot_be_reduced`.
+    let name = "n".repeat(235);
+    for (test, answer, outcome) in [
+        ("deleted", ok(json!({})), "has been deleted"),
+        (
+            "refused",
+            refusal(403, &[9109]),
+            "delete the token new at https://dash.cloudflare.com/acct/api-tokens",
+        ),
+    ] {
+        let cf = SignedIn::new(&format!("untracked-{test}")).await;
+        let sign_in: Value = store::get("cloudflare/cf/oauth").unwrap().unwrap();
+        store::set(&format!("cloudflare/{name}/oauth"), &sign_in).unwrap();
+        cf.creates(ok(json!({ "id": "new", "value": "minted-secret" })))
+            .await;
+        cf.deletes("acct", "new", answer, 1).await;
+        let err = format!("{:#}", cf.credentials(&name).await.unwrap_err());
+        assert!(err.contains(outcome), "{err}");
+        assert!(!err.contains("minted-secret"), "{err}");
+        cf.server.verify().await;
+    }
+}
+
+/// A catalog that cannot be read cannot track a token, so none is made.
+#[tokio::test]
+async fn nothing_is_minted_with_an_unreadable_catalog() {
+    let cf = SignedIn::new("mint-unreadable").await;
+    std::fs::create_dir_all(paths::state_dir().unwrap()).unwrap();
+    std::fs::write(SignedIn::catalog_file(), "{ not json").unwrap();
+    assert!(cf.credentials("cf").await.is_err());
+    assert!(cf.server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn revoke_deletes_only_this_profiles_tokens() {
+    let cf = SignedIn::new("revoke-profile").await;
+    SignedIn::save_catalog(&tracked(&[
+        ("cf/acct/workers", "n1"),
+        ("cf/acct/workers", "n3"),
+        ("cf/acct/dns", "n2"),
+    ]));
+    for (id, times) in [("n1", 1), ("n2", 0), ("n3", 1)] {
+        cf.deletes("acct", id, ok(json!({ "id": id })), times).await;
+    }
+    let accounts = ["acct".to_string()];
+    let n = cloudflare::revoke("cf", cf.config(), Some("cf/acct/workers"), &accounts)
+        .await
+        .unwrap();
     assert_eq!(n, 2);
-    assert!(!catalog.minted.contains_key("cf/acct/workers"));
-    assert_eq!(catalog.minted["cf/other/workers"], ["n2"]);
+    assert_eq!(ids(&SignedIn::load_catalog().unwrap()), ["n2"]);
+    cf.server.verify().await;
 }
 
 #[tokio::test]
@@ -768,13 +876,14 @@ async fn narrow_tokens_carry_ip_conditions_buckets_and_s3_credentials() {
     let creds = mint(
         &client,
         &config,
-        "cf/a/backup",
         ACCOUNT,
         "backup",
         now(),
         &mut Catalog::default(),
     )
     .await
+    .unwrap()
+    .credentials()
     .unwrap();
 
     let body = posted_body(&server.received_requests().await.unwrap(), &base);
@@ -860,7 +969,6 @@ async fn zone_permissions_are_limited_to_the_templates_zones() {
     mint(
         &client,
         &config,
-        "cf/a/dns",
         ACCOUNT,
         "dns",
         now(),
@@ -888,7 +996,6 @@ async fn zone_permissions_are_limited_to_the_templates_zones() {
     let error = mint(
         &client,
         &config,
-        "cf/a/dns",
         ACCOUNT,
         "dns",
         now(),
@@ -931,9 +1038,15 @@ async fn a_session_makes_the_bootstrap_expire_and_ends_the_previous_one() {
     let client = Client::new(server.uri(), "bootstrap");
     let session = jiff::SignedDuration::from_hours(12);
     let before = Timestamp::now();
-    let expires_at = start_session(&client, &tokens, "boot", session, Some("old-boot"))
-        .await
-        .unwrap();
+    let expires_at = start_session(
+        &client,
+        &Owner::Account(ACCOUNT.into()),
+        "boot",
+        session,
+        Some("old-boot"),
+    )
+    .await
+    .unwrap();
     assert!(expires_at > before + jiff::SignedDuration::from_mins(719));
 
     let requests = server.received_requests().await.unwrap();
@@ -984,7 +1097,18 @@ impl SignedIn {
                 .integrations
                 .remove("cf")
                 .unwrap();
-        // A browser sign-in that is still valid, so no refresh is attempted.
+        let cf = Self {
+            _scratch: scratch,
+            server,
+            integration,
+        };
+        cf.sign_in();
+        cf
+    }
+
+    /// Stores a browser sign-in that is still valid, so no refresh is
+    /// attempted.
+    fn sign_in(&self) {
         store::set(
             "cloudflare/cf/oauth",
             &json!({
@@ -996,11 +1120,6 @@ impl SignedIn {
             }),
         )
         .unwrap();
-        Self {
-            _scratch: scratch,
-            server,
-            integration,
-        }
     }
 
     fn catalog_file() -> PathBuf {
@@ -1021,15 +1140,28 @@ impl SignedIn {
         Some(serde_json::from_str(&text).unwrap())
     }
 
-    /// Lists `tokens` in `account`, answering only to the OAuth access token.
-    async fn lists(&self, account: &str, tokens: Value) {
+    fn config(&self) -> &CloudflareConfig {
+        let Integration::Cloudflare(config) = &self.integration else {
+            unreachable!()
+        };
+        config
+    }
+
+    /// Answers a request for the token `id` of `account`.
+    async fn finds(&self, account: &str, id: &str, response: ResponseTemplate, times: u64) {
         Mock::given(method("GET"))
-            .and(path(format!("/accounts/{account}/tokens")))
+            .and(path(format!("/accounts/{account}/tokens/{id}")))
             .and(header("authorization", "Bearer oauth-access"))
-            .respond_with(ok(tokens))
-            .expect(1)
+            .respond_with(response)
+            .expect(times)
             .mount(&self.server)
             .await;
+    }
+
+    /// `account` has no token `id`.
+    async fn lacks(&self, account: &str, id: &str) {
+        self.deletes(account, id, refusal(404, &[1003]), 1).await;
+        self.finds(account, id, refusal(404, &[1003]), 1).await;
     }
 
     async fn deletes(&self, account: &str, id: &str, response: ResponseTemplate, times: u64) {
@@ -1040,25 +1172,42 @@ impl SignedIn {
             .mount(&self.server)
             .await;
     }
+}
 
-    async fn no_user_tokens(&self) {
-        Mock::given(method("GET"))
-            .and(path("/user/tokens"))
-            .respond_with(ok(json!([])))
-            .expect(0)
-            .mount(&self.server)
-            .await;
+fn refusal(status: u16, codes: &[i64]) -> ResponseTemplate {
+    let errors: Vec<Value> = codes
+        .iter()
+        .map(|code| json!({ "code": code, "message": format!("error {code}") }))
+        .collect();
+    ResponseTemplate::new(status).set_body_json(json!({
+        "success": false, "errors": errors, "messages": [], "result": null
+    }))
+}
+
+fn token(id: &str, owner: Owner, expires_at: &str) -> MintedToken {
+    MintedToken {
+        id: id.into(),
+        owner: Some(owner),
+        expires_at: Some(expires_at.parse().unwrap()),
     }
 }
 
+const PAST: &str = "2026-01-01T00:00:00Z";
+const FUTURE: &str = "2099-01-01T00:00:00Z";
+
+/// The IDs a catalog tracks, by profile.
+fn ids(catalog: &Catalog) -> Vec<&str> {
+    let tokens = catalog.minted.values().flatten();
+    tokens.map(|t| t.id.as_str()).collect()
+}
+
+/// A catalog of live tokens, each in the account its profile ID names.
 fn tracked(entries: &[(&str, &str)]) -> Catalog {
     let mut catalog = Catalog::default();
     for (profile, id) in entries {
-        catalog
-            .minted
-            .entry((*profile).into())
-            .or_default()
-            .push((*id).into());
+        let account = profile.split('/').nth(1).unwrap();
+        let owner = Owner::Account(account.into());
+        catalog.track(profile, token(id, owner, FUTURE));
     }
     catalog
 }
@@ -1069,41 +1218,20 @@ async fn logout_under_oauth_revokes_the_minted_tokens_of_every_account() {
     SignedIn::save_catalog(&tracked(&[
         ("cf/acct-a/workers", "a1"),
         ("cf/acct-b/workers", "b1"),
-        // Tracked, but no listing shows it any more.
+        // Deleted outside omnifob.
         ("cf/acct-b/dns-edit", "gone"),
     ]));
-    cf.lists(
-        "acct-a",
-        json!([
-            { "id": "a1", "name": "omnifob workers", "status": "active" },
-            { "id": "a9", "name": "terraform", "status": "active" }
-        ]),
-    )
-    .await;
-    cf.lists(
-        "acct-b",
-        json!([
-            { "id": "b1", "name": "omnifob workers", "status": "active" },
-            { "id": "b2", "name": "omnifob dns", "status": "active" }
-        ]),
-    )
-    .await;
-    for (account, id, times) in [
-        ("acct-a", "a1", 1),
-        ("acct-a", "a9", 0),
-        ("acct-b", "b1", 1),
-        ("acct-b", "b2", 0),
-    ] {
-        cf.deletes(account, id, ok(json!({ "id": id })), times)
-            .await;
+    for (account, id) in [("acct-a", "a1"), ("acct-b", "b1")] {
+        cf.deletes(account, id, ok(json!({ "id": id })), 1).await;
     }
-    cf.no_user_tokens().await;
+    cf.lacks("acct-b", "gone").await;
 
-    let accounts = ["acct-a".to_string(), "acct-b".to_string()];
-    let deleted = providers::revoke_all("cf", &cf.integration, &accounts)
+    // `acct-b` is no longer among the known accounts: the tokens minted
+    // there say where they are.
+    let deleted = providers::revoke_all("cf", &cf.integration, &["acct-a".to_string()])
         .await
         .unwrap();
-    assert_eq!(deleted, 2);
+    assert_eq!(deleted, 2, "the one already gone is not counted");
     let saved = SignedIn::load_catalog().unwrap();
     assert!(saved.minted.is_empty(), "{:?}", saved.minted);
 
@@ -1116,7 +1244,7 @@ async fn logout_under_oauth_revokes_the_minted_tokens_of_every_account() {
 }
 
 #[tokio::test]
-async fn logout_goes_on_past_an_account_that_fails_and_remembers_what_is_left() {
+async fn logout_goes_on_past_a_token_that_fails_and_remembers_it() {
     let cf = SignedIn::new("logout-partial").await;
     let mut catalog = tracked(&[
         ("cf/acct-a/workers", "a1"),
@@ -1125,94 +1253,223 @@ async fn logout_goes_on_past_an_account_that_fails_and_remembers_what_is_left() 
     ]);
     catalog.user_tag = Some("tag".into());
     SignedIn::save_catalog(&catalog);
-    cf.lists(
-        "acct-a",
-        json!([
-            { "id": "a1", "name": "omnifob workers", "status": "active" },
-            { "id": "a2", "name": "omnifob dns-edit", "status": "active" }
-        ]),
-    )
-    .await;
-    cf.lists(
-        "acct-b",
-        json!([{ "id": "b1", "name": "omnifob workers", "status": "active" }]),
-    )
-    .await;
-    let refused = ResponseTemplate::new(500).set_body_json(json!({
-        "success": false,
-        "errors": [{ "code": 1000, "message": "try again later" }],
-        "messages": [],
-        "result": null
-    }));
-    cf.deletes("acct-a", "a1", refused, 4).await;
+    cf.deletes("acct-a", "a1", refusal(403, &[9109]), 1).await;
+    cf.finds("acct-a", "a1", ok(json!({ "id": "a1" })), 1).await;
     cf.deletes("acct-a", "a2", ok(json!({ "id": "a2" })), 1)
         .await;
     cf.deletes("acct-b", "b1", ok(json!({ "id": "b1" })), 1)
         .await;
-    cf.no_user_tokens().await;
 
-    let accounts = ["acct-a".to_string(), "acct-b".to_string()];
-    let err = providers::revoke_all("cf", &cf.integration, &accounts)
+    let err = providers::revoke_all("cf", &cf.integration, &[])
         .await
         .unwrap_err();
-    assert!(format!("{err:#}").contains("try again later"), "{err:#}");
+    assert!(format!("{err:#}").contains("error 9109"), "{err:#}");
     cf.server.verify().await;
 
     // Only the token that could not be deleted is still tracked, and signing
-    // out keeps that, so a later sign-in still recognises it.
+    // out keeps that, so a later sign-in can delete it.
     assert!(cloudflare::logout("cf").unwrap());
     let kept = SignedIn::load_catalog().unwrap();
-    assert_eq!(
-        kept.minted.into_iter().collect::<Vec<_>>(),
-        [("cf/acct-a/workers".to_string(), vec!["a1".to_string()])]
+    assert_eq!(kept, tracked(&[("cf/acct-a/workers", "a1")]));
+
+    cf.server.reset().await;
+    cf.sign_in();
+    cf.deletes("acct-a", "a1", ok(json!({ "id": "a1" })), 1)
+        .await;
+    let deleted = providers::revoke_all("cf", &cf.integration, &[]).await;
+    assert_eq!(deleted.unwrap(), 1);
+    assert_eq!(ids(&SignedIn::load_catalog().unwrap()), [""; 0]);
+}
+
+/// Only 404 with error 1003 alone, for the token's own path, says that a
+/// token is gone. After anything else it stays tracked.
+#[tokio::test]
+async fn a_token_is_forgotten_only_when_the_api_says_it_is_gone() {
+    let html = ResponseTemplate::new(404).set_body_string("<html>not found</html>");
+    for (name, answer) in [
+        ("routing", refusal(404, &[7003])),
+        ("mixed", refusal(404, &[1003, 7003])),
+        ("other", refusal(404, &[1000])),
+        ("no-code", refusal(404, &[])),
+        ("status", refusal(400, &[1003])),
+        ("unauthorized", refusal(403, &[10000])),
+        ("permission", refusal(403, &[9109])),
+        ("not-json", html),
+    ] {
+        let cf = SignedIn::new(&format!("ambiguous-{name}")).await;
+        let mut catalog = tracked(&[("cf/acct/workers", "t1"), ("cf/acct/workers", "t2")]);
+        // Expired or not makes no difference for an account's token.
+        catalog.minted.get_mut("cf/acct/workers").unwrap()[0].expires_at =
+            Some(PAST.parse().unwrap());
+        SignedIn::save_catalog(&catalog);
+        Mock::given(path("/accounts/acct/tokens/t1"))
+            .respond_with(answer)
+            .mount(&cf.server)
+            .await;
+        cf.deletes("acct", "t2", ok(json!({ "id": "t2" })), 1).await;
+        let revoked = providers::revoke_all("cf", &cf.integration, &[]).await;
+        assert!(revoked.is_err(), "{name}");
+        assert_eq!(ids(&SignedIn::load_catalog().unwrap()), ["t1"], "{name}");
+
+        // Clears up once the API says so.
+        cf.server.reset().await;
+        cf.sign_in();
+        cf.lacks("acct", "t1").await;
+        assert_eq!(
+            cloudflare::cleanup("cf", cf.config(), &[]).await.unwrap(),
+            0
+        );
+        assert_eq!(ids(&SignedIn::load_catalog().unwrap()), [""; 0], "{name}");
+    }
+}
+
+/// How the API answers for a user's token that does not exist is not known,
+/// so one stays tracked until it would have expired.
+#[tokio::test]
+async fn a_users_token_not_found_is_kept_until_it_expires() {
+    let cf = SignedIn::new("user-not-found").await;
+    let mut catalog = Catalog::default();
+    catalog.track("cf/a/t", token("live", Owner::User, FUTURE));
+    catalog.track("cf/a/t", token("over", Owner::User, PAST));
+    SignedIn::save_catalog(&catalog);
+    Mock::given(wiremock::matchers::any())
+        .respond_with(refusal(404, &[1003]))
+        .mount(&cf.server)
+        .await;
+    assert!(
+        providers::revoke_all("cf", &cf.integration, &[])
+            .await
+            .is_err()
     );
-    assert_eq!(kept.user_tag, None, "the rest of the catalog is dropped");
+    assert_eq!(ids(&SignedIn::load_catalog().unwrap()), ["live"]);
+}
+
+/// Other processes keep minting while a bulk revocation talks to the API.
+#[tokio::test]
+async fn a_token_minted_during_a_revocation_stays_tracked() {
+    let cf = SignedIn::new("revoke-race").await;
+    SignedIn::save_catalog(&tracked(&[("cf/acct/workers", "before")]));
+    let answer = ok(json!({ "id": "before" })).set_delay(std::time::Duration::from_millis(500));
+    cf.deletes("acct", "before", answer, 1).await;
+    let mint = async {
+        while cf.server.received_requests().await.unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let meanwhile = tracked(&[("cf/acct/workers", "meanwhile")]);
+        cloudflare::update_catalog("cf", |c| {
+            let new = meanwhile.minted["cf/acct/workers"][0].clone();
+            c.track("cf/acct/workers", new);
+        })
+        .unwrap();
+    };
+    let (deleted, ()) = tokio::join!(providers::revoke_all("cf", &cf.integration, &[]), mint);
+    assert_eq!(deleted.unwrap(), 1);
+    assert_eq!(ids(&SignedIn::load_catalog().unwrap()), ["meanwhile"]);
+    // Nor does signing out forget it.
+    assert!(cloudflare::logout("cf").unwrap());
+    assert_eq!(ids(&SignedIn::load_catalog().unwrap()), ["meanwhile"]);
+}
+
+/// Signing out stores the catalog anew with the IDs alone. When that fails,
+/// the whole catalog stays rather than nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn signing_out_keeps_the_catalog_when_it_cannot_be_reduced() {
+    let _cf = SignedIn::new("logout-unsaved").await;
+    // Long enough that the file exists but the temporary one written to
+    // replace it has too long a name.
+    let name = "n".repeat(235);
+    let file = paths::state_dir()
+        .unwrap()
+        .join(format!("cloudflare-{name}.json"));
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let whole = serde_json::to_string(&tracked(&[("cf/acct/workers", "t1")])).unwrap();
+    std::fs::write(&file, &whole).unwrap();
+    assert!(cloudflare::update_catalog(&name, |c| c.user_tag = Some("t".into())).is_err());
+    cloudflare::logout(&name).unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), whole);
 }
 
 #[tokio::test]
 async fn sync_under_oauth_prunes_expired_tokens_of_every_account() {
     let cf = SignedIn::new("cleanup-all").await;
-    SignedIn::save_catalog(&tracked(&[
-        ("cf/acct-a/workers", "a1"),
-        ("cf/acct-b/workers", "b1"),
-        // Tracked, but deleted outside omnifob: no listing shows it.
-        ("cf/acct-b/dns-edit", "gone"),
-    ]));
-    cf.lists(
-        "acct-a",
-        json!([{ "id": "a1", "name": "omnifob workers", "status": "active" }]),
-    )
-    .await;
-    cf.lists(
-        "acct-b",
-        json!([{
-            "id": "b1", "name": "omnifob workers", "status": "active",
-            "expires_on": "2026-01-01T00:00:00Z"
-        }]),
-    )
-    .await;
+    let mut catalog = tracked(&[("cf/acct-a/workers", "a1")]);
+    for id in ["b1", "gone"] {
+        let expired = token(id, Owner::Account("acct-b".into()), PAST);
+        catalog.track("cf/acct-b/workers", expired);
+    }
+    SignedIn::save_catalog(&catalog);
     cf.deletes("acct-a", "a1", ok(json!({ "id": "a1" })), 0)
         .await;
     cf.deletes("acct-b", "b1", ok(json!({ "id": "b1" })), 1)
         .await;
-    cf.no_user_tokens().await;
+    cf.lacks("acct-b", "gone").await;
 
-    let Integration::Cloudflare(config) = &cf.integration else {
-        unreachable!()
-    };
     let accounts = ["acct-a".to_string(), "acct-b".to_string()];
-    let deleted = cloudflare::cleanup("cf", config, &accounts).await.unwrap();
-    assert_eq!(
-        deleted, 1,
-        "the second account's expired token is recognised"
-    );
+    let deleted = cloudflare::cleanup("cf", cf.config(), &accounts)
+        .await
+        .unwrap();
+    assert_eq!(deleted, 1);
     cf.server.verify().await;
-    let saved = SignedIn::load_catalog().unwrap();
     assert_eq!(
-        saved.minted.into_iter().collect::<Vec<_>>(),
-        [("cf/acct-a/workers".to_string(), vec!["a1".to_string()])],
+        ids(&SignedIn::load_catalog().unwrap()),
+        ["a1"],
         "the live token stays tracked; the pruned and the missing ones are forgotten"
     );
+}
+
+/// Releases before 0.29 tracked IDs alone. A sync finds out the rest, and an
+/// ID no account has stays: the sign-in may not reach its account any more.
+#[tokio::test]
+async fn tokens_tracked_by_id_alone_are_completed_or_kept() {
+    let cf = SignedIn::new("bare-ids").await;
+    let file = SignedIn::catalog_file();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        r#"{"user_tag":null,"minted":{"cf/b/t":["live","over","unseen"]}}"#,
+    )
+    .unwrap();
+    let accounts = ["acct-a".to_string(), "acct-b".to_string()];
+    for id in ["live", "over", "unseen"] {
+        cf.finds("acct-a", id, refusal(404, &[1003]), 1).await;
+    }
+    cf.finds("acct-b", "unseen", refusal(404, &[1003]), 1).await;
+    for (id, expires_on) in [("live", FUTURE), ("over", PAST)] {
+        let found = ok(json!({ "id": id, "expires_on": expires_on }));
+        cf.finds("acct-b", id, found, 1).await;
+    }
+    cf.deletes("acct-b", "over", ok(json!({ "id": "over" })), 1)
+        .await;
+    let err = cloudflare::cleanup("cf", cf.config(), &accounts)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("unseen"), "{err:#}");
+    cf.server.verify().await;
+    let saved = SignedIn::load_catalog().unwrap();
+    assert_eq!(ids(&saved), ["live", "unseen"]);
+    let live = token("live", Owner::Account("acct-b".into()), FUTURE);
+    assert_eq!(saved.minted["cf/b/t"][0], live);
+
+    // Revoking everything reports the one it cannot place, and deletes it
+    // once its account is back.
+    cf.server.reset().await;
+    cf.sign_in();
+    cf.deletes("acct-b", "live", ok(json!({ "id": "live" })), 1)
+        .await;
+    cf.lacks("acct-a", "unseen").await;
+    let visible = ["acct-a".to_string()];
+    let err = providers::revoke_all("cf", &cf.integration, &visible)
+        .await
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("unseen"), "{err:#}");
+    assert_eq!(ids(&SignedIn::load_catalog().unwrap()), ["unseen"]);
+    cf.server.reset().await;
+    cf.deletes("acct-c", "unseen", ok(json!({ "id": "unseen" })), 1)
+        .await;
+    let accounts = ["acct-c".to_string()];
+    let deleted = providers::revoke_all("cf", &cf.integration, &accounts).await;
+    assert_eq!(deleted.unwrap(), 1);
 }
 
 #[tokio::test]
@@ -1229,7 +1486,7 @@ async fn each_account_keeps_its_own_permission_groups() {
             .await;
         Mock::given(method("POST"))
             .and(path(base.clone()))
-            .respond_with(ok(json!({ "value": "secret" })))
+            .respond_with(ok(json!({ "id": "new", "value": "secret" })))
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -1242,7 +1499,7 @@ async fn each_account_keeps_its_own_permission_groups() {
     let config = config("account", r#""Zone Read""#);
     let mut catalog = Catalog::default();
     for account in ["acct-a", "acct-b", "acct-a", "acct-b"] {
-        mint(&client, &config, "p", account, "t", now(), &mut catalog)
+        mint(&client, &config, account, "t", now(), &mut catalog)
             .await
             .unwrap();
     }
@@ -1288,21 +1545,21 @@ async fn a_malformed_mint_answer_does_not_show_the_token() {
         .expect(1)
         .mount(&server)
         .await;
-    let err = mint(
+    let minted = mint(
         &Client::new(server.uri(), "bootstrap"),
         &config("account", r#""Zone Read""#),
-        "p",
         "acct",
         "t",
         now(),
         &mut Catalog::default(),
     )
     .await
-    .unwrap_err();
-    let msg = format!("{err:#} {err:?}");
+    .unwrap();
+    let err = minted.credentials().unwrap_err();
+    let msg = format!("{err:#} {err:?} {minted:?}");
     // Not printed on failure: the message may hold the token.
     assert!(!msg.contains("sentinel"), "the token is in the error");
-    assert!(msg.contains("invalid type, expected a string"));
+    assert!(msg.contains("did not return its value"));
 }
 
 #[tokio::test]
@@ -1339,10 +1596,8 @@ async fn concurrent_catalog_updates_keep_every_tracked_token() {
                 let _context = context.enter();
                 for j in 0..10 {
                     cloudflare::update_catalog("cf", |c| {
-                        c.minted
-                            .entry(format!("cf/acct/t{i}"))
-                            .or_default()
-                            .push(format!("id-{i}-{j}"));
+                        let new = token(&format!("id-{i}-{j}"), Owner::User, FUTURE);
+                        c.track(&format!("cf/acct/t{i}"), new);
                     })
                     .unwrap();
                 }
@@ -1362,10 +1617,7 @@ async fn an_unreadable_catalog_is_never_replaced() {
     std::fs::create_dir_all(paths::state_dir().unwrap()).unwrap();
     std::fs::write(SignedIn::catalog_file(), "{ not json").unwrap();
     let err = cloudflare::update_catalog("cf", |c| {
-        c.minted
-            .entry("cf/a/t".into())
-            .or_default()
-            .push("x".into());
+        c.track("cf/a/t", token("x", Owner::User, FUTURE));
     })
     .unwrap_err();
     assert!(
@@ -1379,6 +1631,29 @@ async fn an_unreadable_catalog_is_never_replaced() {
     );
     assert!(cloudflare::rename_catalog("cf", "cf2").is_err());
     assert!(SignedIn::catalog_file().exists());
+}
+
+#[tokio::test]
+async fn discovery_reads_every_page_of_accounts() {
+    let cf = SignedIn::new("account-pages").await;
+    for (page, id) in [("1", "acct-a"), ("2", "acct-b")] {
+        let answer = ResponseTemplate::new(200).set_body_json(json!({
+            "success": true, "errors": [], "messages": [],
+            "result": [{ "id": id, "name": id }],
+            "result_info": { "page": 1, "total_pages": 2 }
+        }));
+        Mock::given(method("GET"))
+            .and(path("/accounts"))
+            .and(query_param("page", page))
+            .respond_with(answer)
+            .expect(1)
+            .mount(&cf.server)
+            .await;
+    }
+    let profiles = cloudflare::discover("cf", cf.config()).await.unwrap();
+    for account in ["acct-a", "acct-b"] {
+        assert!(profiles.iter().any(|p| p.id.contains(account)), "{account}");
+    }
 }
 
 /// Accounts whose names slug alike keep their profiles apart with their IDs,
@@ -1560,88 +1835,30 @@ async fn revoke_token_deletes_one_token_and_untracks_it() {
     let config = config("account", r#""Workers Scripts Write""#);
     cloudflare::login("cf", &config, "boot").await.unwrap();
     cloudflare::update_catalog("cf", |c| {
-        c.minted = tracked(&[("cf/a/t", "tok-1"), ("cf/a/t", "tok-2")]).minted;
+        c.minted = tracked(&[("cf/acct123/t", "tok-1"), ("cf/acct123/t", "tok-2")]).minted;
     })
     .unwrap();
-    cloudflare::revoke_token("cf", &config, ACCOUNT, "tok-1")
-        .await
-        .unwrap();
-    // Revoking the profile now deletes only the token still tracked;
-    // `tok-1` is expected to be deleted once in all.
-    Mock::given(method("GET"))
-        .and(path(tokens.clone()))
-        .respond_with(ok(
-            json!([{ "id": "tok-2", "name": "omnifob cf/a/t", "status": "active" }]),
-        ))
+    let revoke = || cloudflare::revoke_token("cf", &config, ACCOUNT, "tok-1");
+    assert!(revoke().await.unwrap());
+    // Once more, as when something else has deleted it already.
+    Mock::given(path(format!("{tokens}/tok-1")))
+        .respond_with(refusal(404, &[1003]))
+        .with_priority(1)
         .mount(&server)
         .await;
+    assert!(!revoke().await.unwrap());
+    // Revoking the profile now deletes only the token still tracked;
+    // `tok-1` is expected to be deleted once in all.
     Mock::given(method("DELETE"))
         .and(path(format!("{tokens}/tok-2")))
         .respond_with(ok(json!({ "id": "tok-2" })))
         .expect(1)
         .mount(&server)
         .await;
-    let deleted = cloudflare::revoke("cf", &config, Some("cf/a/t"), ACCOUNT)
+    let deleted = cloudflare::revoke("cf", &config, Some("cf/acct123/t"), &[])
         .await
         .unwrap();
     assert_eq!(deleted, 1);
-}
-
-/// Pruning reads every page of `/tokens` and deletes the expired tokens
-/// it tracks on each, never one it did not mint.
-#[tokio::test]
-async fn pruning_reads_every_page_of_tokens() {
-    let server = MockServer::start().await;
-    let tokens = "/user/tokens";
-    let page = |n: u32, list: Value| {
-        ResponseTemplate::new(200).set_body_json(json!({
-            "success": true,
-            "errors": [],
-            "messages": [],
-            "result": list,
-            "result_info": { "page": n, "total_pages": 2 }
-        }))
-    };
-    Mock::given(method("GET"))
-        .and(path(tokens))
-        .and(query_param("page", "1"))
-        .respond_with(page(
-            1,
-            json!([
-                { "id": "old-1", "name": "omnifob cf/a/t", "status": "expired" },
-                { "id": "live", "name": "omnifob cf/a/t", "status": "active" },
-            ]),
-        ))
-        .mount(&server)
-        .await;
-    Mock::given(method("GET"))
-        .and(path(tokens))
-        .and(query_param("page", "2"))
-        .respond_with(page(
-            2,
-            json!([
-                { "id": "old-2", "name": "omnifob cf/a/t", "status": "expired" },
-                { "id": "theirs", "name": "deploy", "status": "expired" },
-            ]),
-        ))
-        .mount(&server)
-        .await;
-    for id in ["old-1", "old-2"] {
-        Mock::given(method("DELETE"))
-            .and(path(format!("{tokens}/{id}")))
-            .respond_with(ok(json!({ "id": id })))
-            .expect(1)
-            .mount(&server)
-            .await;
-    }
-    let client = Client::new(server.uri(), "bootstrap");
-    let mut catalog = tracked(&[("cf/a/t", "old-1"), ("cf/a/t", "live"), ("cf/a/t", "old-2")]);
-    let (deleted, listed) = cloudflare::prune_expired(&client, tokens, now(), &mut catalog)
-        .await
-        .unwrap();
-    assert_eq!(deleted, 2);
-    assert_eq!(listed, ["old-1", "live", "old-2", "theirs"]);
-    assert_eq!(catalog.minted["cf/a/t"], ["live"]);
 }
 
 /// A bucket in a jurisdiction is named with it in the policy, and its S3
@@ -1692,13 +1909,14 @@ async fn r2_buckets_in_a_jurisdiction_get_its_endpoint() {
     let creds = mint(
         &client,
         &config,
-        "cf/a/backup",
         ACCOUNT,
         "backup",
         now(),
         &mut Catalog::default(),
     )
     .await
+    .unwrap()
+    .credentials()
     .unwrap();
     let body = posted_body(&server.received_requests().await.unwrap(), &base);
     assert_eq!(

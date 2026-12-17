@@ -117,4 +117,4 @@ zones = ["example.com", "0123456789abcdef0123456789abcdef"]   # names or zone ID
 
 ## Tokens for one command
 
-`fob exec <profile> --revoke -- <command>` mints a token for that command alone, outside the cache, and deletes it as soon as the command ends, including after Ctrl-C or when the terminal closes. Use it to hand a token to an agent or a script without leaving it valid for the rest of its lifetime. Tokens that cannot be deleted then (the network is down, say) still expire, and `fob revoke <profile>` deletes them later.
+`fob exec <profile> --revoke -- <command>` mints a token for that command alone, outside the cache, and deletes it as soon as the command ends, including after Ctrl-C or when the terminal closes. If Cloudflare refuses the deletion, fob warns with the token's ID and `fob revoke <profile>` tries again; the same goes for a fob that was killed. Use it to hand a token to an agent or a script without leaving it valid for the rest of its lifetime. Tokens that cannot be deleted then (the network is down, say) still expire, and `fob revoke <profile>` deletes them later.

@@ -844,3 +844,31 @@ There is now one lock per integration, `sign-in-<integration>`, for renewing, st
 `store::try_lock` is for what may go ahead without: one background renewal per profile, which is skipped, and one fetch per profile, where going ahead costs a repeated request.
 
 Locks of an in-memory keychain belong to that keychain. They were shared by all of them in the process, and a context that borrowed one (`Context::shared_keychain`) used lock files instead, so neither kept the other out.
+
+## 2026-12-17: Minted Cloudflare tokens are deleted by ID, not by listing
+
+`fob revoke --all` listed each account's tokens, deleted the tracked ones it saw, and then forgot every tracked ID, including one that another command had minted meanwhile. `fob sync` forgot the IDs no listing showed, which a token of an account left out at the last consent is too. `fob logout` removed the catalog when it could not write the reduced one. Each could leave a live token that nothing would delete.
+
+The catalog now records each token's owner and expiry next to its ID, and that is enough to delete it: at its own account, even one the config or the sign-in no longer names, without listing anything. An ID is dropped only once the token is deleted or the API says there is none, and only the IDs an operation asked about are dropped. A 404 alone does not say so, since it may be about the account or the path: for an account's token it must carry error 1003 and nothing else, as checked live, and a user's token, for which the answer is not known, must have expired as well.
+
+Cost: a token deleted in the dashboard is asked for once more when it would have expired, instead of being missed in a listing sooner. Minting no longer lists tokens, one request less.
+
+IDs stored by releases before 0.29 are still read, because dropping them would orphan live tokens. A sync looks them up and records the rest. One that no reachable account has is kept and reported rather than taken for deleted.
+
+## 2026-12-17: A Cloudflare token is handed out only once it can be deleted
+
+`fob exec --revoke` promises that the token ends with the command, but an answer without a token ID was accepted, so the command ran and nothing was deleted, silently. An ID that could not be stored was a warning, after waiting for products to accept the token and cleaning up others, so fob ending in between lost it too.
+
+Minting now requires an ID and stores it before anything else. A token that cannot be recorded, or came without its value, is deleted again and the mint fails; when that delete fails too, the message has the ID and the dashboard page. This goes for cached tokens as well, since `fob revoke` relies on the same record, and a catalog that cannot be read stops the mint before a token exists.
+
+Without an ID fob deletes nothing and does not try again: a token of the same name may be another command's. It says that one may have been created, where to look and until when it would be valid, as it does when the answer to the creation was lost.
+
+A command that has started keeps its exit status whatever becomes of the token. A failed delete is a warning with the token's ID, which stays tracked for `fob revoke`. The audit line for such a token says it is for one command, not that it was revoked, which is not known yet. A fob killed outright leaves the token tracked, to be deleted by `fob revoke` or the first cleanup after it expires.
+
+## 2026-12-17: Retries follow what a request does
+
+Every request was sent again after 429 and 502–504, creating a token and spending a refresh token included. A gateway's error does not say whether the server had done its part, so this could mint a second token that fob never heard of, or present Cloudflare a refresh token it had just replaced, which ends the sign-in.
+
+`http::Retry` now names two kinds. What can be repeated (reads, deletes, impersonation, and refresh tokens that Google and Entra ID accept again) is, after 429 and any 5xx. What works once (creating a Cloudflare token, every authorization code, Cloudflare's refresh token) is sent again only after 429, which says it was turned away. None of these APIs documents an idempotency key that would make more possible. Waiting for a device sign-in goes on past a server error, as the next poll asks again anyway.
+
+`Retry-After` is kept to as given instead of being cut to 30 seconds, which asked again too early. No attempt starts more than a minute after the first; when the wait does not fit, the failure is returned at once. Jitter would need signs of many clients retrying in step, which a tool run by one person does not give.

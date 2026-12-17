@@ -215,9 +215,9 @@ pub async fn login(
         .await
         .context("the token was rejected")?;
     let replaced = load_catalog(integration).bootstrap.filter(|b| b.id != id);
-    let tokens = Client::tokens_path(config.minting(), account_id);
+    let owner = Owner::new(config.minting(), account_id);
     let expires_at = match config.session {
-        Some(session) => Some(start_session(&client, &tokens, &id, session, None).await?),
+        Some(session) => Some(start_session(&client, &owner, &id, session, None).await?),
         None => None,
     };
     let lock = super::sign_in::lock(integration, super::sign_in::FOR_A_PERSON).await?;
@@ -241,8 +241,8 @@ pub async fn login(
         expires_at: Some(_),
     }) = replaced
     {
-        match delete_token(&client, &tokens, &previous).await {
-            Ok(()) => tracing::debug!("deleted the previous session's bootstrap token"),
+        match delete_token(&client, &owner, &previous).await {
+            Ok(_) => tracing::debug!("deleted the previous session's bootstrap token"),
             Err(e) => tracing::debug!("previous bootstrap token not deleted: {e:#}"),
         }
     }
@@ -254,11 +254,12 @@ pub async fn login(
 /// when the new one expires. A dashboard-made token may edit itself.
 pub async fn start_session(
     client: &Client,
-    tokens: &str,
+    owner: &Owner,
     id: &str,
     session: jiff::SignedDuration,
     previous: Option<&str>,
 ) -> anyhow::Result<Timestamp> {
+    let tokens = owner.tokens_path();
     let own: Token = client.get(&format!("{tokens}/{id}")).await?;
     let wanted = Timestamp::now().round(Unit::Second)?.checked_add(session)?;
     let expires_at = match own.expires_on {
@@ -281,8 +282,8 @@ pub async fn start_session(
         }
     };
     if let Some(previous) = previous {
-        match delete_token(client, tokens, previous).await {
-            Ok(()) => tracing::debug!("deleted the previous session's bootstrap token"),
+        match delete_token(client, owner, previous).await {
+            Ok(_) => tracing::debug!("deleted the previous session's bootstrap token"),
             Err(e) => tracing::debug!("previous bootstrap token not deleted: {e:#}"),
         }
     }
@@ -309,11 +310,11 @@ pub async fn end_session(integration: &str, config: &CloudflareConfig) -> Result
         return Ok(false);
     }
     let client = bootstrap_client(integration, config).await?;
-    let tokens = Client::tokens_path(
+    let owner = Owner::new(
         config.minting(),
         config.account_id.as_deref().unwrap_or_default(),
     );
-    delete_token(&client, &tokens, &id).await?;
+    delete_token(&client, &owner, &id).await?;
     Ok(true)
 }
 
@@ -332,18 +333,17 @@ pub fn logout(integration: &str) -> anyhow::Result<bool> {
                 return finish_logout(integration);
             }
         };
-        let kept = !minted.is_empty()
-            && save_catalog(
-                integration,
-                &Catalog {
-                    minted,
-                    ..Catalog::default()
-                },
-            )
-            .inspect_err(|e| tracing::warn!("could not keep the IDs of undeleted tokens: {e:#}"))
-            .is_ok();
-        if !kept {
+        if minted.is_empty() {
             forget_catalog(integration);
+        } else if let Err(e) = save_catalog(
+            integration,
+            &Catalog {
+                minted,
+                ..Catalog::default()
+            },
+        ) {
+            // The whole one still has the IDs.
+            tracing::warn!("keeping the Cloudflare catalog as it is: {e:#}");
         }
     }
     finish_logout(integration)
@@ -543,7 +543,9 @@ pub(crate) fn discover_offline(
     Ok((profiles, false))
 }
 
-/// Mints a token for the template and cleans up expired omnifob tokens.
+/// Mints a token for the template and cleans up expired omnifob tokens. The
+/// new token is tracked before anything else happens; one that cannot be
+/// tracked, or used, is deleted again rather than handed out.
 pub async fn credentials(
     integration: &str,
     config: &CloudflareConfig,
@@ -559,22 +561,92 @@ pub async fn credentials(
     } else {
         config
     };
-    let before = load_catalog(integration);
+    // One that cannot be read cannot track a token either.
+    let before = read_catalog(integration)?;
     let mut catalog = before.clone();
+    let now = Timestamp::now();
     let minted = mint(
         &client,
         config,
-        profile_id,
         account_id,
         template_name,
-        Timestamp::now(),
+        now,
         &mut catalog,
     )
     .await;
-    if let Err(e) = save_changes(integration, &before, &catalog) {
+    if let Err(e) = save_lookups(integration, &before, &catalog) {
         tracing::warn!("could not save the Cloudflare permission catalog: {e:#}");
     }
-    Ok(minted?)
+    let minted = minted?;
+    let usable = update_catalog(integration, |c| c.track(profile_id, minted.token.clone()))
+        .context("recording the new Cloudflare token")
+        .and_then(|()| minted.credentials());
+    let credentials = match usable {
+        Ok(credentials) => credentials,
+        Err(e) => {
+            return Err(withdraw(integration, &client, &minted.token, e)
+                .await
+                .into());
+        }
+    };
+    // Cleaning up overlaps with waiting for products to accept the new token.
+    let (_, pruned) = tokio::join!(
+        minted.accepted(&client),
+        prune(integration, &client, &minted.token, now)
+    );
+    if let Err(e) = pruned {
+        tracing::warn!("could not clean up expired omnifob tokens: {e:#}");
+    }
+    Ok(credentials)
+}
+
+/// Deletes a new token that will not be handed out because of `cause`, and
+/// returns the error that says so.
+async fn withdraw(
+    integration: &str,
+    client: &Client,
+    token: &MintedToken,
+    cause: anyhow::Error,
+) -> anyhow::Error {
+    let deleted = match &token.owner {
+        Some(owner) => delete_token(client, owner, &token.id).await,
+        None => Err(anyhow::anyhow!("its owner is not known")),
+    };
+    match deleted {
+        Ok(_) => {
+            if let Err(e) = untrack(integration, std::slice::from_ref(&token.id)) {
+                tracing::debug!("still tracking a token that is gone: {e:#}");
+            }
+            cause.context("the new token was not used and has been deleted")
+        }
+        Err(e) => cause.context(format!(
+            "the new token was not used but could not be deleted ({e:#}); delete the token {} at {}",
+            token.id,
+            dashboard(token.owner.as_ref())
+        )),
+    }
+}
+
+/// Deletes the expired tokens that belong where `new` does.
+async fn prune(
+    integration: &str,
+    client: &Client,
+    new: &MintedToken,
+    now: Timestamp,
+) -> anyhow::Result<()> {
+    let mut expired = read_catalog(integration)?.tracked(None);
+    expired.retain(|t| t.owner == new.owner && t.expired(now));
+    let deletion = delete_tokens(client, &expired, &[], now).await;
+    untrack(integration, &deletion.gone)?;
+    deletion.result
+}
+
+/// Where the user finds the tokens of `owner`.
+fn dashboard(owner: Option<&Owner>) -> String {
+    match owner {
+        Some(Owner::Account(id)) => format!("https://dash.cloudflare.com/{id}/api-tokens"),
+        _ => "https://dash.cloudflare.com/profile/api-tokens".to_string(),
+    }
 }
 
 /// A browser sign-in can only mint permissions whose scope its consent
@@ -674,22 +746,77 @@ fn select<'a>(
     Ok(selected)
 }
 
-/// Mints a token with `client` (authenticated with the bootstrap token),
-/// using and updating `catalog`.
+/// A token just created.
+pub struct Minted {
+    /// What deleting it takes.
+    pub token: MintedToken,
+    /// Left out of `Debug`; blank when the API returned none.
+    value: String,
+    account_id: String,
+    /// The buckets of a template with `s3`.
+    s3: Option<Vec<String>>,
+    /// What to ask, per product that is slow to accept new tokens.
+    slow: Vec<(&'static str, String)>,
+}
+
+impl std::fmt::Debug for Minted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Minted")
+            .field("token", &self.token)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Minted {
+    pub fn credentials(&self) -> anyhow::Result<Credentials> {
+        if self.value.is_empty() {
+            bail!("Cloudflare created a token but did not return its value");
+        }
+        let (id, value) = (&self.token.id, &self.value);
+        let mut env = match &self.s3 {
+            Some(buckets) => r2_s3_env(&self.account_id, id, value, buckets),
+            None => BTreeMap::new(),
+        };
+        env.insert("CLOUDFLARE_API_TOKEN".to_string(), value.clone());
+        env.insert("CLOUDFLARE_ACCOUNT_ID".to_string(), self.account_id.clone());
+        Ok(Credentials {
+            env,
+            expires_at: self.token.expires_at,
+            issued_at: None,
+            token_id: Some(id.clone()),
+        })
+    }
+
+    /// Waits until every product accepts the token, side by side as each
+    /// takes a few seconds.
+    pub async fn accepted(&self, client: &Client) {
+        let minted = client.with_token(&self.value);
+        let waits = self
+            .slow
+            .iter()
+            .map(|(product, path)| wait_until_accepted(&minted, path, product));
+        futures_util::future::join_all(waits).await;
+    }
+}
+
+/// Creates a token with `client` (authenticated with the bootstrap token),
+/// using `catalog` and adding what it looks up to it. Tracking the token is
+/// the caller's, and comes first. The token is certain to have an ID: an
+/// answer without one is an error that says a token may have been created.
 pub async fn mint(
     client: &Client,
     config: &CloudflareConfig,
-    profile_id: &str,
     account_id: &str,
     template_name: &str,
     now: Timestamp,
     catalog: &mut Catalog,
-) -> anyhow::Result<Credentials> {
+) -> anyhow::Result<Minted> {
     let template = templates(config)
         .remove(template_name)
         .with_context(|| format!("no Cloudflare template named '{template_name}'"))?;
     let token_type = config.minting();
-    let tokens = Client::tokens_path(token_type, account_id);
+    let owner = Owner::new(token_type, account_id);
+    let tokens = owner.tokens_path();
 
     let key = groups_key(token_type, account_id);
     let fetch = |catalog: &mut Catalog, groups: Vec<PermissionGroup>| {
@@ -765,8 +892,20 @@ pub async fn mint(
         &zone_ids,
     )?;
     let ips = resolve_ips(template.ips.as_ref().unwrap_or(&config.ips), &client.base).await?;
-    let uses_d1 = selected.iter().any(|g| g.name.starts_with("D1 "));
-    let uses_ai = selected.iter().any(|g| g.name.starts_with("Workers AI "));
+    let slow = [
+        ("D1", format!("/accounts/{account_id}/d1/database")),
+        (
+            "Workers AI",
+            format!("/accounts/{account_id}/ai/models/search"),
+        ),
+    ];
+    let slow = slow
+        .into_iter()
+        .filter(|(product, _)| {
+            let prefix = format!("{product} ");
+            selected.iter().any(|g| g.name.starts_with(&prefix))
+        })
+        .collect();
 
     let ttl = template.ttl.unwrap_or(config.ttl);
     let now = now.round(Unit::Second)?;
@@ -779,54 +918,48 @@ pub async fn mint(
     if !ips.is_empty() {
         body["condition"] = json!({ "request_ip": { "in": ips } });
     }
-    let (created, _): (CreatedToken, _) = client
-        .call(Method::POST, &tokens, &[], Some(&body))
-        .await
-        .context("minting a Cloudflare token")?;
-    let token_id = (!created.id.is_empty()).then(|| created.id.clone());
-    if let Some(id) = &token_id {
-        catalog.track(profile_id, id);
-    }
-
-    // Cleaning up overlaps with waiting for products to accept the new token.
-    let minted = client.with_token(&created.value);
-    // D1 and Workers AI each take a few seconds, waited for side by side.
-    let wait = async {
-        let d1 = async {
-            if uses_d1 {
-                let path = format!("/accounts/{account_id}/d1/database");
-                wait_until_accepted(&minted, &path, "D1").await;
-            }
-        };
-        let ai = async {
-            if uses_ai {
-                let path = format!("/accounts/{account_id}/ai/models/search");
-                wait_until_accepted(&minted, &path, "Workers AI").await;
-            }
-        };
-        tokio::join!(d1, ai);
+    let created: anyhow::Result<(CreatedToken, _)> =
+        client.call(Method::POST, &tokens, &[], Some(&body)).await;
+    let may_exist = || {
+        format!(
+            "a token named '{}' may have been created that fob does not know; look for one \
+             created just now at {} and delete it, or it stays valid until {expires_at}",
+            token_name(template_name),
+            dashboard(Some(&owner))
+        )
     };
-    // Tracked IDs missing from this listing are kept: a new token may not be
-    // listed yet, and other accounts' tokens are listed elsewhere.
-    let (_, pruned) = tokio::join!(wait, prune_expired(client, &tokens, now, catalog));
-    if let Err(e) = pruned {
-        tracing::warn!("could not clean up expired omnifob tokens: {e:#}");
+    let (created, _) = created
+        .map_err(|e| {
+            let refused = e.downcast_ref::<Refused>().is_some_and(|r| !r.uncertain());
+            let unsent = e
+                .chain()
+                .filter_map(|e| e.downcast_ref::<reqwest::Error>())
+                .any(|e| e.is_connect() || e.is_builder());
+            // Only an answer, or no connection, is certain.
+            if refused || unsent || e.is::<Error>() {
+                e
+            } else {
+                e.context(may_exist())
+            }
+        })
+        .context("minting a Cloudflare token")?;
+    let text = |value: &Value| value.as_str().unwrap_or_default().trim().to_string();
+    let id = text(&created.id);
+    if id.is_empty() {
+        return Err(anyhow::anyhow!("Cloudflare returned no token ID")
+            .context(may_exist())
+            .context("minting a Cloudflare token"));
     }
-
-    let mut env = BTreeMap::new();
-    if template.s3 {
-        let id = token_id
-            .as_deref()
-            .context("Cloudflare returned no token ID, which the S3 credentials need")?;
-        env = r2_s3_env(account_id, id, &created.value, &template.r2_buckets);
-    }
-    env.insert("CLOUDFLARE_API_TOKEN".to_string(), created.value);
-    env.insert("CLOUDFLARE_ACCOUNT_ID".to_string(), account_id.to_string());
-    Ok(Credentials {
-        env,
-        expires_at: Some(expires_at),
-        issued_at: None,
-        token_id,
+    Ok(Minted {
+        token: MintedToken {
+            id,
+            owner: Some(owner),
+            expires_at: Some(expires_at),
+        },
+        value: text(&created.value),
+        account_id: account_id.to_string(),
+        s3: template.s3.then_some(template.r2_buckets),
+        slow,
     })
 }
 
@@ -904,153 +1037,229 @@ const D1_ACCEPTANCES_NEEDED: u32 = 3;
 const D1_WAIT_ATTEMPTS: u32 = 60;
 const D1_WAIT_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
 
-/// Deletes tracked tokens omnifob minted that have expired, so they do not
-/// pile up in the dashboard. Returns how many, and the IDs of every token
-/// listed, for [`Catalog::forget_missing`].
-pub async fn prune_expired(
+/// Deletes a token; returns whether it still existed. When the API refuses,
+/// the token is asked for, and the refusal stands unless there is none.
+async fn delete_token(client: &Client, owner: &Owner, id: &str) -> anyhow::Result<bool> {
+    let path = format!("{}/{id}", owner.tokens_path());
+    let Err(refused) = client.call::<Value>(Method::DELETE, &path, &[], None).await else {
+        return Ok(true);
+    };
+    if refused.is::<Refused>() && matches!(find_token(client, owner, id).await, Ok(None)) {
+        return Ok(false);
+    }
+    Err(refused)
+}
+
+/// The token, or `None` when the API says there is none of that ID. What it
+/// says then is known of account-owned tokens only, so for a user's any
+/// refusal is an error.
+async fn find_token(client: &Client, owner: &Owner, id: &str) -> anyhow::Result<Option<Token>> {
+    match client.get(&format!("{}/{id}", owner.tokens_path())).await {
+        Ok(token) => Ok(Some(token)),
+        Err(e)
+            if matches!(owner, Owner::Account(_))
+                && e.downcast_ref().is_some_and(Refused::no_such_token) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// What became of the tokens to delete.
+struct Deletion {
+    deleted: usize,
+    /// The IDs of those that no longer exist, deleted now or before.
+    gone: Vec<String>,
+    /// The first failure; the tokens not in `gone` may still exist.
+    result: anyhow::Result<()>,
+}
+
+/// Deletes `tokens`, going on past one that fails. Those whose owner was not
+/// recorded are looked for at each of `owners`.
+async fn delete_tokens(
     client: &Client,
-    tokens: &str,
+    tokens: &[MintedToken],
+    owners: &[Owner],
     now: Timestamp,
-    catalog: &mut Catalog,
-) -> anyhow::Result<(usize, Vec<String>)> {
-    let all: Vec<Token> = client.get_all(tokens).await?;
-    let mut deleted = 0;
-    // One token that cannot be deleted (gone already, or refused) does not
-    // keep the others; it stays tracked for the next cleanup.
-    for token in &all {
-        let ours = catalog.is_tracked(&token.id);
-        let expired = token.status == "expired" || token.expires_on.is_some_and(|at| at <= now);
-        if ours && expired {
-            match delete_token(client, tokens, &token.id).await {
-                Ok(()) => {
-                    catalog.untrack(&token.id);
-                    deleted += 1;
+) -> Deletion {
+    let mut deletion = Deletion {
+        deleted: 0,
+        gone: Vec::new(),
+        result: Ok(()),
+    };
+    for token in tokens {
+        let existed = match &token.owner {
+            Some(owner) => match delete_token(client, owner, &token.id).await {
+                // A user's token that is not found may exist out of sight,
+                // but once expired it is of no use to anyone.
+                Err(e)
+                    if token.expired(now)
+                        && e.downcast_ref().is_some_and(Refused::not_found)
+                        && *owner == Owner::User =>
+                {
+                    Ok(false)
                 }
-                Err(e) => tracing::debug!("expired token {} not deleted: {e:#}", token.id),
+                existed => existed,
+            },
+            None => delete_at_any(client, owners, &token.id).await,
+        };
+        match existed {
+            Ok(existed) => {
+                deletion.gone.push(token.id.clone());
+                deletion.deleted += usize::from(existed);
             }
+            Err(e) if deletion.result.is_ok() => deletion.result = Err(e),
+            Err(_) => {}
         }
     }
-    Ok((deleted, all.into_iter().map(|t| t.id).collect()))
+    deletion
 }
 
-async fn delete_token(client: &Client, tokens: &str, id: &str) -> anyhow::Result<()> {
-    client
-        .call::<Value>(Method::DELETE, &format!("{tokens}/{id}"), &[], None)
-        .await?;
-    Ok(())
-}
-
-/// Deletes the tokens omnifob minted for `profile_id` (or for every profile
-/// when `None`), live or not; returns how many. A failed delete does not stop
-/// the others; the first error is returned at the end, and the IDs of the
-/// tokens that could not be deleted stay tracked.
-pub async fn revoke_minted(
-    client: &Client,
-    tokens: &str,
-    profile_id: Option<&str>,
-    catalog: &mut Catalog,
-) -> anyhow::Result<usize> {
-    let all: Vec<Token> = client.get_all(tokens).await?;
-    let tracked: Vec<String> = match profile_id {
-        Some(p) => catalog.minted.get(p).cloned().unwrap_or_default(),
-        None => catalog.minted.values().flatten().cloned().collect(),
-    };
-    let mut deleted = Vec::new();
-    let mut failed = Vec::new();
-    let mut result = Ok(());
-    for token in &all {
-        if tracked.contains(&token.id) {
-            match delete_token(client, tokens, &token.id).await {
-                Ok(()) => deleted.push(token.id.clone()),
-                Err(e) => {
-                    failed.push(token.id.clone());
-                    if result.is_ok() {
-                        result = Err(e);
-                    }
-                }
-            }
+/// Deletes a token from whichever of `owners` has it. That none does is an
+/// error: the sign-in may no longer reach the account that has.
+async fn delete_at_any(client: &Client, owners: &[Owner], id: &str) -> anyhow::Result<bool> {
+    let mut failure = None;
+    for owner in owners {
+        match delete_token(client, owner, id).await {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(e) => failure = failure.or(Some(e)),
         }
     }
-    // A profile's tokens all live in this listing, so its IDs can all go,
-    // gone already or not. Without a profile the listing may cover one of
-    // several accounts: forget only what it held, so the other accounts'
-    // tokens are still recognised when their listings come.
-    let forget = if profile_id.is_some() {
-        tracked
-    } else {
-        deleted.clone()
-    };
-    for id in forget.iter().filter(|id| !failed.contains(id)) {
-        catalog.untrack(id);
-    }
-    result?;
-    Ok(deleted.len())
+    Err(failure.unwrap_or_else(|| unplaced(id)))
 }
 
-/// [`revoke_minted`] with the stored bootstrap token and catalog.
+/// Asks `owners` for a token minted before 0.29, to learn which of them has
+/// it and when it expires.
+async fn find_at_any(client: &Client, owners: &[Owner], id: &str) -> anyhow::Result<MintedToken> {
+    let mut failure = None;
+    for owner in owners {
+        match find_token(client, owner, id).await {
+            Ok(Some(found)) => {
+                return Ok(MintedToken {
+                    id: id.to_string(),
+                    owner: Some(owner.clone()),
+                    expires_at: found.expires_on,
+                });
+            }
+            Ok(None) => {}
+            Err(e) => failure = failure.or(Some(e)),
+        }
+    }
+    Err(failure.unwrap_or_else(|| unplaced(id)))
+}
+
+fn unplaced(id: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "none of the accounts this sign-in reaches has the token {id}, minted by fob before 0.29; \
+         if it was minted in another account, sign in again with that account selected"
+    )
+}
+
+/// Where the integration's tokens may be: with the user, or in any of the
+/// accounts.
+fn owners(config: &CloudflareConfig, account_ids: &[String]) -> Vec<Owner> {
+    match config.minting() {
+        CloudflareTokenType::User => vec![Owner::User],
+        CloudflareTokenType::Account => {
+            let mut ids: Vec<&String> = config.account_id.iter().chain(account_ids).collect();
+            ids.sort();
+            ids.dedup();
+            ids.into_iter().cloned().map(Owner::Account).collect()
+        }
+    }
+}
+
+/// Deletes the tokens omnifob minted for `profile_id`, or for every profile,
+/// live or not; returns how many. A token that fails does not stop the
+/// others: the first error is returned at the end, and what could not be
+/// deleted stays tracked, as does what another process mints meanwhile.
+/// `account_ids` are the accounts known, for tokens minted before 0.29.
 pub async fn revoke(
     integration: &str,
     config: &CloudflareConfig,
     profile_id: Option<&str>,
-    account_id: &str,
+    account_ids: &[String],
 ) -> Result<usize> {
+    let tokens = read_catalog(integration)?.tracked(profile_id);
+    if tokens.is_empty() {
+        return Ok(0);
+    }
     let client = bootstrap_client(integration, config).await?;
-    let tokens = Client::tokens_path(config.minting(), account_id);
-    let before = load_catalog(integration);
-    let mut catalog = before.clone();
-    let deleted = revoke_minted(&client, &tokens, profile_id, &mut catalog).await;
-    save_changes(integration, &before, &catalog)?;
-    Ok(deleted?)
+    let deletion = delete_tokens(
+        &client,
+        &tokens,
+        &owners(config, account_ids),
+        Timestamp::now(),
+    )
+    .await;
+    untrack(integration, &deletion.gone)?;
+    deletion.result?;
+    Ok(deletion.deleted)
+}
+
+fn untrack(integration: &str, gone: &[String]) -> anyhow::Result<()> {
+    if gone.is_empty() {
+        return Ok(());
+    }
+    update_catalog(integration, |c| gone.iter().for_each(|id| c.untrack(id)))
 }
 
 /// Deletes one token omnifob minted, for example when the command it was
-/// minted for has ended.
+/// minted for has ended; returns whether it still existed.
 pub async fn revoke_token(
     integration: &str,
     config: &CloudflareConfig,
     account_id: &str,
     token_id: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let client = bootstrap_client(integration, config).await?;
-    let tokens = Client::tokens_path(config.minting(), account_id);
-    delete_token(&client, &tokens, token_id).await?;
-    update_catalog(integration, |c| c.untrack(token_id))?;
-    Ok(())
+    let owner = Owner::new(config.minting(), account_id);
+    let existed = delete_token(&client, &owner, token_id).await?;
+    if let Err(e) = untrack(integration, &[token_id.to_string()]) {
+        tracing::debug!("still tracking a token that is gone: {e:#}");
+    }
+    Ok(existed)
 }
 
-/// Deletes expired tokens omnifob minted in each of the integration's accounts.
+/// Deletes the expired tokens omnifob minted, so they do not pile up in the
+/// dashboard; returns how many. A token deleted outside omnifob stays tracked
+/// until it would have expired, and is then found gone. One minted before
+/// 0.29 gets its owner and expiry recorded, or stays tracked as it is when
+/// none of the accounts has it.
 pub async fn cleanup(
     integration: &str,
     config: &CloudflareConfig,
     account_ids: &[String],
 ) -> Result<usize> {
+    let now = Timestamp::now();
+    let tokens = read_catalog(integration)?.tracked(None);
+    let mut expired: Vec<_> = tokens.iter().filter(|t| t.expired(now)).cloned().collect();
+    let unplaced: Vec<_> = tokens.iter().filter(|t| t.owner.is_none()).collect();
+    if expired.is_empty() && unplaced.is_empty() {
+        return Ok(0);
+    }
     let client = bootstrap_client(integration, config).await?;
-    let before = load_catalog(integration);
-    let mut catalog = before.clone();
-    let mut deleted = 0;
-    let mut listed = Vec::new();
+    let owners = owners(config, account_ids);
     let mut result = Ok(());
-    for account_id in account_ids {
-        let tokens = Client::tokens_path(config.minting(), account_id);
-        match prune_expired(&client, &tokens, Timestamp::now(), &mut catalog).await {
-            Ok((n, ids)) => {
-                deleted += n;
-                listed.extend(ids);
-            }
-            Err(e) => result = Err(e),
-        }
-        if config.minting() == CloudflareTokenType::User {
-            break; // user tokens are listed once, not per account
+    for token in unplaced {
+        match find_at_any(&client, &owners, &token.id).await {
+            Ok(found) if found.expired(now) => expired.push(found),
+            Ok(found) => update_catalog(integration, |c| {
+                let mut all = c.minted.values_mut().flatten();
+                if let Some(tracked) = all.find(|t| t.id == found.id) {
+                    *tracked = found;
+                }
+            })?,
+            Err(e) if result.is_ok() => result = Err(e),
+            Err(_) => {}
         }
     }
-    // Only once every account was listed: an ID missing from one account's
-    // listing may belong to another account.
-    if result.is_ok() {
-        catalog.forget_missing(&listed);
-    }
-    save_changes(integration, &before, &catalog)?;
-    result?;
-    Ok(deleted)
+    let deletion = delete_tokens(&client, &expired, &owners, now).await;
+    untrack(integration, &deletion.gone)?;
+    deletion.result.and(result)?;
+    Ok(deletion.deleted)
 }
 
 pub fn console_url(account_id: &str) -> String {
