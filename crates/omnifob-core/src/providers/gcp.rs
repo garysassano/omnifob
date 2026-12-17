@@ -305,14 +305,19 @@ async fn exchange(form: &[(&str, &str)]) -> std::result::Result<TokenResponse, E
             error_description: Option<String>,
         }
         return Err(match serde_json::from_str::<Body>(&text) {
-            Ok(b) if status.is_client_error() => ExchangeError::Refused(OauthError {
-                error: b.error,
-                subtype: b.error_subtype,
-                description: b.error_description.unwrap_or_default(),
-            }),
-            _ => ExchangeError::Other(anyhow!(
-                "token endpoint answered {status}: {}",
-                crate::redact::provider_error(&text)
+            Ok(b) if !crate::http::may_pass(status.as_u16()) => {
+                ExchangeError::Refused(OauthError {
+                    error: b.error,
+                    subtype: b.error_subtype,
+                    description: b.error_description.unwrap_or_default(),
+                })
+            }
+            _ => ExchangeError::Other(crate::http::answered(
+                status,
+                format!(
+                    "token endpoint answered {status}: {}",
+                    crate::redact::provider_error(&text)
+                ),
             )),
         });
     }
@@ -383,7 +388,9 @@ async fn renew(integration: &str, config: &GcpConfig, replacing: Option<&str>) -
             }
             return Err(Error::needs_login(integration, reason));
         }
-        Err(e) => return Err(anyhow::Error::from(e).into()),
+        Err(ExchangeError::Refused(e)) => return Err(anyhow::Error::from(e).into()),
+        // Not wrapped: a transparent error hides the kind of what it holds.
+        Err(ExchangeError::Other(e)) => return Err(e.into()),
     };
     stored.expires_at = expiry(now, response.expires_in)?;
     stored.access_token = response.access_token;
@@ -893,11 +900,9 @@ async fn impersonate(
         } else {
             ""
         };
-        bail!(
-            "impersonating {} failed ({status}){hint}: {}",
-            sa.email,
-            crate::http::error_text(response).await
-        );
+        let text = crate::http::error_text(response).await;
+        let message = format!("impersonating {} failed ({status}){hint}: {text}", sa.email);
+        return Err(crate::http::answered(status, message));
     }
     let response: Response = crate::http::json(response).await?;
     Ok((response.access_token, response.expire_time))

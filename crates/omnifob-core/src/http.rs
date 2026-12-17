@@ -47,6 +47,47 @@ pub(crate) enum Retry {
     Once,
 }
 
+/// The provider had an answer that says nothing about what was asked: it
+/// was overloaded or out of order, and may answer if asked again.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct Unavailable(String);
+
+/// Whether an answer with `status` may be another one later.
+pub(crate) fn may_pass(status: u16) -> bool {
+    matches!(status, 408 | 429 | 500..=599)
+}
+
+/// The error for an answer with `status`, reading `message`: an
+/// [`Unavailable`] when it may pass.
+pub(crate) fn answered(status: reqwest::StatusCode, message: String) -> anyhow::Error {
+    match may_pass(status.as_u16()) {
+        true => Unavailable(message).into(),
+        false => anyhow::anyhow!(message),
+    }
+}
+
+impl Unavailable {
+    pub(crate) fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
+    /// Whether `e` comes from a provider that was not available, or not
+    /// reached: no connection, a timeout, an answer cut short.
+    pub(crate) fn caused(e: &anyhow::Error) -> bool {
+        e.chain().any(|cause| {
+            // Transparent, so the chain skips the error it holds.
+            if let Some(crate::Error::Other(inner)) = cause.downcast_ref() {
+                return Self::caused(inner);
+            }
+            cause.is::<Self>()
+                || cause
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| !e.is_builder())
+        })
+    }
+}
+
 const MAX_RETRIES: u32 = 3;
 const BASE_RETRY_DELAY: Duration = Duration::from_millis(50);
 

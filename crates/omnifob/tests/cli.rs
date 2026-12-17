@@ -1988,6 +1988,8 @@ fn child_fetches_container_credentials() {
         body["AccessKeyId"].as_str().unwrap()
     );
     println!("child: AccountId {}", body["AccountId"].as_str().unwrap());
+    // botocore takes no answer without one.
+    println!("child: Expiration {}", body["Expiration"].is_string());
 }
 
 /// Sends one HTTP/1.1 request to a loopback `http://` URL; returns the
@@ -2121,11 +2123,104 @@ async fn exec_serves_aws_credentials_from_a_loopback_endpoint() {
             "right token HTTP/1.1 200 OK",
             "AccessKeyId ASIA111111111111",
             "AccountId 111111111111",
+            "Expiration true",
         ]
     );
     // Only AWS profiles have one.
     let output = fob.run(&["exec", "acme/dev/Admin", "--token-file", "--", "true"]);
     assert_eq!(output.status.code(), Some(125));
+}
+
+/// `--server` hands out what the command got, asked for and narrowed once,
+/// and refuses what the SDKs could not use before the command runs.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn the_endpoint_starts_with_the_credentials_the_command_has() {
+    let server = MockServer::start().await;
+    let fob = Fob::new("exec-seeded").with_server(&server);
+    let (log, answer) = (fob.root.join("log"), fob.root.join("answer"));
+    fob.write_config(&format!(
+        "[integrations.c]\ntype = \"command\"\naccount = \"dev\"\nname = \"admin\"\nformat = \"credential-process\"\nregion = \"eu-west-1\"\nttl = \"1h\"\ncommand = [\"/bin/sh\", \"-c\", \"echo run >> '{}'; cat '{}'\"]\n",
+        log.display(),
+        answer.display()
+    ));
+    let answers = |extra: &str| {
+        let body = format!(
+            "{{\"Version\":1,\"AccessKeyId\":\"ASIAHELPER\",\"SecretAccessKey\":\"s\",\"AccountId\":\"111111111111\"{extra}}}"
+        );
+        std::fs::write(&answer, body).unwrap();
+        let _ = std::fs::remove_file(&log);
+    };
+    let runs = || std::fs::read_to_string(&log).unwrap().lines().count();
+    let me = std::env::current_exe().unwrap();
+    let serve = |args: &[&str]| {
+        let child = [
+            "--",
+            me.to_str().unwrap(),
+            "child_fetches_container_credentials",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ];
+        let output = fob.run(&[&["exec", "c/dev/admin", "--server"], args, &child].concat());
+        let (stdout, stderr) = texts(&output);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        stdout
+    };
+
+    // Credentials that do not say when they end, and some for a lifetime of
+    // their own, neither of which is cached.
+    let in_30_minutes = Timestamp::now() + SignedDuration::from_mins(30);
+    for (extra, args) in [
+        (",\"SessionToken\":\"t\"".to_string(), &[][..]),
+        (
+            format!(",\"SessionToken\":\"t\",\"Expiration\":\"{in_30_minutes}\""),
+            &["--ttl", "30m"][..],
+        ),
+    ] {
+        answers(&extra);
+        let stdout = serve(args);
+        assert!(stdout.contains("child: AccessKeyId ASIAHELPER"), "{stdout}");
+        assert!(stdout.contains("child: Expiration true"), "{stdout}");
+        assert_eq!(runs(), 1, "{args:?}");
+    }
+
+    // One policy, applied once.
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetScopedCredentials"))
+        .respond_with(sts(
+            "GetScopedCredentials",
+            "<Credentials><AccessKeyId>ASIASCOPED</AccessKeyId><SecretAccessKey>s</SecretAccessKey><SessionToken>t</SessionToken><Expiration>2100-01-01T00:00:00Z</Expiration></Credentials>",
+        ))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let policy = fob.root.join("policy.json");
+    std::fs::write(&policy, r#"{"Version":"2012-10-17","Statement":[]}"#).unwrap();
+    let stdout = serve(&["--scope-policy", policy.to_str().unwrap()]);
+    assert!(stdout.contains("child: AccessKeyId ASIASCOPED"), "{stdout}");
+
+    // Long-lived keys have no session token.
+    answers("");
+    let ran = fob.root.join("ran");
+    let output = fob.run(&[
+        "exec",
+        "c/dev/admin",
+        "--server",
+        "--no-cache",
+        "--",
+        "touch",
+        ran.to_str().unwrap(),
+    ]);
+    let (_, stderr) = texts(&output);
+    assert_eq!(output.status.code(), Some(125), "{stderr}");
+    assert!(
+        stderr.contains("serves temporary credentials only"),
+        "{stderr}"
+    );
+    assert!(!ran.exists());
 }
 
 /// Under `[agent] max_ttl`, an Identity Center role's session, whose length
@@ -2146,6 +2241,8 @@ async fn an_agent_gets_shortened_sessions_from_the_endpoint_too() {
             "GetScopedCredentials",
             "<Credentials><AccessKeyId>ASIASCOPED</AccessKeyId><SecretAccessKey>s</SecretAccessKey><SessionToken>t</SessionToken><Expiration>2100-01-01T00:00:00Z</Expiration></Credentials>",
         ))
+        // Once for each command: the endpoint starts with what it has.
+        .expect(2)
         .mount(&server)
         .await;
     let printed = exec_child(

@@ -14,7 +14,7 @@ use std::future::Future;
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// The longest request head, and the largest body, read.
@@ -158,14 +158,17 @@ where
     let _ = tokio::time::timeout(READ_TIMEOUT, write_response(&mut stream, &response)).await;
 }
 
-async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Request> {
+/// Reads a request, refusing one whose end two readers could see in two
+/// places.
+async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> anyhow::Result<Request> {
     let mut buf = Vec::with_capacity(1024);
     let head_end = loop {
-        if let Some(end) = find(&buf, b"\r\n\r\n") {
-            break end;
-        }
-        if buf.len() > MAX_HEAD {
+        let end = find(&buf, b"\r\n\r\n");
+        if end.unwrap_or(buf.len()) > MAX_HEAD {
             bail!("request head too large");
+        }
+        if let Some(end) = end {
+            break end;
         }
         let mut chunk = [0u8; 4096];
         let n = stream.read(&mut chunk).await?;
@@ -178,7 +181,8 @@ async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Request> {
     let mut lines = head.split("\r\n");
     let request_line = lines.next().unwrap_or_default();
     let mut parts = request_line.split(' ');
-    let (Some(method), Some(target), Some(_version)) = (parts.next(), parts.next(), parts.next())
+    let (Some(method), Some(target), Some("HTTP/1.1" | "HTTP/1.0"), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         bail!("malformed request line");
     };
@@ -193,16 +197,29 @@ async fn read_request(stream: &mut TcpStream) -> anyhow::Result<Request> {
     };
     for line in lines {
         let (name, value) = line.split_once(':').context("malformed header")?;
+        // Nor a space before the colon, a folded line or a bare line feed.
+        let is_name = !name.is_empty() && name.bytes().all(|b| b.is_ascii_graphic());
+        if !is_name || value.contains(['\r', '\n', '\0']) {
+            bail!("malformed header");
+        }
         request
             .headers
-            .push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+            .push((name.to_ascii_lowercase(), value.trim().to_string()));
     }
     if request.header("transfer-encoding").is_some() {
         bail!("chunked bodies are not accepted");
     }
-    let length: usize = match request.header("content-length") {
-        Some(n) => n.parse().context("bad Content-Length")?,
-        None => 0,
+    let mut lengths = request
+        .headers
+        .iter()
+        .filter(|(name, _)| name == "content-length");
+    let length: usize = match (lengths.next(), lengths.next()) {
+        (None, _) => 0,
+        // `parse` would take a sign.
+        (Some((_, n)), None) if n.bytes().all(|b| b.is_ascii_digit()) => {
+            n.parse().context("bad Content-Length")?
+        }
+        _ => bail!("bad Content-Length"),
     };
     if length > MAX_BODY {
         bail!("request body too large");
@@ -241,6 +258,8 @@ async fn write_response(stream: &mut TcpStream, response: &Response) -> anyhow::
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let head = format!(
@@ -265,6 +284,71 @@ mod tests {
         assert!(!secret_matches(Some("ab"), "abc"));
         assert!(!secret_matches(Some(""), "abc"));
         assert!(!secret_matches(None, "abc"));
+    }
+
+    #[tokio::test]
+    async fn requests_are_read_within_their_limits_and_one_way_only() {
+        // In pieces, so nothing depends on how the bytes arrive.
+        async fn read(text: String, piece: usize) -> anyhow::Result<Request> {
+            let (mut client, mut server) = tokio::io::duplex(1024);
+            let send = async move {
+                for piece in text.as_bytes().chunks(piece) {
+                    if client.write_all(piece).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::join!(send, async move { read_request(&mut server).await }).1
+        }
+        let with_head = |length: usize| {
+            let start = "GET / HTTP/1.1\r\nx: ";
+            format!("{start}{}\r\n\r\n", "a".repeat(length - start.len()))
+        };
+        for piece in [1000, 4096] {
+            for (length, fits) in [
+                (MAX_HEAD - 1, true),
+                (MAX_HEAD, true),
+                (MAX_HEAD + 1, false),
+            ] {
+                assert_eq!(
+                    read(with_head(length), piece).await.is_ok(),
+                    fits,
+                    "{length}"
+                );
+            }
+        }
+        let with_body = |length: usize| {
+            format!(
+                "POST / HTTP/1.1\r\nContent-Length: {length}\r\n\r\n{}",
+                "b".repeat(length)
+            )
+        };
+        assert_eq!(
+            read(with_body(MAX_BODY), 4096).await.unwrap().body.len(),
+            MAX_BODY
+        );
+        assert!(read(with_body(MAX_BODY + 1), 4096).await.is_err());
+        // A byte at a time, and more than was announced.
+        let request = read("POST / HTTP/1.1\r\nContent-Length: 2\r\n\r\nabc".into(), 1).await;
+        assert_eq!(request.unwrap().body, b"ab");
+        for refused in [
+            "",
+            "GET / HTTP/1.1\r\nHost: x\r\n",
+            "GET /\r\n\r\n",
+            "GET / x HTTP/1.1\r\n\r\n",
+            "GET / HTTP/2\r\n\r\n",
+            "POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nabc",
+            "POST / HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na",
+            "POST / HTTP/1.1\r\nContent-Length: +1\r\n\r\na",
+            "POST / HTTP/1.1\r\nContent-Length: 1, 1\r\n\r\na",
+            "POST / HTTP/1.1\r\nContent-Length : 1\r\n\r\na",
+            "POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+            "GET / HTTP/1.1\r\nx: a\r\n folded: b\r\n\r\n",
+            "GET / HTTP/1.1\r\nx: a\nauthorization: b\r\n\r\n",
+            "GET / HTTP/1.1\r\nno colon\r\n\r\n",
+        ] {
+            assert!(read(refused.into(), 7).await.is_err(), "{refused:?}");
+        }
     }
 
     #[tokio::test]

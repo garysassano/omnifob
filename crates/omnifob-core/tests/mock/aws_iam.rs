@@ -963,3 +963,47 @@ async fn a_session_is_started_by_one_command_at_a_time() {
     let revoke = providers::revoke(&config, &session);
     guard.refused_while_held("held", &server, revoke).await;
 }
+
+/// The container endpoint passes an outage or throttling at STS on as a 503,
+/// and answers once it is over; a refusal is not dressed up as one.
+#[tokio::test]
+async fn the_endpoint_tells_an_outage_from_a_refusal() {
+    let (_guard, server) = setup().await;
+    let iam = config("");
+    login(&server, "legacy", &iam).await;
+    let profile = aws::iam::discover("legacy", &iam).await.unwrap().remove(0);
+    let mut config = Config::default();
+    config
+        .integrations
+        .insert("legacy".into(), Integration::AwsIam(iam));
+    let error = |status, code: &str| {
+        ResponseTemplate::new(status)
+            .insert_header("content-type", "text/xml")
+            .set_body_string(format!(
+                r#"<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><Error><Code>{code}</Code><Message>no</Message></Error><RequestId>1</RequestId></ErrorResponse>"#
+            ))
+    };
+    for (priority, times, answer) in [
+        // The SDK tries three times.
+        (1, 3, error(500, "InternalFailure")),
+        (2, 3, error(400, "Throttling")),
+        (3, 1, error(403, "AccessDenied")),
+        (4, 1, sts("GetSessionToken", &temporary("ASIASESSION"))),
+    ] {
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_string_contains("Action=GetSessionToken"))
+            .respond_with(answer)
+            .up_to_n_times(times)
+            .with_priority(priority)
+            .expect(times)
+            .mount(&server)
+            .await;
+    }
+    let source = omnifob_core::provision::Source::new(config, profile);
+    let answers = crate::support::container_answers(source, 4).await;
+    let statuses: Vec<u16> = answers.iter().map(|(status, _)| *status).collect();
+    assert_eq!(statuses, [503, 503, 500, 200], "{answers:?}");
+    assert_eq!(answers[0].1["code"], "Unavailable");
+    assert_eq!(answers[3].1["AccessKeyId"], "ASIASESSION");
+}

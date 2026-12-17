@@ -399,6 +399,20 @@ async fn a_server_error_during_renewal_keeps_the_session() {
         !message.contains("SdkBody") && !message.contains("headers"),
         "{message}"
     );
+
+    // A command's endpoint passes it on as an outage, so SDKs ask again.
+    let mut all = Config::default();
+    all.integrations
+        .insert("outage".into(), Integration::AwsSso(config()));
+    let target = omnifob_core::Target::Aws {
+        account_id: "111111111111".into(),
+        account_name: "Dev".into(),
+        role_name: "Admin".into(),
+    };
+    let profile = omnifob_core::Profile::new("outage", "dev", "Admin", target);
+    let source = omnifob_core::provision::Source::new(all, profile);
+    let answers = crate::support::container_answers(source, 1).await;
+    assert_eq!(answers[0].0, 503, "{answers:?}");
     assert!(aws::sso::session("outage").unwrap().unwrap().1, "kept");
 }
 

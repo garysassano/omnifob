@@ -20,6 +20,38 @@ pub struct Scratch {
     _entered: Entered,
 }
 
+/// What `n` requests in a row to a container credentials endpoint over
+/// `source` are answered: the statuses and the bodies.
+#[allow(dead_code)]
+pub async fn container_answers(
+    source: omnifob_core::provision::Source,
+    n: usize,
+) -> Vec<(u16, serde_json::Value)> {
+    let mut provision = omnifob_core::provision::aws_container_endpoint(source.into())
+        .await
+        .unwrap();
+    let variable = |name: &str| {
+        let found = provision.set.iter().find(|(n, _)| n == name);
+        found.unwrap().1.clone()
+    };
+    let url = variable("AWS_CONTAINER_CREDENTIALS_FULL_URI");
+    let token = variable("AWS_CONTAINER_AUTHORIZATION_TOKEN");
+    let requests = async {
+        let mut answers = Vec::new();
+        for _ in 0..n {
+            let request = reqwest::Client::new().get(&url);
+            let answer = request.header("authorization", &token).send().await;
+            let answer = answer.unwrap();
+            answers.push((answer.status().as_u16(), answer.json().await.unwrap()));
+        }
+        answers
+    };
+    tokio::select! {
+        () = provision.tasks.remove(0) => unreachable!(),
+        answers = requests => answers,
+    }
+}
+
 impl Scratch {
     /// A context whose calls go to `endpoints`.
     #[allow(dead_code)]

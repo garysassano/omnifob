@@ -28,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use super::sts::{CHAINED_MAX, RoleRequest, SESSION_MIN, assume_role};
 use super::{describe_error, error_body, service_endpoint};
 use crate::config::AwsSsoConfig;
+use crate::http::Unavailable;
 use crate::oauth::percent_encode;
 use crate::providers::sign_in;
 use crate::{Credentials, Error, Profile, Result, Target, oauth, store};
@@ -696,10 +697,15 @@ async fn current_token(
         .await
         .map_err(|e| match e {
             TokenError::Session(e) => e,
-            TokenError::NotRenewed(cause) => anyhow!(
-                "could not renew the sign-in for '{integration}' with IAM Identity Center: {cause:#}; run `fob login {integration}` if this persists"
-            )
-            .into(),
+            TokenError::NotRenewed(cause) => {
+                let message = format!(
+                    "could not renew the sign-in for '{integration}' with IAM Identity Center: {cause:#}; run `fob login {integration}` if this persists"
+                );
+                match Unavailable::caused(&cause) {
+                    true => anyhow::Error::from(Unavailable::new(message)).into(),
+                    false => anyhow!(message).into(),
+                }
+            }
         })
 }
 
@@ -832,7 +838,7 @@ async fn refresh(token: &SsoToken) -> std::result::Result<SsoToken, RefreshError
             if network_controls_denied(&e) {
                 // Connecting to the allowed network fixes this; the session
                 // at Identity Center is intact.
-                return RefreshError::Transient(anyhow!("{}", describe(&e)));
+                return RefreshError::Transient(super::call_failed(&e, describe(&e)));
             }
             // `InvalidRequestException` without a reason is final too: the
             // same refresh token and client get the same answer however often
@@ -857,7 +863,7 @@ async fn refresh(token: &SsoToken) -> std::result::Result<SsoToken, RefreshError
                         | CreateTokenError::UnauthorizedClientException(_)
                 )
             );
-            let source = anyhow!("{}", describe(&e));
+            let source = super::call_failed(&e, describe(&e));
             if refused {
                 RefreshError::Refused {
                     client_refused,
@@ -911,7 +917,7 @@ where
     if e.code() == Some("UnauthorizedException") && !network_controls_denied(&e) {
         PortalError::Unauthorized
     } else {
-        PortalError::Other(anyhow!("{what}: {}", describe(&e)))
+        PortalError::Other(super::call_failed(&e, format!("{what}: {}", describe(&e))))
     }
 }
 

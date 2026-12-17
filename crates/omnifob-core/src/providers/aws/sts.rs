@@ -101,7 +101,7 @@ pub async fn caller_identity(creds: &Credentials, region: &str) -> anyhow::Resul
         .get_caller_identity()
         .send()
         .await
-        .map_err(|e| anyhow!(super::describe_error(&e)))?;
+        .map_err(|e| super::call_failed(&e, super::describe_error(&e)))?;
     Ok(CallerIdentity {
         arn: identity.arn().unwrap_or("unknown").to_string(),
         account: identity
@@ -160,7 +160,7 @@ pub(crate) async fn assume_role(
                 request.role_arn
             )
         } else {
-            anyhow!(message)
+            super::call_failed(&e, message)
         }
     })?;
     from_sts(
@@ -211,7 +211,10 @@ pub(crate) async fn scoped_credentials(
                     "STS rejected the scope-down policy as malformed: check the IAM policy JSON \
                      ({detail})"
                 ),
-                _ => anyhow!("scoping the credentials with GetScopedCredentials: {detail}"),
+                _ => super::call_failed(
+                    &e,
+                    format!("scoping the credentials with GetScopedCredentials: {detail}"),
+                ),
             }
         })?;
     let region = creds.env.get("AWS_REGION").map(String::as_str);

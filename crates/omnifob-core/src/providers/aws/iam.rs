@@ -258,7 +258,7 @@ pub async fn session_credentials(
     let response = call
         .send()
         .await
-        .map_err(|e| anyhow!(super::describe_error(&e)))
+        .map_err(|e| super::call_failed(&e, super::describe_error(&e)))
         .context("starting a session with the access key")?;
     let session = sts::from_sts(
         response.credentials().context("no credentials returned")?,
@@ -422,7 +422,7 @@ pub async fn console_url(
         .duration_seconds(sts::whole_seconds(duration)?)
         .send()
         .await
-        .map_err(|e| anyhow!(super::describe_error(&e)))
+        .map_err(|e| super::call_failed(&e, super::describe_error(&e)))
         .context("getting a federated session for the console")?;
     let creds = sts::from_sts(
         response.credentials().context("no credentials returned")?,
