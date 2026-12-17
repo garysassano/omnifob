@@ -1090,7 +1090,10 @@ fn run_waiting_loop(
                     let _ = action_tx.send(UiAction::Cancelled);
                     return;
                 }
-                (KeyCode::Esc | KeyCode::Char('q' | 'Q'), KeyModifiers::NONE) => {
+                (
+                    KeyCode::Esc | KeyCode::Char('q' | 'Q'),
+                    KeyModifiers::NONE | KeyModifiers::SHIFT,
+                ) => {
                     let _ = action_tx.send(UiAction::Cancelled);
                     return;
                 }
@@ -1173,7 +1176,9 @@ fn run_waiting_loop(
                         }
                     }
                 }
-                (KeyCode::Char('v' | 'V'), KeyModifiers::NONE) if !url_expanded => {
+                (KeyCode::Char('v' | 'V'), KeyModifiers::NONE | KeyModifiers::SHIFT)
+                    if !url_expanded =>
+                {
                     // Clear the live block, print the full URL cleanly in scrollback
                     // so the user can inspect/select it, then re-allocate the live block below.
                     let mut err = std::io::stderr();
@@ -1195,7 +1200,9 @@ fn run_waiting_loop(
                     let _ = err.flush();
                     url_expanded = true;
                 }
-                (KeyCode::Char('d' | 'D'), KeyModifiers::NONE) if prompt.can_switch_device => {
+                (KeyCode::Char('d' | 'D'), KeyModifiers::NONE | KeyModifiers::SHIFT)
+                    if prompt.can_switch_device =>
+                {
                     let _ = action_tx.send(UiAction::SwitchToDevice);
                     return;
                 }
