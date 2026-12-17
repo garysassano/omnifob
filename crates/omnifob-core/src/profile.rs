@@ -375,14 +375,14 @@ impl ProfileCache {
 
     /// Drops the integrations that the config, read from `config_file`, no
     /// longer has. Those that came from another config file stay for as long
-    /// as that file exists.
+    /// as that file may still exist. A failed lookup cannot establish removal.
     pub fn prune(&mut self, config: &crate::Config, config_file: &Path) {
         self.integrations.retain(|name, synced| {
             config.integrations.contains_key(name)
                 || synced
                     .config_file
                     .as_deref()
-                    .is_some_and(|other| other != config_file && other.exists())
+                    .is_some_and(|other| other != config_file && other.try_exists().unwrap_or(true))
         });
     }
 
@@ -542,6 +542,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("profiles.json")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pruning_distinguishes_a_missing_config_from_a_failed_lookup() {
+        let config = scratch("prune");
+        let other = config.with_file_name("other.toml");
+        // Even a privileged process cannot resolve a symlink loop.
+        std::os::unix::fs::symlink(&other, &other).unwrap();
+        let mut cache = ProfileCache::default();
+        let mut found = SyncedProfiles::now(vec![aws("work", "Prod", "Admin")]);
+        found.config_file = Some(other.clone());
+        assert!(cache.publish("work", None, found));
+        cache.prune(&crate::Config::default(), &config);
+        assert!(cache.integrations.contains_key("work"));
+
+        std::fs::remove_file(other).unwrap();
+        cache.prune(&crate::Config::default(), &config);
+        assert!(cache.integrations.is_empty());
+        std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
     }
 
     #[test]
