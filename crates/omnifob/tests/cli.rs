@@ -2339,6 +2339,11 @@ async fn export_writes_the_aws_config_atomically_and_rename_warns_about_it() {
     assert!(stderr.contains("still has profiles for 'acme'"), "{stderr}");
     let (stdout, _) = fob.ok(&["list"]);
     assert_eq!(lines(&stdout), ["corp/dev/Admin", "corp/prod/Admin"]);
+    fob.ok(&["export", "aws-config", "--write"]);
+    let exported = std::fs::read_to_string(fob.aws_config()).unwrap();
+    assert!(exported.contains("creds corp/dev/Admin") && !exported.contains("acme/"));
+    let (_, stderr) = fob.ok(&["rename", "corp", "acme"]);
+    assert!(stderr.contains("still has profiles for 'corp'"), "{stderr}");
 }
 
 /// `fob export aws-config` refuses a prefix the AWS config cannot hold and
@@ -5025,6 +5030,95 @@ async fn profiles_follow_the_config_without_a_sync() {
     assert!(stderr.contains("dropping the profiles of acme"), "{stderr}");
     assert!(synced().is_empty());
     assert!(fob.fails(&["sync"]).contains("no integrations configured"));
+}
+
+/// A rename that cannot write the config changes nothing, and one killed
+/// after it did is finished by running it again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_that_stopped_is_undone_or_finished() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fob, _server) = synced_portal("rename-stopped").await;
+    fob.ok(&["creds", "acme/prod/Admin"]);
+    let dir = fob.root.join("config");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("config.toml");
+    std::fs::copy(fob.config_file(), &config).unwrap();
+    let rename =
+        |old: &str, new: &str| fob.run(&["--config", config.to_str().unwrap(), "rename", old, new]);
+    let allow = |mode| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    let before = std::fs::read_to_string(&config).unwrap();
+    allow(0o500);
+    let refused = rename("acme", "corp");
+    allow(0o700);
+    assert!(!refused.status.success());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+    let (token, moved) = (
+        fob.secret("aws-sso/acme/token"),
+        fob.secret("aws-sso/corp/token"),
+    );
+    assert!(token.exists() && !moved.exists());
+    let renaming = fob.root.join("state/omnifob/renaming");
+    assert!(entries(&renaming).is_empty());
+
+    // As it is when killed with the config written.
+    std::fs::write(renaming.join("acme"), "corp").unwrap();
+    std::fs::copy(&token, &moved).unwrap();
+    let after = before.replace("[integrations.acme", "[integrations.corp");
+    std::fs::write(&config, &after).unwrap();
+    let (_, stderr) = texts(&rename("acme", "corp"));
+    assert!(
+        stderr.contains("renamed 'acme' to 'corp' (kept the sign-in)"),
+        "{stderr}"
+    );
+    assert!(moved.exists() && !token.exists());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), after);
+    assert!(entries(&renaming).is_empty());
+    let history = fob.root.join("state/omnifob/history.json");
+    let history = std::fs::read_to_string(history).unwrap();
+    assert!(
+        history.contains("corp/prod/Admin") && !history.contains("acme/"),
+        "{history}"
+    );
+
+    // Done: there is nothing left to finish.
+    let (_, stderr) = texts(&rename("acme", "corp"));
+    assert!(stderr.contains("already exists"), "{stderr}");
+    // Another name, and only its case.
+    assert!(rename("corp", "acme").status.success());
+    assert!(rename("acme", "Acme").status.success());
+    assert!(fob.secret("aws-sso/Acme/token").exists() && !token.exists());
+    let listed = fob.run(&["--config", config.to_str().unwrap(), "list"]);
+    let (listed, _) = texts(&listed);
+    assert_eq!(lines(&listed), ["Acme/dev/Admin", "Acme/prod/Admin"]);
+}
+
+/// The longest names work everywhere, and a longer one is refused up front.
+#[tokio::test(flavor = "multi_thread")]
+async fn long_names_work_or_are_refused_at_once() {
+    let fob = Fob::new("long-names");
+    let config = |name: &str, label: &str| {
+        fob.write_config(&format!(
+            "[integrations.{name}]\ntype = \"command\"\naccount = \"{label}\"\n\
+             command = [\"sh\", \"-c\", \"echo '{{\\\"env\\\":{{\\\"K\\\":\\\"v\\\"}}}}'\"]\n"
+        ));
+    };
+    let (name, label) = ("N".repeat(64), "L".repeat(85));
+    config(&name, &label);
+    let (listed, _) = fob.ok(&["list"]);
+    let id = lines(&listed)[0].to_string();
+    assert!(id.starts_with(&name), "{id}");
+    if cfg!(unix) {
+        assert_eq!(exec_child(&fob, &id, &[], &["K"]), ["K=v"]);
+        fob.ok(&["logout", &name]);
+    }
+    let longer = "N".repeat(85);
+    config(&longer, &label);
+    let stderr = fob.fails(&["list"]);
+    assert!(stderr.contains("longer than 64 characters"), "{stderr}");
 }
 
 /// Two config files can share the state directory: using one does not drop

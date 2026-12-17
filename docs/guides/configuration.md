@@ -21,7 +21,7 @@ start_url = "https://acme.awsapps.com/start"
 sso_region = "eu-central-1"
 ```
 
-Integration names may contain only letters, digits, `.`, `_` and `-`, and may not start with `-`. A config with another name is refused with a pointer to `fob rename "<old name>" <new-name>`, which still works on it.
+Integration names may contain only letters, digits, `.`, `_` and `-`, may not start with `-`, and are at most 64 characters long. A config with another name is refused: change the name in the file, then run `fob login <name>` again.
 
 Every key is checked when the config loads, and an error names the key: Regions, account IDs, role ARNs and their partitions, session names and lengths, `https://` start URLs, service account emails, Cloudflare template names, IP ranges and lifetimes (more than five minutes, when omnifob would mint the token again), token presets and variable names, and configured roles whose labels would give two profiles one id.
 

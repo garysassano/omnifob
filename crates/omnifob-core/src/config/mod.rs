@@ -337,7 +337,7 @@ impl Config {
         let mut config: Self = toml::from_str(text)
             .map_err(|e| crate::redact::toml_error(text, e.message(), e.span()))?;
         for name in config.integrations.keys() {
-            check_name("integration name", name)?;
+            check_integration_name(name)?;
         }
         if let Err(e) = config.agent.validate() {
             bail!("[agent] {e}");
@@ -527,6 +527,19 @@ pub fn check_name(what: &str, name: &str) -> anyhow::Result<()> {
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
     {
         bail!("{what} '{name}' may contain only letters, digits, '.', '_' and '-'");
+    }
+    Ok(())
+}
+
+/// The longest integration name. It is part of file names, where a capital
+/// takes three characters.
+const LONGEST_INTEGRATION_NAME: usize = 64;
+
+/// [`check_name`] for the name of an integration.
+pub fn check_integration_name(name: &str) -> anyhow::Result<()> {
+    check_name("integration name", name)?;
+    if name.len() > LONGEST_INTEGRATION_NAME {
+        bail!("integration name '{name}' is longer than {LONGEST_INTEGRATION_NAME} characters");
     }
     Ok(())
 }

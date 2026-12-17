@@ -1277,77 +1277,211 @@ pub async fn revoke(config: &Config, profile: &Profile) -> Result<Revoked> {
     Ok(revoked)
 }
 
-/// Moves an integration's stored sign-in to a new integration name.
+/// The keys an integration's sign-in is stored under, the same number and
+/// order for every name, and how many of the first hold the sign-in itself
+/// rather than something that only helps the next one.
+fn sign_in_keys(name: &str, integration: &Integration) -> (Vec<String>, usize) {
+    match integration {
+        Integration::AwsSso(_) => (aws::sso::keys(name), 1),
+        Integration::AwsIam(_) => (aws::iam::keys(name), 1),
+        Integration::AwsLogin(_) => (aws::login::keys(name), 1),
+        Integration::Gcp(_) => (gcp::keys(name), 1),
+        Integration::Azure(_) => (azure::keys(name), 1),
+        Integration::GitHub(_) => (github::keys(name), 1),
+        Integration::Cloudflare(_) => (cloudflare::keys(name), 2),
+        Integration::Token(_) => (token::keys(name), 1),
+        Integration::Command(_) => (Vec::new(), 0),
+    }
+}
+
+/// An integration's stored sign-in being renamed: it is under both names
+/// until [`finish`](Self::finish) deletes the old one or
+/// [`undo`](Self::undo) the new one. Whoever renames changes the config in
+/// between. A note in the state directory says so meanwhile: when the
+/// process is killed, the next rename knows the copies for what they are,
+/// and [`resume`](Self::resume) finishes one the config already has.
+pub struct SignInRename {
+    old: String,
+    new: String,
+    /// The keys, from and to.
+    keys: Vec<(String, String)>,
+    cloudflare: bool,
+    moved: bool,
+    _locks: (store::Lock, Option<store::Lock>),
+}
+
+/// The note on a rename under way from `old`: its new name.
+fn rename_note(old: &str) -> anyhow::Result<std::path::PathBuf> {
+    let dir = crate::paths::state_dir()?.join("renaming");
+    Ok(crate::files::key_file(&dir, old, ""))
+}
+
+/// Whether a rename from `old` to `new` was started and not finished.
+fn rename_is_under_way(old: &str, new: &str) -> bool {
+    rename_note(old)
+        .and_then(|file| Ok(std::fs::read_to_string(file)?))
+        .is_ok_and(|noted| noted == new)
+}
+
+impl SignInRename {
+    async fn lock(old: &str, new: &str, integration: &Integration) -> anyhow::Result<Self> {
+        // In one order, so two renames never wait for each other.
+        let first = sign_in::lock(old.min(new), sign_in::FOR_A_PERSON).await?;
+        let second = match old == new {
+            true => None,
+            false => Some(sign_in::lock(old.max(new), sign_in::FOR_A_PERSON).await?),
+        };
+        let (from, _) = sign_in_keys(old, integration);
+        let (to, _) = sign_in_keys(new, integration);
+        Ok(Self {
+            old: old.to_string(),
+            new: new.to_string(),
+            keys: from.into_iter().zip(to).collect(),
+            cloudflare: matches!(integration, Integration::Cloudflare(_)),
+            moved: false,
+            _locks: (first, second),
+        })
+    }
+
+    /// Copies the sign-in to `new`, or fails with nothing changed. It also
+    /// fails when a sign-in is stored there that is not such a copy.
+    pub async fn begin(old: &str, new: &str, integration: &Integration) -> anyhow::Result<Self> {
+        let mut rename = Self::lock(old, new, integration).await?;
+        let sign_ins = sign_in_keys(old, integration).1;
+        let ours = old == new || rename_is_under_way(old, new);
+        let mut values = Vec::new();
+        for (i, (from, to)) in rename.keys.iter().enumerate() {
+            let value = store::get::<serde_json::Value>(from)?;
+            if i < sign_ins {
+                let there = store::get::<serde_json::Value>(to)?;
+                if !ours && there.is_some() && there != value {
+                    anyhow::bail!(
+                        "a sign-in is still stored under '{new}', from an integration the config no longer has; \
+                         pick another name, or add '{new}' again and run `fob logout {new}`"
+                    );
+                }
+                rename.moved |= value.is_some();
+            }
+            values.push((to.clone(), value));
+        }
+        if old == new {
+            return Ok(rename);
+        }
+        if rename.cloudflare && !ours {
+            cloudflare::check_catalog_is_free(old, new)?;
+        }
+        let copied = rename_note(old)
+            .and_then(|note| crate::files::write_private(&note, new))
+            .and_then(|()| {
+                crate::cache::replacing_sign_in(new, || {
+                    if rename.cloudflare {
+                        cloudflare::copy_catalog(old, new)?;
+                    }
+                    for (to, value) in &values {
+                        match value {
+                            Some(value) => store::set(to, value)?,
+                            // What an earlier integration of that name left.
+                            None => drop(store::delete(to)?),
+                        }
+                    }
+                    Ok(())
+                })
+            });
+        if let Err(e) = copied {
+            return Err(match rename.undo() {
+                Ok(()) => e,
+                Err(left) => e.context(format!(
+                    "part of the sign-in is left under '{new}' ({left:#}); renaming again replaces it"
+                )),
+            });
+        }
+        Ok(rename)
+    }
+
+    /// A rename to `new` that was stopped, or failed, after the config had
+    /// the new name; `None` when there is none.
+    pub async fn resume(
+        old: &str,
+        new: &str,
+        integration: &Integration,
+    ) -> anyhow::Result<Option<Self>> {
+        if old == new || !rename_is_under_way(old, new) {
+            return Ok(None);
+        }
+        let mut rename = Self::lock(old, new, integration).await?;
+        for (_, to) in &rename.keys[..sign_in_keys(new, integration).1] {
+            rename.moved |= store::get::<serde_json::Value>(to)?.is_some();
+        }
+        Ok(Some(rename))
+    }
+
+    /// Whether there was a sign-in.
+    pub fn moved(&self) -> bool {
+        self.moved
+    }
+
+    /// Deletes what is stored under the old name, the rest also when part
+    /// of it fails.
+    pub fn finish(self) -> anyhow::Result<()> {
+        if self.old == self.new {
+            return Ok(());
+        }
+        ended::rename(&self.old, &self.new);
+        crate::cache::replacing_sign_in(&self.old, || {
+            let mut result = Ok(());
+            if self.cloudflare {
+                // Once more, for a token minted under the old name since.
+                result = cloudflare::rename_catalog(&self.old, &self.new);
+            }
+            for (from, to) in &self.keys {
+                result = result.and(store::delete_original(from, to));
+            }
+            result
+        })?;
+        self.forget_note()
+    }
+
+    /// Deletes the copies.
+    pub fn undo(self) -> anyhow::Result<()> {
+        if self.old == self.new {
+            return Ok(());
+        }
+        crate::cache::replacing_sign_in(&self.new, || {
+            let mut result = Ok(());
+            if self.cloudflare {
+                cloudflare::forget_catalog(&self.new);
+            }
+            for (from, to) in &self.keys {
+                result = result.and(store::delete_original(to, from));
+            }
+            result
+        })?;
+        self.forget_note()
+    }
+
+    fn forget_note(&self) -> anyhow::Result<()> {
+        let note = rename_note(&self.old)?;
+        match std::fs::remove_file(&note) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("removing {}", note.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Moves an integration's stored sign-in to a new integration name; returns
+/// whether there was one. To change a config along with it, use
+/// [`SignInRename`].
 pub async fn rename_sign_in(
     old: &str,
     new: &str,
     integration: &Integration,
 ) -> anyhow::Result<bool> {
-    // In one order, so two renames never wait for each other.
-    let _first = sign_in::lock(old.min(new), sign_in::FOR_A_PERSON).await?;
-    let _second = match old == new {
-        true => None,
-        false => Some(sign_in::lock(old.max(new), sign_in::FOR_A_PERSON).await?),
-    };
-    let moved = crate::cache::replacing_sign_in(old, || {
-        crate::cache::replacing_sign_in(new, || rename_stored_sign_in(old, new, integration))
-    })?;
-    ended::rename(old, new);
+    let rename = SignInRename::begin(old, new, integration).await?;
+    let moved = rename.moved();
+    rename.finish()?;
     Ok(moved)
-}
-
-fn rename_stored_sign_in(old: &str, new: &str, integration: &Integration) -> anyhow::Result<bool> {
-    match integration {
-        Integration::AwsSso(_)
-        | Integration::AwsIam(_)
-        | Integration::AwsLogin(_)
-        | Integration::Gcp(_)
-        | Integration::Azure(_)
-        | Integration::GitHub(_) => {
-            let (from, to) = match integration {
-                Integration::AwsSso(_) => (aws::sso::keys(old), aws::sso::keys(new)),
-                Integration::AwsIam(_) => (aws::iam::keys(old), aws::iam::keys(new)),
-                Integration::AwsLogin(_) => (aws::login::keys(old), aws::login::keys(new)),
-                Integration::Gcp(_) => (gcp::keys(old), gcp::keys(new)),
-                Integration::Azure(_) => (azure::keys(old), azure::keys(new)),
-                _ => (github::keys(old), github::keys(new)),
-            };
-            let mut moved = false;
-            let mut done: Vec<(&String, String)> = Vec::new();
-            for (i, (from, to)) in from.iter().zip(to).enumerate() {
-                // The first key is the sign-in itself: what "kept the sign-in" means.
-                let renamed = match store::rename(from, &to) {
-                    Ok(renamed) => renamed,
-                    Err(e) => {
-                        // Move back what moved, so a sign-in is never left
-                        // split between two names.
-                        for (from, to) in done.iter().rev() {
-                            let _ = store::rename(to, from);
-                        }
-                        return Err(e);
-                    }
-                };
-                moved = moved || (renamed && i == 0);
-                if renamed {
-                    done.push((from, to));
-                }
-            }
-            Ok(moved)
-        }
-        Integration::Cloudflare(_) => {
-            cloudflare::rename_catalog(old, new)?;
-            let oauth = cloudflare::oauth::rename(old, new)?;
-            Ok(store::rename(
-                &format!("cloudflare/{old}/bootstrap"),
-                &format!("cloudflare/{new}/bootstrap"),
-            )? || oauth)
-        }
-        Integration::Token(_) => store::rename(
-            &format!("token/{old}/secrets"),
-            &format!("token/{new}/secrets"),
-        ),
-        Integration::Command(_) => Ok(false),
-    }
 }
 
 /// Makes every cached credential in the keychain unusable, also those of

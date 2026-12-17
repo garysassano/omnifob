@@ -141,6 +141,11 @@ pub(crate) fn template<'a>(
         .or_else(|| BUILTIN.get_or_init(builtin_templates).get(name))
 }
 
+/// The keychain entries of its sign-ins: the bootstrap token and OAuth.
+pub(super) fn keys(integration: &str) -> Vec<String> {
+    vec![bootstrap_key(integration), oauth::token_key(integration)]
+}
+
 fn bootstrap_key(integration: &str) -> String {
     format!("cloudflare/{integration}/bootstrap")
 }

@@ -432,6 +432,10 @@ pub fn secrets(config: &TokenConfig) -> anyhow::Result<Vec<(String, Vec<String>)
         .collect())
 }
 
+pub(super) fn keys(integration: &str) -> Vec<String> {
+    vec![secrets_key(integration)]
+}
+
 fn secrets_key(integration: &str) -> String {
     format!("token/{integration}/secrets")
 }

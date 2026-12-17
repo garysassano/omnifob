@@ -2,6 +2,7 @@
 //! omnifob minted, kept in the state directory and changed under a lock.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use jiff::Timestamp;
@@ -198,8 +199,52 @@ pub(super) fn groups_in<'a>(
     groups.get(key).map_or(&[], |g| g.groups.as_slice())
 }
 
-fn catalog_file(integration: &str) -> anyhow::Result<std::path::PathBuf> {
-    Ok(crate::paths::state_dir()?.join(format!("cloudflare-{integration}.json")))
+fn catalog_file(integration: &str) -> anyhow::Result<PathBuf> {
+    let name = crate::files::encode_key_filename(integration);
+    Ok(crate::paths::state_dir()?.join(format!("cloudflare-{name}.json")))
+}
+
+/// Where releases before 0.29 kept the catalog of an integration with
+/// capitals in its name. Where the file system ignores case, that of `Acme`
+/// is also that of `acme` and may hold the tokens of both.
+fn earlier_file(integration: &str) -> anyhow::Result<Option<PathBuf>> {
+    let file = crate::paths::state_dir()?.join(format!("cloudflare-{integration}.json"));
+    Ok((file != catalog_file(integration)?).then_some(file))
+}
+
+/// Splits a catalog shared by names that differ only in case: what is
+/// `integration`'s, and the tokens that are another's.
+fn split_catalog(mut catalog: Catalog, integration: &str) -> (Catalog, Catalog) {
+    let others = catalog
+        .minted
+        .extract_if(.., |profile, _| {
+            let owner = profile.split('/').next().unwrap_or_default();
+            owner != integration && owner.eq_ignore_ascii_case(integration)
+        })
+        .collect();
+    let others = Catalog {
+        minted: others,
+        ..Catalog::default()
+    };
+    (catalog, others)
+}
+
+/// Takes `integration`'s tokens out of the file an earlier release kept them
+/// in, once they are in its own (or are to be forgotten).
+fn leave_earlier_file(integration: &str) -> anyhow::Result<()> {
+    let Some(file) = earlier_file(integration)? else {
+        return Ok(());
+    };
+    let Some(catalog) = read_file(&file)? else {
+        return Ok(());
+    };
+    let (_, others) = split_catalog(catalog, integration);
+    if others.minted.is_empty() {
+        crate::files::retry_busy(|| std::fs::remove_file(&file))
+            .with_context(|| format!("removing {}", file.display()))
+    } else {
+        crate::files::write_private(&file, serde_json::to_string(&others)?)
+    }
 }
 
 /// The catalog for reading only, where doing without it is fine: empty when it is missing or unreadable. Never written back as it is;
@@ -215,13 +260,27 @@ pub(super) fn load_catalog(integration: &str) -> Catalog {
 /// cannot be read or parsed is an error, never an empty catalog, so an
 /// update cannot replace token IDs it failed to see.
 pub(super) fn read_catalog(integration: &str) -> anyhow::Result<Catalog> {
-    let file = catalog_file(integration)?;
-    let text = match crate::files::retry_busy(|| std::fs::read_to_string(&file)) {
+    Ok(stored_catalog(integration)?.unwrap_or_default())
+}
+
+/// [`read_catalog`], which is `None` when there is no file.
+fn stored_catalog(integration: &str) -> anyhow::Result<Option<Catalog>> {
+    if let Some(catalog) = read_file(&catalog_file(integration)?)? {
+        return Ok(Some(catalog));
+    }
+    let Some(file) = earlier_file(integration)? else {
+        return Ok(None);
+    };
+    Ok(read_file(&file)?.map(|catalog| split_catalog(catalog, integration).0))
+}
+
+fn read_file(file: &Path) -> anyhow::Result<Option<Catalog>> {
+    let text = match crate::files::retry_busy(|| std::fs::read_to_string(file)) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Catalog::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e).with_context(|| format!("reading {}", file.display())),
     };
-    crate::redact::from_json(&text).with_context(|| {
+    crate::redact::from_json(&text).map(Some).with_context(|| {
         format!(
             "{} is not a Cloudflare catalog omnifob can read; delete it to start over (tokens it tracks are then no longer cleaned up)",
             file.display()
@@ -232,7 +291,8 @@ pub(super) fn read_catalog(integration: &str) -> anyhow::Result<Catalog> {
 pub(super) fn save_catalog(integration: &str, catalog: &Catalog) -> anyhow::Result<()> {
     let text = serde_json::to_string(catalog)?;
     // The writer tries a refused replace again on Windows.
-    crate::files::write_private(&catalog_file(integration)?, text)
+    crate::files::write_private(&catalog_file(integration)?, text)?;
+    leave_earlier_file(integration)
 }
 
 /// How long to wait for other processes updating the same catalog, each of
@@ -288,39 +348,100 @@ pub(super) fn save_lookups(
     })
 }
 
-/// Moves the stored catalog to a renamed integration, with the IDs of the
+/// The tokens tracked for `old`, filed under the profiles `new` will have.
+fn renamed_tokens(catalog: Catalog, old: &str, new: &str) -> BTreeMap<String, Vec<MintedToken>> {
+    let prefix = format!("{old}/");
+    let renamed =
+        catalog
+            .minted
+            .into_iter()
+            .map(|(profile, ids)| match profile.strip_prefix(&prefix) {
+                Some(rest) => (format!("{new}/{rest}"), ids),
+                None => (profile, ids),
+            });
+    renamed.collect()
+}
+
+/// Fails when `new` tracks tokens that are not `old`'s: an integration the
+/// config no longer has minted them, and they would pass for this one's.
+pub(in crate::providers) fn check_catalog_is_free(old: &str, new: &str) -> anyhow::Result<()> {
+    let there = read_catalog(new)?.tracked(None);
+    let ours = read_catalog(old)?.tracked(None);
+    if there.iter().any(|t| !ours.iter().any(|o| o.id == t.id)) {
+        anyhow::bail!(
+            "fob still tracks tokens minted for an earlier integration named '{new}'; pick another name, \
+             or add '{new}' again and run `fob logout {new}`"
+        );
+    }
+    Ok(())
+}
+
+/// Adds what the catalog of `old` has to that of `new`, with the IDs of the
 /// tokens minted for its profiles filed under their new IDs (`<new>/...`),
-/// so `fob revoke` still finds them. Renaming back undoes it exactly.
+/// so `fob revoke` still finds them.
+pub(in crate::providers) fn copy_catalog(old: &str, new: &str) -> anyhow::Result<()> {
+    let _locks = lock_both(old, new)?;
+    copy_locked(old, new, true).map(drop)
+}
+
+/// Both locks, always in the same order, so two renames cannot deadlock.
+fn lock_both(old: &str, new: &str) -> anyhow::Result<(store::Lock, store::Lock)> {
+    Ok((lock_catalog(old.min(new))?, lock_catalog(old.max(new))?))
+}
+
+/// What is not a tracked token is copied with `all`, or when `new` has no
+/// catalog. Returns whether `old` had one.
+fn copy_locked(old: &str, new: &str, all: bool) -> anyhow::Result<bool> {
+    let Some(catalog) = stored_catalog(old)? else {
+        return Ok(false);
+    };
+    let there = stored_catalog(new)?;
+    let mut copy = match &there {
+        Some(there) if !all => there.clone(),
+        _ => Catalog {
+            minted: BTreeMap::new(),
+            ..catalog.clone()
+        },
+    };
+    copy.minted = there.map(|c| c.minted).unwrap_or_default();
+    let known: Vec<String> = copy.tracked(None).into_iter().map(|t| t.id).collect();
+    for (profile, tokens) in renamed_tokens(catalog, old, new) {
+        for token in tokens {
+            if !known.contains(&token.id) {
+                copy.track(&profile, token);
+            }
+        }
+    }
+    save_catalog(new, &copy)?;
+    Ok(true)
+}
+
+/// Moves the catalog of `old` to `new`, with the IDs of the tokens minted
+/// for its profiles filed under their new IDs. Renaming back undoes it
+/// exactly.
 pub fn rename_catalog(old: &str, new: &str) -> anyhow::Result<()> {
     if old == new {
         // The second lock would wait for the first, then the file would be
         // written and removed.
         return Ok(());
     }
-    // Both locks, always in the same order, so two renames cannot deadlock.
-    let (first, second) = if old < new { (old, new) } else { (new, old) };
-    let _first = lock_catalog(first)?;
-    let _second = lock_catalog(second)?;
-    let from = catalog_file(old)?;
-    if !from.exists() {
+    let _locks = lock_both(old, new)?;
+    if !copy_locked(old, new, false)? {
         return Ok(());
     }
-    let mut catalog = read_catalog(old)?;
-    let prefix = format!("{old}/");
-    catalog.minted = std::mem::take(&mut catalog.minted)
-        .into_iter()
-        .map(|(profile, ids)| match profile.strip_prefix(&prefix) {
-            Some(rest) => (format!("{new}/{rest}"), ids),
-            None => (profile, ids),
-        })
-        .collect();
-    save_catalog(new, &catalog)?;
-    crate::files::retry_busy(|| std::fs::remove_file(&from))
-        .with_context(|| format!("removing {}", from.display()))
+    let from = catalog_file(old)?;
+    match crate::files::retry_busy(|| std::fs::remove_file(&from)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", from.display()))
+        }
+        _ => leave_earlier_file(old),
+    }
 }
 
 /// Removes the stored catalog, for example after signing out.
 pub fn forget_catalog(integration: &str) {
+    // First, or the next read would find the tokens there again.
+    let _ = leave_earlier_file(integration);
     if let Ok(file) = catalog_file(integration) {
         let _ = std::fs::remove_file(file);
     }

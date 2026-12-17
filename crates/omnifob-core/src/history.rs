@@ -44,11 +44,29 @@ impl History {
     /// Notes a use in the file at `path`, keeping those that other commands
     /// note at the same time.
     pub fn record(path: &Path, profile_id: &str, now: Timestamp) -> anyhow::Result<()> {
+        Self::update(path, |history| history.note(profile_id, now))
+    }
+
+    /// Files the uses of an integration's profiles under its new name.
+    pub fn rename(path: &Path, old: &str, new: &str) -> anyhow::Result<()> {
+        let prefix = format!("{old}/");
+        Self::update(path, |history| {
+            for (id, at) in std::mem::take(&mut history.used) {
+                let id = match id.strip_prefix(&prefix) {
+                    Some(rest) => format!("{new}/{rest}"),
+                    None => id,
+                };
+                history.note(&id, at);
+            }
+        })
+    }
+
+    fn update(path: &Path, change: impl FnOnce(&mut Self)) -> anyhow::Result<()> {
         let Some(_lock) = crate::store::try_lock_blocking("history", UPDATE_TIMEOUT)? else {
             anyhow::bail!("another command is writing it");
         };
         let mut history = Self::read(path)?;
-        history.note(profile_id, now);
+        change(&mut history);
         crate::files::write_private(path, serde_json::to_string(&history)?)
     }
 

@@ -42,7 +42,7 @@ fob check prod admin      # do this profile's credentials work, and what do they
 fob check acme/prod/Admin acme/dev/Admin   # several profiles, each by its full id
 fob config check          # validate config.toml offline without calling any provider (--json)
 fob sync --dry-run        # what a sync would change, offline (--json)
-fob rename acme work      # rename an integration; keeps its sign-in, profiles and the config entries naming them
+fob rename acme work      # rename an integration; keeps its sign-in, profiles and the config entries naming them (if it was interrupted, run it again)
 fob revoke --all          # delete every minted token and clear every cached credential
 fob logout --all          # sign out of every integration
 ```

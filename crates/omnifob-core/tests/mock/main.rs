@@ -13,4 +13,5 @@ mod cloudflare_oauth;
 mod command;
 mod gcp;
 mod github;
+mod rename;
 mod token;

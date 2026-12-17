@@ -6,7 +6,7 @@ use omnifob_core::profile::slug;
 use omnifob_core::{Config, Integration, Profile, paths};
 
 use crate::App;
-use crate::files::{aws_config_file, write_atomically};
+use crate::files::{FileEdit, aws_config_file, write_atomically};
 
 /// `fob export gcp-adc`: an `external_account` ADC file whose subject
 /// token comes from `fob creds <profile> --format gcp-executable`. It holds
@@ -108,9 +108,7 @@ pub(crate) fn export_aws_config(
     write: bool,
     file: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
-    use omnifob_core::import::{
-        AWS_BLOCK_BEGIN, AWS_BLOCK_END, aws_config_block, replace_aws_block,
-    };
+    use omnifob_core::import::{AWS_BLOCK_BEGIN, aws_config_block, replace_aws_block};
     check_prefix(prefix)?;
     let program = fob_program(absolute)?;
     let profiles: Vec<&Profile> = app.cache.all().filter(|p| p.target.is_aws()).collect();
@@ -177,30 +175,21 @@ pub(crate) fn export_aws_config(
         }
         return Ok(());
     }
-    let path = aws_config_file(file)?;
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
-    // A block whose end marker went missing cannot be told from what the
-    // user wrote after it, so nothing is replaced.
-    if let Some(start) = existing.find(AWS_BLOCK_BEGIN)
-        && !existing[start..].contains(AWS_BLOCK_END)
-    {
-        bail!(
-            "{} has omnifob's begin marker but not `{AWS_BLOCK_END}`; restore or delete the block \
-             by hand, then run this again",
-            path.display()
-        );
-    }
+    let edit = FileEdit::open(aws_config_file(file)?)?;
+    let path = edit.path().to_path_buf();
+    let existing = edit.text().to_string();
     // No profiles: an empty block is not added, and an old one goes.
     if written == 0 && !existing.contains(AWS_BLOCK_BEGIN) {
         eprintln!("fob: no AWS profiles to export; run `fob sync`");
         return Ok(());
     }
     let block = if written == 0 { String::new() } else { block };
-    let updated = replace_aws_block(&existing, &block);
+    let updated = replace_aws_block(&existing, &block).with_context(|| {
+        format!(
+            "omnifob's block in {} is damaged; repair or delete it by hand, then run this again",
+            path.display()
+        )
+    })?;
     if updated == existing {
         eprintln!("fob: {} is up to date", path.display());
         return Ok(());
@@ -222,7 +211,7 @@ pub(crate) fn export_aws_config(
         }
         eprintln!("fob: backed up the previous file to {}", backup.display());
     }
-    write_atomically(&path, &updated)?;
+    edit.save(&updated)?;
     eprintln!(
         "fob: wrote {written} profile(s) to omnifob's block in {}; use them with --profile {prefix}<integration>-<account>-<role>",
         path.display()
@@ -292,12 +281,9 @@ fn unique_label(label: &str, taken: impl Fn(&str) -> bool) -> String {
 /// Appends `toml` to the config file, after checking that the result is a
 /// valid config; returns the file's path.
 fn append_to_config(toml: &str) -> anyhow::Result<std::path::PathBuf> {
-    let path = paths::config_file()?;
-    let existing = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-    };
+    let edit = FileEdit::config()?;
+    let path = edit.path().to_path_buf();
+    let existing = edit.text();
     let separator = if existing.is_empty() || existing.ends_with("\n\n") {
         ""
     } else if existing.ends_with('\n') {
@@ -306,8 +292,7 @@ fn append_to_config(toml: &str) -> anyhow::Result<std::path::PathBuf> {
         "\n\n"
     };
     let updated = format!("{existing}{separator}{toml}");
-    Config::parse(&updated).context("the result would not be a valid config; nothing written")?;
-    write_atomically(&path, &updated)?;
+    edit.save_config(&updated)?;
     Ok(path)
 }
 

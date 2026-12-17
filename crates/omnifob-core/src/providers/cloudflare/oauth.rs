@@ -116,7 +116,7 @@ fn dash() -> String {
         .unwrap_or_else(|| DASH.to_string())
 }
 
-fn token_key(integration: &str) -> String {
+pub(super) fn token_key(integration: &str) -> String {
     format!("cloudflare/{integration}/oauth")
 }
 
@@ -607,10 +607,6 @@ pub async fn revoke(integration: &str) -> anyhow::Result<bool> {
 
 pub fn logout(integration: &str) -> anyhow::Result<bool> {
     store::delete(&token_key(integration))
-}
-
-pub fn rename(old: &str, new: &str) -> anyhow::Result<bool> {
-    store::rename(&token_key(old), &token_key(new))
 }
 
 #[cfg(test)]

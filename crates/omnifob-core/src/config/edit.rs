@@ -2,7 +2,7 @@
 
 use anyhow::{Context, bail};
 
-use super::{CloudflareTemplate, Config, check_name};
+use super::{CloudflareTemplate, Config, check_integration_name, check_name};
 
 /// The config's text as a document to edit.
 fn parse(text: &str) -> anyhow::Result<toml_edit::DocumentMut> {
@@ -14,7 +14,7 @@ fn parse(text: &str) -> anyhow::Result<toml_edit::DocumentMut> {
 /// Renames an integration in the text of a config file, keeping comments,
 /// layout and its sub-tables (chained roles, templates).
 pub fn rename_integration(text: &str, old: &str, new: &str) -> anyhow::Result<Renamed> {
-    check_name("integration name", new)?;
+    check_integration_name(new)?;
     let mut doc = parse(text)?;
     let integrations = doc
         .get_mut("integrations")
@@ -372,7 +372,7 @@ pub fn add_integration(
     kind: &str,
     keys: &[(&str, NewValue)],
 ) -> anyhow::Result<String> {
-    check_name("integration name", name)?;
+    check_integration_name(name)?;
     let existing = Config::parse(text).context("parsing the config")?;
     if existing.integrations.contains_key(name) {
         bail!("an integration named '{name}' already exists");
@@ -638,6 +638,11 @@ color = "red"
             "{replaced}"
         );
         assert!(Config::parse(&replaced).is_ok(), "{replaced}");
+
+        let policies = "[integrations.mine]\ntype = \"gcp\"\n\n[[agent.aws_policies]]\nprofiles = [\"mine/prod/*\"] # live\npolicy_file = \"/tmp/policy.json\"\n";
+        let renamed = rename_integration(policies, "mine", "work").unwrap();
+        assert_eq!(renamed.references, ["agent.aws_policies[0].profiles"]);
+        assert!(renamed.text.contains("profiles = [\"work/prod/*\"] # live"));
 
         // Inline arrays of tables in `labels` and `browsers.*.containers`
         // are rewritten by `rename_integration` too.

@@ -72,10 +72,58 @@ fn is_windows_device_name(stem: &str) -> bool {
             && stem.as_bytes()[3].is_ascii_digit())
 }
 
+/// The longest name [`key_file`] gives a file, suffix included. File systems
+/// allow 255 bytes, some of which go to what is added beside it.
+const LONGEST_NAME: usize = 235;
+
+/// How much of a longer name each directory on the way to the file holds.
+const PART: usize = 200;
+
 /// The path of `key`'s file in `dir`: its [`encode_key_filename`] name with
-/// `suffix` added.
+/// `suffix` added. An uppercase letter takes three characters, so the names
+/// of accounts and roles can add up to more than a file system allows; such
+/// a name is cut into directories, `<part>%/%-<part>%/%-<rest><suffix>`,
+/// which still spell the key ([`name_part`]). No encoded key looks like
+/// either, as its `%` comes before two hex digits.
 pub fn key_file(dir: &Path, key: &str, suffix: &str) -> PathBuf {
-    dir.join(format!("{}{suffix}", encode_key_filename(key)))
+    let name = encode_key_filename(key);
+    if name.len() + suffix.len() <= LONGEST_NAME {
+        return dir.join(format!("{name}{suffix}"));
+    }
+    let mut path = dir.to_path_buf();
+    let mut rest = name.as_str();
+    let mut lead = "";
+    while rest.len() > PART {
+        let (part, after) = rest.split_at(PART);
+        path.push(format!("{lead}{part}%"));
+        rest = after;
+        lead = "%-";
+    }
+    path.join(format!("{lead}{rest}{suffix}"))
+}
+
+/// The part of an encoded key that a component of a [`key_file`] path
+/// holds, given without its suffix, and whether the key goes on inside it.
+pub fn name_part(component: &str) -> (&str, bool) {
+    let (part, goes_on) = match component.strip_suffix('%') {
+        Some(part) if !part.is_empty() => (part, true),
+        _ => (component, false),
+    };
+    (part.strip_prefix("%-").unwrap_or(part), goes_on)
+}
+
+/// A file name for a lock or anything else looked up by `key` but never
+/// read back as one: [`encode_key_filename`]'s, or a digest when that would
+/// be too long.
+pub fn opaque_name(key: &str) -> String {
+    let name = encode_key_filename(key);
+    if name.len() <= PART {
+        return name;
+    }
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.as_bytes());
+    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    // `~` is in no encoded key.
+    format!("~{hex}")
 }
 
 /// Creates `dir` and any missing parents readable by their owner only on
@@ -171,15 +219,14 @@ fn write(path: &Path, contents: &[u8], access: Access) -> anyhow::Result<()> {
         }
         Access::Private => create_private_dir(&dir)?,
     }
-    let name = target
+    target
         .file_name()
-        .with_context(|| format!("{} is not a file", path.display()))?
-        .to_string_lossy();
+        .with_context(|| format!("{} is not a file", path.display()))?;
     // Unique within this process, and the process id across them; the file
     // is created anew, never opened through a link left in its place.
     static WRITES: AtomicU64 = AtomicU64::new(0);
     let n = WRITES.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{name}.omnifob-{}-{n}.tmp", std::process::id()));
+    let tmp = dir.join(format!(".omnifob-{}-{n}.tmp", std::process::id()));
     let permissions = match access {
         Access::Keep => std::fs::metadata(&target).ok().map(|m| m.permissions()),
         Access::Private => None,
@@ -308,6 +355,61 @@ mod tests {
         assert_eq!(encode_key_filename("com1"), "%63om1");
         assert_eq!(encode_key_filename("console"), "console");
         assert_eq!(encode_key_filename("com"), "com");
+    }
+
+    /// Every key gets a file the system accepts, which still spells it.
+    #[test]
+    fn long_keys_get_files_that_spell_them() {
+        let dir = scratch("long-keys");
+        let long = "AWSReservedSSO-".repeat(5);
+        let keys = [
+            "short".to_string(),
+            format!("credentials/acme/prod/{}", "A".repeat(64)),
+            format!("credentials/acme/{long}/{long}"),
+            format!("credentials/acme/{long}/{long}x"),
+            format!("credentials/acme/{long}/{}", long.to_lowercase()),
+            format!("aws-sso/{}/token", "Q".repeat(85)),
+            // What is left for the last part would be a device, or dots.
+            format!("{}con", "a".repeat(PART * 2)),
+            format!("{}..", "a".repeat(PART * 2)),
+            "é".repeat(300),
+        ];
+        for suffix in ["", ".sealed"] {
+            let mut seen = std::collections::BTreeSet::new();
+            for key in &keys {
+                let path = key_file(&dir, key, suffix);
+                write_private(&path, key).unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), *key);
+                let shown = path
+                    .strip_prefix(&dir)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                assert!(seen.insert(shown.to_lowercase()), "{shown}");
+                let mut spelled = String::new();
+                let mut components = shown
+                    .strip_suffix(suffix)
+                    .unwrap()
+                    .split(['/', '\\'])
+                    .peekable();
+                while let Some(component) = components.next() {
+                    assert!(component.len() <= LONGEST_NAME, "{component}");
+                    assert!(!is_windows_device_name(component), "{component}");
+                    let (part, goes_on) = name_part(component);
+                    assert_eq!(goes_on, components.peek().is_some(), "{component}");
+                    spelled.push_str(part);
+                }
+                assert_eq!(decode_key_filename(&spelled).unwrap(), *key);
+            }
+        }
+        assert_eq!(name_part("%"), ("%", false), "the empty key");
+
+        let names: Vec<String> = keys.iter().map(|k| opaque_name(k)).collect();
+        assert_eq!(names[0], "short");
+        assert!(names.iter().all(|n| n.len() <= PART));
+        assert!(names[2] != names[3] && names[2] != names[4]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

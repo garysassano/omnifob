@@ -886,3 +886,23 @@ Two syncs of the same integration are different: one result has to win. Each wri
 - **Where an integration signs in is different**: a changed portal, tenant, account or username makes the synced profiles someone else's, so the file notes it (`source`) and fob discovers them again before offering any. Filters that were widened also need a sync, which nothing offline can tell.
 - **`fob sync <name>` changes that integration only.** A full sync drops the integrations the config no longer has, also when none are left.
 - **Config files can share a state directory**, so each synced integration notes which file it came from. A full sync leaves those of another file alone while that file exists.
+
+## 2026-12-17: File names hold any key, on any file system
+
+A key's file name spells it with `%XX` for capitals, so that APFS and NTFS keep `Acme` and `acme` apart. Two long role names could make it longer than the 255 bytes a file system allows, and the temporary file beside it, named after it, longer still. The notes on ended sessions and the Cloudflare catalogs used the integration's name as it was, so there two names that differ only in case shared a file.
+
+- **Sealed secrets** whose name would be too long go into nested directories that each hold a part of it, as `fob vault passwd` reads the keys back from the names. Shorter names stay as they were.
+- **Locks** only have to be distinct, so a long one is named by its digest. Temporary files no longer repeat the name of the file they replace.
+- **Cloudflare catalogs** get encoded names like everything else. A catalog under the earlier name is read until the next change writes the new one; if two names shared it, each takes its own tokens and leaves the other's. Notes on ended sessions are not moved: they say why a sign-in is missing, and signing in again clears the need.
+- **Integration names** are limited to 64 characters and checked when the config is read, as they are the one part of these names a person chooses. Account and role names are the provider's, and all of them work.
+
+## 2026-12-17: A rename copies first, and config edits check what they replace
+
+`fob rename` moved the sign-in key by key, then wrote the config, and moved everything back when that failed. Stopped in between, it left a sign-in under a name the config did not have, and it overwrote whatever an earlier integration had left under the new name.
+
+- The config decides which name counts. The sign-in and the Cloudflare catalog are **copied** to the new name, the config is written, and only then is the old copy deleted. At every point the name in the config has the whole sign-in and every tracked token.
+- **A note in the state directory** (`renaming/<old>`, holding the new name) marks a rename under way. Without it, a copy left by a killed rename could not be told from another integration's sign-in once the original had been renewed. The same command run again starts over if the config has the old name, or deletes what is left if it has the new one.
+- A sign-in or tracked tokens stored under the new name that are **not such a copy** stop the rename. Replacing them would lose tokens that still need revoking.
+- Profiles and usage history follow the rename, and a failure there is a warning, as a sync finds the profiles again.
+- **Every edit of the config** (`add`, `rename`, templates, the GitHub client ID, `import` and `discover --write`) and of the AWS config goes through one editor: it holds a lock from reading to writing, checks that the file is still what it read, and refuses a result that does not parse. An editor saving in the instant between that check and the replacement can still lose, which no portable file operation prevents.
+- **omnifob's block in the AWS config** is replaced only when both markers are there once, in order, each on a line of its own. A missing begin marker used to add a second block.

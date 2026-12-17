@@ -408,9 +408,10 @@ impl Vault {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e).with_context(|| format!("reading {}", self.dir.display())),
         };
-        Ok(entries
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().ends_with(SUFFIX)))
+        Ok(entries.flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            name.ends_with(SUFFIX) || crate::files::name_part(&name).1
+        }))
     }
 
     fn passphrase(&self, new: bool) -> anyhow::Result<String> {
@@ -705,7 +706,7 @@ pub fn rekey(
         );
     }
     let mut files = Vec::new();
-    collect_sealed_files(dir, super::SERVICE, &mut files)?;
+    collect_sealed_files(dir, super::SERVICE, "", &mut files)?;
     for service_dir in vault.sealed_dirs()?.into_iter().skip(1) {
         let encoded = service_dir
             .file_name()
@@ -713,7 +714,7 @@ pub fn rekey(
             .to_string_lossy()
             .to_string();
         let service = crate::files::decode_key_filename(&encoded)?;
-        collect_sealed_files(&service_dir, &service, &mut files)?;
+        collect_sealed_files(&service_dir, &service, "", &mut files)?;
     }
     let mut resealed: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(files.len());
     for (path, service, user) in files {
@@ -784,8 +785,14 @@ fn collect_staged(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
     };
     for entry in entries {
         let entry = entry?;
-        if entry.file_name().to_string_lossy().ends_with(&suffix) && entry.path().is_file() {
-            out.push(entry.path());
+        let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
+        if path.is_dir() {
+            if crate::files::name_part(&name).1 {
+                collect_staged(&path, out)?;
+            }
+        } else if name.ends_with(&suffix) {
+            out.push(path);
         }
     }
     Ok(())
@@ -799,9 +806,13 @@ fn remove_if_there(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// The sealed files in `dir` with the service and key of each. `start` is
+/// the start of the encoded keys when `dir` holds the rest of long ones
+/// ([`crate::files::key_file`]).
 fn collect_sealed_files(
     dir: &Path,
     service: &str,
+    start: &str,
     out: &mut Vec<(PathBuf, String, String)>,
 ) -> anyhow::Result<()> {
     let entries = match std::fs::read_dir(dir) {
@@ -812,14 +823,18 @@ fn collect_sealed_files(
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        if !path.is_file() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if path.is_dir() {
+            if let (part, true) = crate::files::name_part(&name) {
+                collect_sealed_files(&path, service, &format!("{start}{part}"), out)?;
+            }
             continue;
         }
-        let name = entry.file_name().to_string_lossy().to_string();
-        let Some(encoded_user) = name.strip_suffix(SUFFIX) else {
+        let Some(name) = name.strip_suffix(SUFFIX) else {
             continue;
         };
-        let user = crate::files::decode_key_filename(encoded_user)?;
+        let (part, _) = crate::files::name_part(name);
+        let user = crate::files::decode_key_filename(&format!("{start}{part}"))?;
         out.push((path, service.to_string(), user));
     }
     Ok(())
@@ -1261,6 +1276,11 @@ mod tests {
             .unwrap()
             .set_password("secret-b")
             .unwrap();
+        let long = format!("token/{}/{}", "Q".repeat(85), "R".repeat(85));
+        for service in ["omnifob", "other-app"] {
+            let entry = store.build(service, &long, None).unwrap();
+            entry.set_password("secret-long").unwrap();
+        }
         let old_header: Header =
             serde_json::from_str(&std::fs::read_to_string(dir.join(HEADER)).unwrap()).unwrap();
 
@@ -1275,7 +1295,7 @@ mod tests {
         assert!(rekey(&dir, || Ok("too-short".into())).is_err());
 
         let rekeyed = rekey(&dir, || Ok(new_pass.into())).unwrap();
-        assert_eq!(rekeyed.secrets, 2);
+        assert_eq!(rekeyed.secrets, 4);
         assert_eq!(rekeyed.iterations, ITERATIONS);
         assert_eq!(rekeyed.recovered, None);
         assert!(!dir.join(REKEY_MARKER).exists());
@@ -1326,13 +1346,22 @@ mod tests {
                 .unwrap(),
             "secret-b"
         );
+        for service in ["omnifob", "other-app"] {
+            let entry = new_store.build(service, &long, None).unwrap();
+            assert_eq!(entry.get_password().unwrap(), "secret-long");
+        }
     }
 
     /// A vault with one secret under `old_pass`, staged for a re-key to
     /// `new_pass` as if the re-key stopped before committing; the staged
     /// files, to commit them by hand.
+    const STAGED_KEY: &str = concat!(
+        "aws-sso/Acme/",
+        "AWSReservedSSO-AWSReservedSSO-AWSReservedSSO-AWSReservedSSO-AWSReservedSSO/token"
+    );
+
     fn staged_rekey(dir: &Path, old_pass: &str, new_pass: &str) -> Vec<(PathBuf, Vec<u8>)> {
-        entry(dir, Some(old_pass), "aws-sso/Acme/token")
+        entry(dir, Some(old_pass), STAGED_KEY)
             .set_password("secret")
             .unwrap();
         let salt = [7u8; SALT_LEN];
@@ -1345,8 +1374,8 @@ mod tests {
             salt: BASE64.encode(salt),
             check: BASE64.encode(seal(&key, &check_aad(), CHECK).unwrap()),
         };
-        let path = crate::files::key_file(dir, "aws-sso/Acme/token", SUFFIX);
-        let aad = secret_aad(super::super::SERVICE, "aws-sso/Acme/token");
+        let path = crate::files::key_file(dir, STAGED_KEY, SUFFIX);
+        let aad = secret_aad(super::super::SERVICE, STAGED_KEY);
         let resealed = vec![(path, seal(&key, &aad, b"secret").unwrap())];
         stage(dir, &header, &resealed).unwrap();
         resealed
@@ -1357,7 +1386,7 @@ mod tests {
         let scratch = scratch("rekey-undo");
         let dir = scratch.0.join("vault");
         staged_rekey(&dir, "old-passphrase-1234", "new-passphrase-5678");
-        let secret = entry(&dir, Some("old-passphrase-1234"), "aws-sso/Acme/token")
+        let secret = entry(&dir, Some("old-passphrase-1234"), STAGED_KEY)
             .get_password()
             .unwrap();
         assert_eq!(secret, "secret");
@@ -1376,7 +1405,7 @@ mod tests {
         // Stopped right after the header was renamed into place.
         std::fs::rename(dir.join(format!("{HEADER}{STAGED}")), dir.join(HEADER)).unwrap();
         assert!(staged(&resealed[0].0).exists());
-        let secret = entry(&dir, Some("new-passphrase-5678"), "aws-sso/Acme/token")
+        let secret = entry(&dir, Some("new-passphrase-5678"), STAGED_KEY)
             .get_password()
             .unwrap();
         assert_eq!(secret, "secret");

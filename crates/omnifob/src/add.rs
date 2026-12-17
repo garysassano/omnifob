@@ -3,13 +3,13 @@
 
 use anyhow::{Context, bail};
 use dialoguer::console::Term;
-use omnifob_core::config::{NewValue, add_integration, check_name, integration_toml};
+use omnifob_core::Config;
+use omnifob_core::config::{NewValue, add_integration, check_integration_name, integration_toml};
 use omnifob_core::providers::aws::partition::check_region_name;
 use omnifob_core::providers::token::{self, AuthScheme, Preset};
-use omnifob_core::{Config, paths};
 
 use crate::cli::{AddOauthApp, AddSignIn};
-use crate::files::write_atomically;
+use crate::files::FileEdit;
 use crate::picker::{Choice, Picker, Sort};
 use crate::{App, interactive, ui};
 
@@ -565,18 +565,10 @@ impl App {
             print!("{table}");
             return Ok(());
         }
-        let path = paths::config_file()?;
-        let text = match std::fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        let text = add_integration(&text, &name, kind.type_name(), &keys)?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        write_atomically(&path, &text)?;
-        self.config = Config::parse(&text)?;
+        let edit = FileEdit::config()?;
+        let path = edit.path().to_path_buf();
+        let text = add_integration(edit.text(), &name, kind.type_name(), &keys)?;
+        self.config = edit.save_config(&text)?;
         eprintln!(
             "fob: added '{name}' ({}) to {}",
             kind.type_name(),
@@ -599,7 +591,7 @@ impl App {
     }
 
     fn check_new_name(&self, name: &str) -> anyhow::Result<()> {
-        check_name("integration name", name)?;
+        check_integration_name(name)?;
         if self.config.integrations.contains_key(name) {
             bail!("an integration named '{name}' already exists");
         }
