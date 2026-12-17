@@ -2,13 +2,13 @@
 
 use std::io::Read;
 
-use anyhow::{Context, bail};
+use anyhow::bail;
 use dialoguer::console::Term;
 use omnifob_core::config::CloudflareTokenType;
 use omnifob_core::config::{GitHubSignIn, GitHubTokenKind};
 use omnifob_core::history::{self, History};
 use omnifob_core::providers::{self, aws, azure, cloudflare, gcp, github, token};
-use omnifob_core::{Error, Integration, paths};
+use omnifob_core::{Error, Integration};
 
 use crate::login_ui::{
     self, InputOptions, OpenMode, Screen, ScreenHeader, SwitchTo, UrlPrompt, WaitOutcome,
@@ -1320,11 +1320,11 @@ fn is_oauth_client_id(id: &str) -> bool {
 }
 
 fn save_github_client_id(name: &str, client_id: &str) -> anyhow::Result<()> {
-    let path = paths::config_file()?;
+    let edit = crate::files::FileEdit::config()?;
+    let path = edit.path().to_path_buf();
     let text =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    let text = omnifob_core::config::set_integration_key(&text, name, "client_id", client_id)?;
-    crate::files::write_atomically(&path, &text)?;
+        omnifob_core::config::set_integration_key(edit.text(), name, "client_id", client_id)?;
+    edit.save_config(&text)?;
     eprintln!(
         "  {}",
         hint(&format!("saved as client_id in {}", path.display()))

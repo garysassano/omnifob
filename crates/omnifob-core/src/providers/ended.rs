@@ -25,9 +25,8 @@ pub struct Ended {
 }
 
 fn file(integration: &str) -> anyhow::Result<PathBuf> {
-    Ok(crate::paths::state_dir()?
-        .join("ended")
-        .join(format!("{integration}.json")))
+    let dir = crate::paths::state_dir()?.join("ended");
+    Ok(crate::files::key_file(&dir, integration, ".json"))
 }
 
 /// Notes that the session of `integration` ended, with the message that said

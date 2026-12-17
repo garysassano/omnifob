@@ -1,11 +1,11 @@
 //! `fob cloudflare`: permissions and token templates.
 
-use anyhow::{Context, bail};
+use anyhow::bail;
+use omnifob_core::Integration;
 use omnifob_core::providers::cloudflare;
-use omnifob_core::{Config, Integration, paths};
 
 use crate::cli::CloudflareCommand;
-use crate::files::write_atomically;
+use crate::files::FileEdit;
 use crate::picker::{Choice, Picker, Tone};
 use crate::{App, interactive, ui};
 
@@ -169,18 +169,16 @@ impl App {
         // Optional permissions are kept as given: an account that does not
         // offer one now may later, which is what they are for.
         template.permissions = permissions;
-        let path = paths::config_file()?;
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
+        let edit = FileEdit::config()?;
+        let path = edit.path().to_path_buf();
         let text = omnifob_core::config::add_cloudflare_template(
-            &text,
+            edit.text(),
             integration,
             name,
             &template,
             replace,
         )?;
-        write_atomically(&path, &text)?;
-        self.config = Config::parse(&text)?;
+        self.config = edit.save_config(&text)?;
         eprintln!(
             "fob: added template '{name}' to '{integration}' ({}):",
             path.display()

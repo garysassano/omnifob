@@ -6,7 +6,7 @@
 //! ([`crate::files::key_file`]) with `.sealed` added, and
 //! encrypted with AES-256-GCM under a key derived from a passphrase with
 //! PBKDF2-HMAC-SHA256 ([`ITERATIONS`] iterations, a random 16 byte salt).
-//! The key name is the associated data, so a file moved to another name
+//! The key name or its digest is bound into the associated data, so a file moved to another name
 //! does not open. `vault.json` holds the salt, the iteration count and a
 //! known value sealed with the key, which tells a wrong passphrase from a
 //! damaged file.
@@ -408,9 +408,12 @@ impl Vault {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(e).with_context(|| format!("reading {}", self.dir.display())),
         };
-        Ok(entries
-            .flatten()
-            .any(|e| e.file_name().to_string_lossy().ends_with(SUFFIX)))
+        for entry in entries {
+            if entry?.file_name().to_string_lossy().ends_with(SUFFIX) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn passphrase(&self, new: bool) -> anyhow::Result<String> {
@@ -457,14 +460,14 @@ impl Vault {
         Ok(passphrase)
     }
 
-    fn open_file(&self, service: &str, user: &str, path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    fn open_file(&self, service: &str, path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
         let sealed = match std::fs::read(path) {
             Ok(sealed) => sealed,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         let key = self.key()?;
-        let aad = secret_aad(service, user);
+        let aad = secret_aad(service, path)?;
         Ok(Some(open(&key, &aad, &sealed).with_context(|| {
             format!(
                 "{} does not open with the vault's key: it was changed, or belongs to another key",
@@ -478,14 +481,30 @@ fn check_aad() -> [u8; 7] {
     [FORMAT, 0, b'c', b'h', b'e', b'c', b'k']
 }
 
-fn secret_aad(service: &str, user: &str) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(13 + service.len() + user.len());
-    aad.push(FORMAT);
-    aad.extend_from_slice(b"\0secret\0");
+/// Authenticate the same identity on write, read and re-key. A digest
+/// has its own domain so a short key named like a digest cannot open its
+/// ciphertext. Ordinary keys retain the exact format-2 associated data.
+fn secret_aad(service: &str, path: &Path) -> anyhow::Result<Vec<u8>> {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(SUFFIX))
+        .context("invalid sealed file name")?;
+    let (domain, identity) = if let Some(digest) = name.strip_prefix('~') {
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("invalid sealed key digest");
+        }
+        ("digest", digest.to_string())
+    } else {
+        ("secret", crate::files::decode_key_filename(name)?)
+    };
+    let mut aad = vec![FORMAT, 0];
+    aad.extend_from_slice(domain.as_bytes());
+    aad.push(0);
     aad.extend_from_slice(&(service.len() as u32).to_be_bytes());
     aad.extend_from_slice(service.as_bytes());
-    aad.extend_from_slice(user.as_bytes());
-    aad
+    aad.extend_from_slice(identity.as_bytes());
+    Ok(aad)
 }
 
 fn derive(passphrase: &str, salt: &[u8], iterations: NonZeroU32) -> [u8; KEY_LEN] {
@@ -716,9 +735,8 @@ pub fn rekey(
         collect_sealed_files(&service_dir, &service, &mut files)?;
     }
     let mut resealed: Vec<(PathBuf, Vec<u8>)> = Vec::with_capacity(files.len());
-    for (path, service, user) in files {
+    for (path, aad) in files {
         let sealed = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
-        let aad = secret_aad(&service, &user);
         let plain = open(&old_key, &aad, &sealed).with_context(|| {
             format!(
                 "{} does not open with the vault's current key; nothing was changed",
@@ -802,7 +820,7 @@ fn remove_if_there(path: &Path) -> anyhow::Result<()> {
 fn collect_sealed_files(
     dir: &Path,
     service: &str,
-    out: &mut Vec<(PathBuf, String, String)>,
+    out: &mut Vec<(PathBuf, Vec<u8>)>,
 ) -> anyhow::Result<()> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -815,12 +833,10 @@ fn collect_sealed_files(
         if !path.is_file() {
             continue;
         }
-        let name = entry.file_name().to_string_lossy().to_string();
-        let Some(encoded_user) = name.strip_suffix(SUFFIX) else {
-            continue;
-        };
-        let user = crate::files::decode_key_filename(encoded_user)?;
-        out.push((path, service.to_string(), user));
+        if entry.file_name().to_string_lossy().ends_with(SUFFIX) {
+            let aad = secret_aad(service, &path)?;
+            out.push((path, aad));
+        }
     }
     Ok(())
 }
@@ -872,9 +888,9 @@ impl CredentialApi for Sealed {
     fn set_secret(&self, secret: &[u8]) -> Result<()> {
         let _lock = self.vault.lock(false).map_err(platform)?;
         let key = self.vault.key().map_err(platform)?;
-        let aad = secret_aad(&self.service, &self.user);
-        let sealed = seal(&key, &aad, secret).map_err(platform)?;
         let path = self.vault.file_for(&self.service, &self.user);
+        let aad = secret_aad(&self.service, &path).map_err(platform)?;
+        let sealed = seal(&key, &aad, secret).map_err(platform)?;
         if let Some(parent) = path.parent() {
             crate::files::create_private_dir(parent).map_err(platform)?;
         }
@@ -884,7 +900,7 @@ impl CredentialApi for Sealed {
     fn get_secret(&self) -> Result<Vec<u8>> {
         let _lock = self.vault.lock(false).map_err(platform)?;
         let path = self.vault.file_for(&self.service, &self.user);
-        match self.vault.open_file(&self.service, &self.user, &path) {
+        match self.vault.open_file(&self.service, &path) {
             Ok(Some(secret)) => Ok(secret),
             Ok(None) => Err(Error::NoEntry),
             Err(e) => Err(platform(e)),
@@ -1185,7 +1201,9 @@ mod tests {
         assert_eq!(header.format, FORMAT);
         assert_ne!(
             check_aad().as_slice(),
-            secret_aad("omnifob", "check").as_slice()
+            secret_aad("omnifob", Path::new("check.sealed"))
+                .unwrap()
+                .as_slice()
         );
         // Copying the header's sealed check bytes into a secret file must fail to open.
         let check_bytes = BASE64.decode(&header.check).unwrap();
@@ -1243,6 +1261,25 @@ mod tests {
     }
 
     #[test]
+    fn long_key_aad_is_distinct_and_short_keys_keep_their_format() {
+        let path = |user: &str| crate::files::key_file(Path::new("vault"), user, SUFFIX);
+        let aad = |user: &str| secret_aad("svc", &path(user)).unwrap();
+        assert_eq!(aad("A/b"), b"\x02\0secret\0\x00\x00\x00\x03svcA/b");
+        let long = "é".repeat(300);
+        let file = path(&long);
+        let digest = file
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix('~')
+            .unwrap();
+        assert_ne!(aad(&long), aad(digest));
+        assert_ne!(aad(&long), aad(&format!("{long}x")));
+        assert_ne!(aad(&long), secret_aad("other", &file).unwrap());
+    }
+
+    #[test]
     fn rekey_reencrypts_all_secrets_and_invalidates_old_passphrase() {
         let scratch = scratch("rekey");
         let dir = scratch.0.join("vault");
@@ -1261,6 +1298,11 @@ mod tests {
             .unwrap()
             .set_password("secret-b")
             .unwrap();
+        let long = format!("token/{}/{}", "Q".repeat(85), "é".repeat(300));
+        for service in ["omnifob", "other-app"] {
+            let entry = store.build(service, &long, None).unwrap();
+            entry.set_password("secret-long").unwrap();
+        }
         let old_header: Header =
             serde_json::from_str(&std::fs::read_to_string(dir.join(HEADER)).unwrap()).unwrap();
 
@@ -1275,7 +1317,7 @@ mod tests {
         assert!(rekey(&dir, || Ok("too-short".into())).is_err());
 
         let rekeyed = rekey(&dir, || Ok(new_pass.into())).unwrap();
-        assert_eq!(rekeyed.secrets, 2);
+        assert_eq!(rekeyed.secrets, 4);
         assert_eq!(rekeyed.iterations, ITERATIONS);
         assert_eq!(rekeyed.recovered, None);
         assert!(!dir.join(REKEY_MARKER).exists());
@@ -1326,13 +1368,22 @@ mod tests {
                 .unwrap(),
             "secret-b"
         );
+        for service in ["omnifob", "other-app"] {
+            let entry = new_store.build(service, &long, None).unwrap();
+            assert_eq!(entry.get_password().unwrap(), "secret-long");
+        }
     }
 
     /// A vault with one secret under `old_pass`, staged for a re-key to
     /// `new_pass` as if the re-key stopped before committing; the staged
     /// files, to commit them by hand.
+    const STAGED_KEY: &str = concat!(
+        "aws-sso/Acme/",
+        "AWSReservedSSO-AWSReservedSSO-AWSReservedSSO-AWSReservedSSO-AWSReservedSSO/token"
+    );
+
     fn staged_rekey(dir: &Path, old_pass: &str, new_pass: &str) -> Vec<(PathBuf, Vec<u8>)> {
-        entry(dir, Some(old_pass), "aws-sso/Acme/token")
+        entry(dir, Some(old_pass), STAGED_KEY)
             .set_password("secret")
             .unwrap();
         let salt = [7u8; SALT_LEN];
@@ -1345,8 +1396,8 @@ mod tests {
             salt: BASE64.encode(salt),
             check: BASE64.encode(seal(&key, &check_aad(), CHECK).unwrap()),
         };
-        let path = crate::files::key_file(dir, "aws-sso/Acme/token", SUFFIX);
-        let aad = secret_aad(super::super::SERVICE, "aws-sso/Acme/token");
+        let path = crate::files::key_file(dir, STAGED_KEY, SUFFIX);
+        let aad = secret_aad(super::super::SERVICE, &path).unwrap();
         let resealed = vec![(path, seal(&key, &aad, b"secret").unwrap())];
         stage(dir, &header, &resealed).unwrap();
         resealed
@@ -1357,7 +1408,7 @@ mod tests {
         let scratch = scratch("rekey-undo");
         let dir = scratch.0.join("vault");
         staged_rekey(&dir, "old-passphrase-1234", "new-passphrase-5678");
-        let secret = entry(&dir, Some("old-passphrase-1234"), "aws-sso/Acme/token")
+        let secret = entry(&dir, Some("old-passphrase-1234"), STAGED_KEY)
             .get_password()
             .unwrap();
         assert_eq!(secret, "secret");
@@ -1376,7 +1427,7 @@ mod tests {
         // Stopped right after the header was renamed into place.
         std::fs::rename(dir.join(format!("{HEADER}{STAGED}")), dir.join(HEADER)).unwrap();
         assert!(staged(&resealed[0].0).exists());
-        let secret = entry(&dir, Some("new-passphrase-5678"), "aws-sso/Acme/token")
+        let secret = entry(&dir, Some("new-passphrase-5678"), STAGED_KEY)
             .get_password()
             .unwrap();
         assert_eq!(secret, "secret");

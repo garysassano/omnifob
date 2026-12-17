@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use anyhow::bail;
+
 /// What `fob import aws` found in an AWS config file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AwsImport {
@@ -947,8 +949,11 @@ pub struct ExportClash {
 }
 
 /// Replaces omnifob's block in an AWS config file, or appends one. A file
-/// with Windows line endings (`\r\n`) keeps them, the block included.
-pub fn replace_aws_block(existing: &str, block: &str) -> String {
+/// with Windows line endings (`\r\n`) keeps them, the block included. Fails
+/// unless the block's markers are there once each and in order: otherwise
+/// nothing tells what is omnifob's from what the user wrote. Only a line
+/// that is nothing but the marker is one.
+pub fn replace_aws_block(existing: &str, block: &str) -> anyhow::Result<String> {
     let crlf = existing.contains("\r\n");
     let block = if crlf {
         block.replace("\r\n", "\n").replace('\n', "\r\n")
@@ -956,22 +961,29 @@ pub fn replace_aws_block(existing: &str, block: &str) -> String {
         block.to_string()
     };
     let newline = if crlf { "\r\n" } else { "\n" };
-    let end = existing.find(AWS_BLOCK_BEGIN).and_then(|start| {
-        let from = start + AWS_BLOCK_BEGIN.len();
-        existing[from..]
-            .find(AWS_BLOCK_END)
-            .map(|end| (start, from + end))
-    });
-    match end {
-        Some((start, end)) => {
-            let after = &existing[end + AWS_BLOCK_END.len()..];
-            let after = after
-                .strip_prefix("\r\n")
-                .or_else(|| after.strip_prefix('\n'))
-                .unwrap_or(after);
-            format!("{}{block}{after}", &existing[..start])
+    // Where the marker's line starts and ends.
+    let find = |marker: &str| -> anyhow::Result<Option<(usize, usize)>> {
+        let mut at = 0;
+        let mut found = None;
+        for line in existing.split_inclusive('\n') {
+            let start = at;
+            at += line.len();
+            if line.trim() == marker && found.replace((start, at)).is_some() {
+                bail!("it has `{marker}` more than once");
+            }
         }
-        None => {
+        Ok(found)
+    };
+    match (find(AWS_BLOCK_BEGIN)?, find(AWS_BLOCK_END)?) {
+        (Some((start, _)), Some((end, after))) if start < end => Ok(format!(
+            "{}{block}{}",
+            &existing[..start],
+            &existing[after..]
+        )),
+        (Some(_), Some(_)) => bail!("`{AWS_BLOCK_END}` comes before `{AWS_BLOCK_BEGIN}`"),
+        (Some(_), None) => bail!("it has `{AWS_BLOCK_BEGIN}` but not `{AWS_BLOCK_END}`"),
+        (None, Some(_)) => bail!("it has `{AWS_BLOCK_END}` but not `{AWS_BLOCK_BEGIN}`"),
+        (None, None) => {
             let blank = format!("{newline}{newline}");
             let sep = if existing.is_empty() || existing.ends_with(&blank) {
                 ""
@@ -980,7 +992,7 @@ pub fn replace_aws_block(existing: &str, block: &str) -> String {
             } else {
                 &blank
             };
-            format!("{existing}{sep}{block}")
+            Ok(format!("{existing}{sep}{block}"))
         }
     }
 }
@@ -1560,14 +1572,14 @@ credential_process = /usr/bin/creds
         ));
 
         let original = "[default]\nregion = us-east-1\n";
-        let once = replace_aws_block(original, &block);
+        let once = replace_aws_block(original, &block).unwrap();
         assert!(once.starts_with(original));
-        let twice = replace_aws_block(&once, &block);
+        let twice = replace_aws_block(&once, &block).unwrap();
         assert_eq!(once, twice, "rewriting is idempotent");
 
         let mine = format!("{once}[profile mine]\nregion = eu-north-1\n");
         let (empty, _) = aws_config_block(&[], "fob-", &regions, "fob");
-        let shrunk = replace_aws_block(&mine, &empty);
+        let shrunk = replace_aws_block(&mine, &empty).unwrap();
         assert!(
             shrunk.contains("[profile mine]"),
             "text after the block is kept"
@@ -1885,20 +1897,43 @@ credential_process = /usr/bin/creds
     }
 
     #[test]
+    fn a_block_with_damaged_markers_is_not_replaced() {
+        let (begin, end) = (AWS_BLOCK_BEGIN, AWS_BLOCK_END);
+        for (existing, problem) in [
+            (format!("{begin}\n[profile a]\n"), "but not"),
+            (format!("[profile a]\n{end}\n"), "but not"),
+            (format!("{end}\n[profile a]\n{begin}\n"), "comes before"),
+            (
+                format!("{begin}\n{end}\n{begin}\n{end}\n"),
+                "more than once",
+            ),
+            (format!("{begin}\n{begin}\n{end}\n"), "more than once"),
+            (format!("{begin}\r\n{end}\r\n{end}"), "more than once"),
+            (format!("{begin}\nregion = x # {end}\n"), "but not"),
+        ] {
+            let err = replace_aws_block(&existing, "").unwrap_err().to_string();
+            assert!(err.contains(problem), "{existing}: {err}");
+        }
+        // The last line may lack its newline.
+        let whole = format!("[default]\n\n{begin}\n{end}");
+        assert_eq!(replace_aws_block(&whole, "").unwrap(), "[default]\n\n");
+    }
+
+    #[test]
     fn the_block_is_found_after_its_start_and_crlf_files_stay_crlf() {
         let block = format!("{AWS_BLOCK_BEGIN}\n[profile fob-a]\nregion = x\n\n{AWS_BLOCK_END}\n");
         // An END line above the block (a copy, a note) is not the block's end.
         let existing = format!(
             "# {AWS_BLOCK_END} was here\n[default]\n\n{AWS_BLOCK_BEGIN}\n[profile old]\n{AWS_BLOCK_END}\n[profile mine]\n"
         );
-        let replaced = replace_aws_block(&existing, &block);
+        let replaced = replace_aws_block(&existing, &block).unwrap();
         assert_eq!(
             replaced,
             format!("# {AWS_BLOCK_END} was here\n[default]\n\n{block}[profile mine]\n")
         );
 
         let crlf = existing.replace('\n', "\r\n");
-        let replaced = replace_aws_block(&crlf, &block);
+        let replaced = replace_aws_block(&crlf, &block).unwrap();
         assert_eq!(
             replaced,
             format!(
@@ -1910,10 +1945,14 @@ credential_process = /usr/bin/creds
             !replaced.replace("\r\n", "").contains('\n'),
             "no bare newline: {replaced:?}"
         );
-        assert_eq!(replace_aws_block(&replaced, &block), replaced, "idempotent");
+        assert_eq!(
+            replace_aws_block(&replaced, &block).unwrap(),
+            replaced,
+            "idempotent"
+        );
 
         // Appended to a CRLF file without a block.
-        let appended = replace_aws_block("[default]\r\nregion = x\r\n", &block);
+        let appended = replace_aws_block("[default]\r\nregion = x\r\n", &block).unwrap();
         assert_eq!(
             appended,
             format!(

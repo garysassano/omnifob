@@ -762,14 +762,39 @@ async fn a_token_without_a_value_is_deleted() {
     cf.server.verify().await;
 }
 
+/// While it lives, the catalog cannot be replaced: nothing can be created
+/// beside it.
+#[cfg(unix)]
+struct Frozen(PathBuf);
+
+#[cfg(unix)]
+impl Frozen {
+    fn catalog() -> Self {
+        // So that the file, and the directory of the locks, are there.
+        cloudflare::update_catalog("cf", |_| {}).unwrap();
+        let frozen = Self(paths::state_dir().unwrap());
+        frozen.allow(0o500);
+        frozen
+    }
+
+    fn allow(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Frozen {
+    fn drop(&mut self) {
+        self.allow(0o700);
+    }
+}
+
 /// A token whose ID cannot be stored is deleted at once; when that fails
 /// too, the message has the ID.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_token_that_cannot_be_tracked_is_deleted() {
-    // The catalog of a name this long cannot be written, see
-    // `signing_out_keeps_the_catalog_when_it_cannot_be_reduced`.
-    let name = "n".repeat(235);
     for (test, answer, outcome) in [
         ("deleted", ok(json!({})), "has been deleted"),
         (
@@ -779,12 +804,11 @@ async fn a_token_that_cannot_be_tracked_is_deleted() {
         ),
     ] {
         let cf = SignedIn::new(&format!("untracked-{test}")).await;
-        let sign_in: Value = store::get("cloudflare/cf/oauth").unwrap().unwrap();
-        store::set(&format!("cloudflare/{name}/oauth"), &sign_in).unwrap();
+        let _frozen = Frozen::catalog();
         cf.creates(ok(json!({ "id": "new", "value": "minted-secret" })))
             .await;
         cf.deletes("acct", "new", answer, 1).await;
-        let err = format!("{:#}", cf.credentials(&name).await.unwrap_err());
+        let err = format!("{:#}", cf.credentials("cf").await.unwrap_err());
         assert!(err.contains(outcome), "{err}");
         assert!(!err.contains("minted-secret"), "{err}");
         cf.server.verify().await;
@@ -1123,7 +1147,7 @@ impl SignedIn {
     }
 
     fn catalog_file() -> PathBuf {
-        paths::state_dir().unwrap().join("cloudflare-cf.json")
+        paths::state_dir().unwrap().join("cloudflare.cf.json")
     }
 
     fn save_catalog(catalog: &Catalog) {
@@ -1376,18 +1400,84 @@ async fn a_token_minted_during_a_revocation_stays_tracked() {
 #[tokio::test]
 async fn signing_out_keeps_the_catalog_when_it_cannot_be_reduced() {
     let _cf = SignedIn::new("logout-unsaved").await;
-    // Long enough that the file exists but the temporary one written to
-    // replace it has too long a name.
-    let name = "n".repeat(235);
-    let file = paths::state_dir()
-        .unwrap()
-        .join(format!("cloudflare-{name}.json"));
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    let whole = serde_json::to_string(&tracked(&[("cf/acct/workers", "t1")])).unwrap();
-    std::fs::write(&file, &whole).unwrap();
-    assert!(cloudflare::update_catalog(&name, |c| c.user_tag = Some("t".into())).is_err());
-    cloudflare::logout(&name).unwrap();
+    let file = SignedIn::catalog_file();
+    cloudflare::update_catalog("cf", |c| {
+        *c = tracked(&[("cf/acct/workers", "t1")]);
+        c.user_tag = Some("t".into());
+    })
+    .unwrap();
+    let whole = std::fs::read_to_string(&file).unwrap();
+    let frozen = Frozen::catalog();
+    assert!(cloudflare::update_catalog("cf", |c| c.user_tag = None).is_err());
+    cloudflare::logout("cf").unwrap();
+    drop(frozen);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), whole);
+}
+
+/// Names that differ only in case each have their catalog, and what a
+/// release before 0.29 kept in one file for both goes to its owner.
+#[tokio::test]
+async fn names_that_differ_in_case_never_share_tokens() {
+    let _cf = SignedIn::new("catalog-case").await;
+    let state = paths::state_dir().unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let earlier = state.join("cloudflare-Cf.json");
+    let both = tracked(&[("Cf/acct/workers", "upper"), ("cf/acct/workers", "lower")]);
+    let ids = |file: &std::path::Path| -> Vec<String> {
+        let catalog: Catalog =
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        catalog
+            .minted
+            .into_values()
+            .flatten()
+            .map(|t| t.id)
+            .collect()
+    };
+    let write = || std::fs::write(&earlier, serde_json::to_string(&both).unwrap()).unwrap();
+
+    write();
+    cloudflare::update_catalog("Cf", |c| {
+        c.track(
+            "Cf/acct/workers",
+            token("new", Owner::Account("acct".into()), PAST),
+        );
+    })
+    .unwrap();
+    let own = state.join("cloudflare.%43f.json");
+    assert_eq!(ids(&own), ["upper", "new"]);
+    assert_eq!(ids(&earlier), ["lower"], "left for its owner");
+
+    // A case-insensitive volume may expose the shared file under the
+    // lowercase spelling. Exercise that read order on every platform.
+    std::fs::remove_file(&earlier).unwrap();
+    let lower = state.join("cloudflare-cf.json");
+    std::fs::write(&lower, serde_json::to_string(&both).unwrap()).unwrap();
+    cloudflare::update_catalog("cf", |catalog| {
+        assert_eq!(catalog.minted.len(), 1);
+        assert!(catalog.minted.contains_key("cf/acct/workers"));
+    })
+    .unwrap();
+    assert_eq!(ids(&lower), ["upper"]);
+    assert_eq!(ids(&SignedIn::catalog_file()), ["lower"]);
+    std::fs::remove_file(&lower).unwrap();
+    std::fs::remove_file(SignedIn::catalog_file()).unwrap();
+
+    // A rename that only changes the case, also from the earlier file.
+    std::fs::remove_file(&own).unwrap();
+    let alone = tracked(&[("Cf/acct/workers", "upper")]);
+    std::fs::write(&earlier, serde_json::to_string(&alone).unwrap()).unwrap();
+    cloudflare::rename_catalog("Cf", "cf").unwrap();
+    assert_eq!(ids(&state.join("cloudflare.cf.json")), ["upper"]);
+    assert!(!own.exists());
+    cloudflare::rename_catalog("cf", "Cf").unwrap();
+    assert_eq!(ids(&own), ["upper"]);
+    assert!(!state.join("cloudflare.cf.json").exists());
+
+    std::fs::remove_file(&own).unwrap();
+    write();
+    cloudflare::forget_catalog("Cf");
+    assert!(!own.exists());
+    assert_eq!(ids(&earlier), ["lower"]);
 }
 
 #[tokio::test]
@@ -1571,7 +1661,7 @@ async fn renaming_files_the_minted_tokens_under_the_new_name_and_back() {
     cloudflare::rename_catalog("cf", "cf2").unwrap();
     assert!(!SignedIn::catalog_file().exists());
     let moved: Catalog = serde_json::from_str(
-        &std::fs::read_to_string(paths::state_dir().unwrap().join("cloudflare-cf2.json")).unwrap(),
+        &std::fs::read_to_string(paths::state_dir().unwrap().join("cloudflare.cf2.json")).unwrap(),
     )
     .unwrap();
     let keys: Vec<_> = moved.minted.keys().cloned().collect();

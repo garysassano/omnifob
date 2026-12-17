@@ -371,18 +371,18 @@ pub fn delete(key: &str) -> anyhow::Result<bool> {
     Ok(wsl::delete(&cx, key)? || in_keychain)
 }
 
-/// Moves a value to another key; returns whether there was one.
-pub fn rename(old: &str, new: &str) -> anyhow::Result<bool> {
-    if old == new {
-        // Setting then deleting the same key would lose the value.
-        return Ok(get::<serde_json::Value>(old)?.is_some());
-    }
-    let Some(value) = get::<serde_json::Value>(old)? else {
-        return Ok(false);
-    };
-    set(new, &value)?;
+/// Deletes a value that was copied to another key. Where keys that differ
+/// only in case are one (Windows' Credential Manager), that deletes the copy
+/// too, so it is put back.
+pub fn delete_original(old: &str, copy: &str) -> anyhow::Result<()> {
+    let value = get::<serde_json::Value>(copy)?;
     delete(old)?;
-    Ok(true)
+    if let Some(value) = value
+        && get::<serde_json::Value>(copy)?.is_none()
+    {
+        set(copy, &value)?;
+    }
+    Ok(())
 }
 
 /// Describes where secrets are kept, for `fob status`.
@@ -1133,10 +1133,10 @@ pub fn lock_dir() -> anyhow::Result<std::path::PathBuf> {
 }
 
 /// The file name of the lock called `name`: `<name>.lock`, with `name`
-/// encoded by [`crate::files::encode_key_filename`] so distinct names never
-/// share a lock.
+/// encoded by [`crate::files::opaque_name`] so distinct names never share a
+/// lock.
 pub fn lock_file_name(name: &str) -> String {
-    format!("{}.lock", crate::files::encode_key_filename(name))
+    format!("{}.lock", crate::files::opaque_name(name))
 }
 
 /// Key for the generation all cached credentials belong to, and the start
@@ -1281,13 +1281,18 @@ mod tests {
     }
 
     #[test]
-    fn renaming_a_key_to_itself_keeps_its_value() {
+    fn deleting_an_original_keeps_its_copy() {
         let cx = crate::Context::builder()
             .keychain(super::Keychain::Memory)
             .build();
         let _entered = cx.enter();
         super::set("k", &"v").unwrap();
-        assert!(super::rename("k", "k").unwrap());
+        // As where the store takes the two names for one.
+        super::delete_original("k", "k").unwrap();
         assert_eq!(super::get::<String>("k").unwrap().as_deref(), Some("v"));
+        super::set("copy", &"v").unwrap();
+        super::delete_original("k", "copy").unwrap();
+        assert_eq!(super::get::<String>("k").unwrap(), None);
+        assert_eq!(super::get::<String>("copy").unwrap().as_deref(), Some("v"));
     }
 }
