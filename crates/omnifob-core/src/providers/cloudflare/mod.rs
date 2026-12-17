@@ -339,7 +339,7 @@ pub fn logout(integration: &str) -> anyhow::Result<bool> {
             }
         };
         if minted.is_empty() {
-            forget_catalog(integration);
+            catalog::forget_locked(integration);
         } else if let Err(e) = save_catalog(
             integration,
             &Catalog {

@@ -893,7 +893,7 @@ A key's file name spells it with `%XX` for capitals, so that APFS and NTFS keep 
 
 - **Sealed secrets** whose name would be too long go into nested directories that each hold a part of it, as `fob vault passwd` reads the keys back from the names. Shorter names stay as they were.
 - **Locks** only have to be distinct, so a long one is named by its digest. Temporary files no longer repeat the name of the file they replace.
-- **Cloudflare catalogs** get encoded names like everything else. A catalog under the earlier name is read until the next change writes the new one; if two names shared it, each takes its own tokens and leaves the other's. Notes on ended sessions are not moved: they say why a sign-in is missing, and signing in again clears the need.
+- **Cloudflare catalogs** use encoded names after a new `cloudflare.` prefix. Windows CI caught a case-only rename deleting the destination because its lowercase name still matched the old file. Case variants share a lock while migrating old entries. A rename takes each distinct lock once in lowercase sort order. A catalog under the earlier name is read until the next change writes the new one; if two names shared it, each takes its own tokens and leaves the other's. Notes on ended sessions are not moved: they say why a sign-in is missing, and signing in again clears the need.
 - **Integration names** are limited to 64 characters and checked when the config is read, as they are the one part of these names a person chooses. Account and role names are the provider's, and all of them work.
 
 ## 2026-12-17: A rename copies first, and config edits check what they replace
