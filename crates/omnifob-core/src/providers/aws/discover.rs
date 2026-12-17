@@ -28,6 +28,8 @@ use serde_json::Value;
 use super::partition::Partition;
 use super::service_endpoint;
 use crate::config::{AwsSsoConfig, ChainedRole};
+use crate::http::Limit;
+use crate::listing::Pages;
 use crate::{Code, Credentials, Result};
 
 /// The variable the AWS CLI and SDKs read for IAM's endpoint.
@@ -1133,6 +1135,7 @@ impl Iam {
         field: &str,
     ) -> Result<Vec<String>> {
         let mut values = Vec::new();
+        let mut pages = Pages::new(format!("iam:{operation}"));
         let mut marker: Option<String> = None;
         loop {
             let mut all: Vec<(&str, String)> = params.to_vec();
@@ -1142,17 +1145,18 @@ impl Iam {
             }
             let body = self.call(operation, &all).await?;
             let mut truncated = false;
-            marker = None;
+            let mut next = None;
             for (name, value) in leaves(&body, &[field, "IsTruncated", "Marker"])
                 .with_context(|| format!("reading iam:{operation}"))?
             {
                 match name.as_str() {
                     "IsTruncated" => truncated = value == "true",
-                    "Marker" => marker = Some(value),
+                    "Marker" => next = Some(value),
                     _ => values.push(value),
                 }
             }
-            if !truncated || marker.is_none() {
+            marker = pages.follow_marker(truncated, next)?;
+            if marker.is_none() {
                 return Ok(values);
             }
         }
@@ -1162,6 +1166,7 @@ impl Iam {
     async fn list_roles(&self) -> Result<Vec<Role>> {
         let action = "iam:ListRoles";
         let mut roles = Vec::new();
+        let mut pages = Pages::new(action);
         let mut marker: Option<String> = None;
         loop {
             let mut params = vec![
@@ -1174,9 +1179,9 @@ impl Iam {
             let body = self.call("ListRoles", &params).await?;
             let page = parse_list_roles(&body).with_context(|| format!("reading {action}"))?;
             roles.extend(page.roles);
-            match page.marker {
-                Some(m) if page.truncated => marker = Some(m),
-                _ => return Ok(roles),
+            marker = pages.follow_marker(page.truncated, page.marker)?;
+            if marker.is_none() {
+                return Ok(roles);
             }
         }
     }
@@ -1193,6 +1198,7 @@ impl Iam {
     ) -> Result<Vec<(String, Decision)>> {
         let action = "iam:SimulatePrincipalPolicy";
         let mut decisions = Vec::new();
+        let mut pages = Pages::new(action);
         let mut marker: Option<String> = None;
         let mut context = vec![
             ("aws:PrincipalArn", requester.arn),
@@ -1238,9 +1244,9 @@ impl Iam {
             let body = self.call("SimulatePrincipalPolicy", &params).await?;
             let page = parse_simulation(&body).with_context(|| format!("reading {action}"))?;
             decisions.extend(page.decisions);
-            match page.marker {
-                Some(m) if page.truncated => marker = Some(m),
-                _ => return Ok(decisions),
+            marker = pages.follow_marker(page.truncated, page.marker)?;
+            if marker.is_none() {
+                return Ok(decisions);
             }
         }
     }
@@ -1264,7 +1270,9 @@ impl Iam {
             attempt += 1;
             let outcome = self.send(&body).await;
             let retry = match &outcome {
-                Err(e) => e.is_timeout() || e.is_connect(),
+                Err(e) => e
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(|e| e.is_timeout() || e.is_connect()),
                 Ok((status, text)) => {
                     status.as_u16() == 429
                         || status.is_server_error()
@@ -1278,7 +1286,7 @@ impl Iam {
                 tokio::time::sleep(backoff(attempt)).await;
                 continue;
             }
-            let (status, text) = outcome.map_err(|e| anyhow!("{action} failed: {e}"))?;
+            let (status, text) = outcome.with_context(|| format!("{action} failed"))?;
             if status.is_success() {
                 return Ok(text);
             }
@@ -1292,7 +1300,7 @@ impl Iam {
         }
     }
 
-    async fn send(&self, body: &str) -> reqwest::Result<(reqwest::StatusCode, String)> {
+    async fn send(&self, body: &str) -> anyhow::Result<(reqwest::StatusCode, String)> {
         let headers = match self.sign(body) {
             Ok(headers) => headers,
             // Signing fails only on malformed input, which no retry fixes;
@@ -1312,7 +1320,7 @@ impl Iam {
         }
         let response = request.send().await?;
         let status = response.status();
-        Ok((status, response.text().await?))
+        Ok((status, crate::http::text(response, Limit::Policies).await?))
     }
 
     /// Best-effort `organizations:DescribeOrganization` to resolve
@@ -1367,7 +1375,7 @@ impl Iam {
             );
             return None;
         }
-        let parsed: Value = response.json().await.ok()?;
+        let parsed: Value = crate::http::json(response, Limit::Small).await.ok()?;
         parsed["Organization"]["Id"]
             .as_str()
             .filter(|id| !id.is_empty())

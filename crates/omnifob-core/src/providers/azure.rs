@@ -20,15 +20,15 @@
 //! `az`), so profiles export the subscription and tenant for them, and the
 //! raw Resource Manager token as `AZURE_ACCESS_TOKEN` for `curl` and scripts.
 
-use std::time::Duration;
-
 use anyhow::{Context, anyhow, bail};
 use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{AzureCloud, AzureConfig};
-use crate::http::Retry;
+use crate::http::{Limit, Retry, Unavailable};
+use crate::listing::{Entries, Listed, Pages};
 use crate::oauth::{Loopback, Pkce};
+use crate::providers::device::{self, Attempt, Poll, PollError, Slot};
 use crate::providers::sign_in;
 use crate::{Credentials, Error, Profile, Result, Target, store};
 
@@ -61,7 +61,7 @@ fn token_key(integration: &str) -> String {
     format!("azure/{integration}/oauth")
 }
 
-fn pending_key(integration: &str) -> String {
+pub(super) fn pending_key(integration: &str) -> String {
     format!("azure/{integration}/pending")
 }
 
@@ -70,19 +70,12 @@ pub fn keys(integration: &str) -> Vec<String> {
     vec![token_key(integration), pending_key(integration)]
 }
 
-/// A device sign-in waiting for approval, kept between `fob login --start`
-/// and `fob login --wait`. Not `Debug`: whoever polls with the device code
-/// gets the tokens once the person approves.
-#[derive(Clone, Serialize, Deserialize)]
-struct PendingDevice {
-    /// The cloud the sign-in started against.
+/// The authority a device sign-in started with.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Authority {
     #[serde(default)]
     cloud: AzureCloud,
-    /// The authority's tenant the sign-in started with.
     tenant: String,
-    device_code: String,
-    interval_secs: u64,
-    expires_at: jiff::Timestamp,
 }
 
 /// What the keychain keeps for a signed-in integration. Not `Debug`: it holds
@@ -182,7 +175,7 @@ async fn exchange(
     })
     .await?;
     let status = response.status();
-    let text = response.text().await?;
+    let text = crate::http::text(response, Limit::Small).await?;
     if status.is_success() {
         return Ok(Exchange::Ok(
             crate::redact::from_json(&text).context("unexpected token response")?,
@@ -245,7 +238,7 @@ pub async fn login(
         });
         poll_device(&pending).await?
     };
-    keep_sign_in(integration, config, response).await
+    keep_sign_in(integration, config, response, || Ok(())).await
 }
 
 /// What `fob login --start` shows: where to approve, the code, and until when.
@@ -264,7 +257,8 @@ pub async fn start_device_login(
 ) -> anyhow::Result<DeviceStart> {
     let tenant = config.tenant.as_deref().unwrap_or("organizations");
     let (pending, user_code, url) = start_device(config.cloud, tenant).await?;
-    store::set(&pending_key(integration), &pending)?;
+    let key = pending_key(integration);
+    Slot::new(integration, &key).keep(&pending).await?;
     Ok(DeviceStart {
         url,
         user_code,
@@ -272,58 +266,37 @@ pub async fn start_device_login(
     })
 }
 
-/// Whether a device sign-in [`start_device_login`] started is waiting.
-/// One whose code expired is not: nobody can enter that code any more.
-pub fn has_pending_login(integration: &str) -> anyhow::Result<bool> {
-    Ok(store::get::<PendingDevice>(&pending_key(integration))?
-        .is_some_and(|pending| pending.expires_at > jiff::Timestamp::now()))
-}
-
-/// Forgets a device sign-in [`start_device_login`] started, as when a
-/// sign-in that still works is kept instead.
-pub fn forget_pending_login(integration: &str) -> anyhow::Result<()> {
-    store::delete(&pending_key(integration))?;
-    Ok(())
-}
-
 /// Waits for the sign-in [`start_device_login`] started to be approved,
 /// then keeps it as `login` does; returns the account's user name. The
-/// started sign-in is forgotten once it ends either way.
+/// started sign-in is over once approved, refused or expired, and can be
+/// waited for again after another failure.
 pub async fn finish_device_login(
     integration: &str,
     config: &AzureConfig,
 ) -> anyhow::Result<String> {
     let key = pending_key(integration);
-    let Some(pending) = store::get::<PendingDevice>(&key)? else {
-        bail!(
-            "no device sign-in was started for '{integration}'; run `fob login {integration} --start` first"
-        );
+    let slot = Slot::new(integration, &key);
+    let configured = Authority {
+        cloud: config.cloud,
+        tenant: config.tenant.as_deref().unwrap_or("organizations").into(),
     };
-    if pending.cloud != config.cloud
-        || pending.tenant != config.tenant.as_deref().unwrap_or("organizations")
-    {
-        store::delete(&key)?;
-        bail!(
-            "the sign-in started for '{integration}' was for another cloud or tenant; run `fob login {integration} --start` again"
-        );
-    }
-    if pending.expires_at <= jiff::Timestamp::now() {
-        store::delete(&key)?;
-        bail!(
-            "the code of the sign-in started for '{integration}' expired; run `fob login {integration} --start` again"
-        );
-    }
+    let pending = slot
+        .started(|a: &Authority| (*a != configured).then_some("for another cloud or tenant"))
+        .await?;
     let polled = poll_device(&pending).await;
-    // Approved, refused or expired, the device code is spent.
-    store::delete(&key)?;
-    keep_sign_in(integration, config, polled?).await
+    slot.finish(pending, polled, async |response, pending| {
+        keep_sign_in(integration, config, response, || slot.take(pending)).await
+    })
+    .await
 }
 
-/// Stores the sign-in a token response holds; returns the user name.
+/// Stores the sign-in a token response holds; returns the user name. `first`
+/// runs under the lock before that, and can refuse.
 async fn keep_sign_in(
     integration: &str,
     config: &AzureConfig,
     response: TokenResponse,
+    first: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<String> {
     let claims = response
         .id_token
@@ -346,6 +319,7 @@ async fn keep_sign_in(
     // Not while a token is being fetched, which would write back the
     // sign-in it read.
     let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
+    first()?;
     crate::cache::replacing_sign_in(integration, || store::set(&token_key(integration), &stored))?;
     crate::providers::ended::clear(integration);
     Ok(username)
@@ -404,7 +378,7 @@ async fn browser_sign_in(
 async fn start_device(
     cloud: AzureCloud,
     tenant: &str,
-) -> anyhow::Result<(PendingDevice, String, String)> {
+) -> anyhow::Result<(Attempt<Authority>, String, String)> {
     #[derive(Deserialize)]
     struct DeviceCode {
         device_code: String,
@@ -429,31 +403,30 @@ async fn start_device(
             crate::http::error_text(response).await
         );
     }
-    let device: DeviceCode = crate::http::json(response).await?;
+    let device: DeviceCode = crate::http::json(response, Limit::Small).await?;
     crate::config::check_web_url(&device.verification_uri)
         .context("invalid verification URL from Entra ID")?;
-    let expires_at = jiff::Timestamp::now()
-        .saturating_add(jiff::SignedDuration::from_secs(device.expires_in as i64))
-        .unwrap_or(jiff::Timestamp::MAX);
-    let pending = PendingDevice {
+    let source = Authority {
         cloud,
         tenant: tenant.to_string(),
-        device_code: device.device_code,
-        // At least a second, so a `0` cannot make polling spin.
-        interval_secs: device.interval.unwrap_or(5).max(1),
-        expires_at,
     };
+    let pending = Attempt::new(
+        source,
+        device.device_code,
+        device.interval.unwrap_or(5),
+        device.expires_in as i64,
+    );
     Ok((pending, device.user_code, device.verification_uri))
 }
 
 /// Polls until the person approves the device sign-in, or its code expires.
-async fn poll_device(pending: &PendingDevice) -> anyhow::Result<TokenResponse> {
-    let mut interval = Duration::from_secs(pending.interval_secs);
-    loop {
-        tokio::time::sleep(interval).await;
+async fn poll_device(
+    pending: &Attempt<Authority>,
+) -> std::result::Result<TokenResponse, PollError> {
+    device::poll(pending, async || {
         let polled = exchange(
-            pending.cloud,
-            &pending.tenant,
+            pending.source.cloud,
+            &pending.source.tenant,
             &[
                 ("client_id", CLIENT_ID),
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
@@ -463,22 +436,16 @@ async fn poll_device(pending: &PendingDevice) -> anyhow::Result<TokenResponse> {
         )
         .await;
         match polled {
-            Ok(Exchange::Ok(r)) => return Ok(r),
-            Ok(Exchange::Refused(e)) if e.error == "authorization_pending" => {}
-            Ok(Exchange::Refused(e)) if e.error == "slow_down" => {
-                interval += Duration::from_secs(5);
-            }
-            Ok(Exchange::Refused(e)) => bail!("Entra ID refused the sign-in: {}", e.detail()),
-            // The next poll asks again.
-            Err(e) if e.is::<crate::http::Unavailable>() => {
-                tracing::debug!("polling for the sign-in: {e:#}")
-            }
-            Err(e) => return Err(e),
+            Ok(Exchange::Ok(r)) => Poll::Approved(r),
+            Ok(Exchange::Refused(e)) => match e.error.as_str() {
+                "authorization_pending" => Poll::Pending,
+                "slow_down" => Poll::SlowDown(None),
+                _ => Poll::Refused(anyhow!("Entra ID refused the sign-in: {}", e.detail())),
+            },
+            Err(e) => Poll::Failed(e),
         }
-        if jiff::Timestamp::now() >= pending.expires_at {
-            bail!("the sign-in was not approved in time");
-        }
-    }
+    })
+    .await
 }
 
 fn stored(integration: &str) -> Result<Stored> {
@@ -658,7 +625,7 @@ pub async fn check(integration: &str, config: &AzureConfig) -> Result<String> {
 }
 
 /// GETs every page of a Resource Manager list, all with one client.
-async fn arm_list<T: serde::de::DeserializeOwned>(
+async fn arm_list<T: serde::de::DeserializeOwned + Listed>(
     http: &reqwest::Client,
     cloud: AzureCloud,
     token: &str,
@@ -667,13 +634,13 @@ async fn arm_list<T: serde::de::DeserializeOwned>(
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct Page<T> {
-        #[serde(default = "Vec::new")]
         value: Vec<T>,
         #[serde(default)]
         next_link: Option<String>,
     }
     let host = arm_host(cloud);
-    let mut items = Vec::new();
+    let mut items = Entries::new();
+    let mut pages = Pages::new(format!("listing {path} at Resource Manager"));
     let mut next = Some(format!("{host}{path}?api-version={ARM_API_VERSION}"));
     while let Some(url) = next {
         let response =
@@ -681,27 +648,33 @@ async fn arm_list<T: serde::de::DeserializeOwned>(
                 .await?;
         let status = response.status();
         if !status.is_success() {
-            bail!(
-                "Resource Manager answered {status} for {path}: {}",
-                crate::http::error_text(response).await
-            );
+            let text = crate::http::error_text(response).await;
+            let message = format!("Resource Manager answered {status} for {path}: {text}");
+            return Err(crate::http::answered(status, message));
         }
-        let page: Page<T> = crate::http::json(response).await?;
-        items.extend(page.value);
+        // Only an explicit empty list can clear known subscriptions.
+        let page: Page<T> = crate::http::json(response, Limit::Listing)
+            .await
+            .map_err(|e| pages.unfinished(&format!("{e:#}")))?;
+        items.add(page.value);
         next = match page.next_link.filter(|l| !l.is_empty()) {
-            Some(link) => Some(same_origin(&link, &host)?),
+            Some(link) => {
+                let url =
+                    same_origin(&link, &host).map_err(|e| pages.unfinished(&format!("{e:#}")))?;
+                pages.follow(Some(url))?
+            }
             None => None,
         };
     }
-    Ok(items)
+    Ok(items.all)
 }
 
 /// Checks that a `nextLink` points at Resource Manager itself (the same
 /// scheme, host and port as `arm`) before the bearer token is sent to it, so
 /// a tampered or unexpected answer cannot send the token elsewhere.
 fn same_origin(link: &str, arm: &str) -> anyhow::Result<String> {
-    let url = reqwest::Url::parse(link)
-        .with_context(|| format!("Resource Manager gave an invalid nextLink: {link}"))?;
+    let url =
+        reqwest::Url::parse(link).context("Resource Manager gave a nextLink that is no URL")?;
     let arm = reqwest::Url::parse(arm).with_context(|| format!("invalid endpoint {arm}"))?;
     let origin = |u: &reqwest::Url| {
         (
@@ -730,6 +703,24 @@ struct Subscription {
     state: Option<String>,
 }
 
+impl Listed for Subscription {
+    fn id(&self) -> &str {
+        &self.subscription_id
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Tenant {
+    tenant_id: String,
+}
+
+impl Listed for Tenant {
+    fn id(&self) -> &str {
+        &self.tenant_id
+    }
+}
+
 /// One profile per subscription, in every tenant that grants a token.
 ///
 /// Tenants are worked on together: each one's token is obtained in tenant
@@ -738,9 +729,14 @@ struct Subscription {
 /// of the tenants that already have a token are fetched meanwhile. Results
 /// are merged in tenant order, so a subscription reachable from two tenants
 /// keeps the first, as `az` does. A tenant other than the home tenant that
-/// refuses a token or fails to list its subscriptions is skipped with a
-/// warning.
-pub async fn discover(integration: &str, config: &AzureConfig) -> Result<Vec<Profile>> {
+/// refuses a token or the listing is skipped with a warning. One that cannot
+/// be asked now keeps its subscriptions among the `known` profiles, which
+/// would otherwise seem gone.
+pub async fn discover(
+    integration: &str,
+    config: &AzureConfig,
+    known: &[Profile],
+) -> Result<Vec<Profile>> {
     same_tenant(integration, config)?;
     let stored = stored(integration)?;
     let cloud = config.cloud;
@@ -749,11 +745,6 @@ pub async fn discover(integration: &str, config: &AzureConfig) -> Result<Vec<Pro
     let tenants: Vec<String> = if config.tenant.is_some() {
         vec![stored.tenant_id.clone()]
     } else {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Tenant {
-            tenant_id: String,
-        }
         arm_list::<Tenant>(&http, cloud, &home_token, "/tenants")
             .await?
             .into_iter()
@@ -781,6 +772,12 @@ pub async fn discover(integration: &str, config: &AzureConfig) -> Result<Vec<Pro
                 match arm_token(integration, cloud, tenant).await {
                     Ok((token, _)) => token,
                     Err(e @ Error::NeedsLogin { .. }) => return Err(e),
+                    Err(Error::Other(e))
+                        if Unavailable::caused(&e)
+                            || crate::classify(&e).0 == crate::Code::Busy =>
+                    {
+                        return Ok(as_before(tenant, known, &e));
+                    }
                     Err(e) => {
                         tracing::warn!("skipping tenant {tenant}: {e}");
                         return Ok(Vec::new());
@@ -790,6 +787,7 @@ pub async fn discover(integration: &str, config: &AzureConfig) -> Result<Vec<Pro
             match arm_list::<Subscription>(http, cloud, &token, "/subscriptions").await {
                 Ok(subs) => Ok(subs),
                 Err(e) if home => Err(e.into()),
+                Err(e) if Unavailable::caused(&e) => Ok(as_before(tenant, known, &e)),
                 Err(e) => {
                     tracing::warn!("skipping tenant {tenant}: {e:#}");
                     Ok(Vec::new())
@@ -835,6 +833,30 @@ pub async fn discover(integration: &str, config: &AzureConfig) -> Result<Vec<Pro
         _ => None,
     });
     Ok(profiles)
+}
+
+/// The subscriptions `known` in `tenant`, which could not be asked now.
+fn as_before(tenant: &str, known: &[Profile], e: &anyhow::Error) -> Vec<Subscription> {
+    let subscriptions: Vec<_> = known
+        .iter()
+        .filter_map(|p| match &p.target {
+            Target::Azure {
+                subscription_id,
+                subscription_name,
+                tenant_id,
+            } if tenant_id.eq_ignore_ascii_case(tenant) => Some(Subscription {
+                subscription_id: subscription_id.clone(),
+                display_name: subscription_name.clone(),
+                state: None,
+            }),
+            _ => None,
+        })
+        .collect();
+    tracing::warn!(
+        "could not list tenant {tenant} ({e:#}); the {} subscriptions synced from it before stay until the next sync",
+        subscriptions.len()
+    );
+    subscriptions
 }
 
 /// Re-evaluates `exclude_tenants` and `subscriptions` filters offline against
@@ -950,7 +972,7 @@ pub async fn check_subscription(config: &AzureConfig, creds: &Credentials) -> Re
     if !response.status().is_success() {
         return Err(anyhow!("Resource Manager answered {}", response.status()).into());
     }
-    let sub: Subscription = crate::http::json(response).await?;
+    let sub: Subscription = crate::http::json(response, Limit::Small).await?;
     Ok(format!("reads subscription {}", sub.display_name))
 }
 

@@ -17,6 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     Config, GitHubConfig, GitHubOauthApp, GitHubSignIn, GitHubTokenKind, Integration, scope_granted,
 };
+use crate::http::Limit;
+use crate::listing::{Entries, Listed, MAX_PAGES, Pages};
+use crate::providers::device::{self, Attempt, Poll, PollError, Slot};
 use crate::providers::sign_in;
 use crate::{Credentials, Error, Profile, Result, Target, store};
 
@@ -130,7 +133,7 @@ pub(super) fn token_key(integration: &str) -> String {
     format!("github/{integration}/token")
 }
 
-fn pending_key(integration: &str) -> String {
+pub(super) fn pending_key(integration: &str) -> String {
     format!("github/{integration}/pending")
 }
 
@@ -218,14 +221,10 @@ fn require_client_id<'a>(integration: &str, config: &'a GitHubConfig) -> anyhow:
     })
 }
 
-/// A device sign-in waiting to be approved. Not `Debug`: the device code
-/// lets whoever holds it collect the token once approved.
+/// What a device sign-in was started with.
 #[derive(Serialize, Deserialize)]
-struct PendingDevice {
+struct App {
     client_id: String,
-    device_code: String,
-    interval_secs: u64,
-    expires_at: jiff::Timestamp,
 }
 
 /// Where to approve a device sign-in.
@@ -240,7 +239,7 @@ pub struct DeviceStart {
 async fn start_device(
     client_id: &str,
     config: &GitHubConfig,
-) -> anyhow::Result<(PendingDevice, DeviceStart)> {
+) -> anyhow::Result<(Attempt<App>, DeviceStart)> {
     #[derive(Deserialize)]
     struct DeviceCode {
         device_code: String,
@@ -267,7 +266,7 @@ async fn start_device(
     if !status.is_success() {
         bail!("GitHub answered {status} when starting the sign-in");
     }
-    let text = response.text().await?;
+    let text = crate::http::text(response, Limit::Small).await?;
     let device: DeviceCode = serde_json::from_str(&text).map_err(|_| {
         // GitHub answers 200 with an error object, as for a device flow
         // that is not enabled on the app.
@@ -277,25 +276,21 @@ async fn start_device(
         anyhow::anyhow!("GitHub refused to start the sign-in: {detail}")
     })?;
     check_verification_uri(&device.verification_uri)?;
-    let expires_at = jiff::Timestamp::now()
-        .saturating_add(jiff::SignedDuration::from_secs(
-            i64::try_from(device.expires_in).unwrap_or(i64::MAX),
-        ))
-        .unwrap_or(jiff::Timestamp::MAX);
-    Ok((
-        PendingDevice {
-            client_id: client_id.to_string(),
-            device_code: device.device_code,
-            // At least a second, so a `0` cannot make polling spin.
-            interval_secs: device.interval.unwrap_or(5).max(1),
-            expires_at,
-        },
-        DeviceStart {
-            url: device.verification_uri,
-            user_code: device.user_code,
-            expires_at,
-        },
-    ))
+    let app = App {
+        client_id: client_id.to_string(),
+    };
+    let pending = Attempt::new(
+        app,
+        device.device_code,
+        device.interval.unwrap_or(5),
+        i64::try_from(device.expires_in).unwrap_or(i64::MAX),
+    );
+    let start = DeviceStart {
+        url: device.verification_uri,
+        user_code: device.user_code,
+        expires_at: pending.expires_at,
+    };
+    Ok((pending, start))
 }
 
 /// Checks that a device sign-in's `verification_uri` is a web URL pointing at
@@ -339,26 +334,23 @@ impl OAuthError {
     }
 }
 
-enum DevicePollError {
-    /// Terminal refusal or expiry: the pending device code is spent.
-    Final(anyhow::Error),
-    /// Transient network/server failure: the pending code may still be valid.
-    Transient(anyhow::Error),
+/// What an approved device sign-in gives: the token, and its expiry and
+/// refresh token when the OAuth app has expiring user tokens. Not `Debug`.
+struct Approved {
+    token: String,
+    expires_at: Option<jiff::Timestamp>,
+    refresh: Option<Refresh>,
 }
 
-impl From<DevicePollError> for anyhow::Error {
-    fn from(e: DevicePollError) -> Self {
-        match e {
-            DevicePollError::Final(e) | DevicePollError::Transient(e) => e,
-        }
-    }
+/// Polls until the device sign-in is approved, or its code expires.
+async fn poll_device(pending: &Attempt<App>) -> std::result::Result<Approved, PollError> {
+    device::poll(pending, async || {
+        poll_once(pending).await.unwrap_or_else(Poll::Failed)
+    })
+    .await
 }
 
-/// Polls until the device sign-in is approved; returns the token, and its
-/// expiry and refresh token when the OAuth app has expiring user tokens.
-async fn poll_device(
-    pending: &PendingDevice,
-) -> std::result::Result<(String, Option<jiff::Timestamp>, Option<Refresh>), DevicePollError> {
+async fn poll_once(pending: &Attempt<App>) -> anyhow::Result<Poll<Approved>> {
     #[derive(Deserialize)]
     struct Reply {
         #[serde(default)]
@@ -376,96 +368,64 @@ async fn poll_device(
         #[serde(default)]
         interval: Option<u64>,
     }
-    let mut interval = Duration::from_secs(pending.interval_secs.max(1));
-    loop {
-        tokio::time::sleep(interval).await;
-        let response = crate::http::client()
-            .post(format!("{}/login/oauth/access_token", web_base()))
-            .header("Accept", "application/json")
-            .form(&[
-                ("client_id", pending.client_id.as_str()),
-                ("device_code", pending.device_code.as_str()),
-                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ])
-            .send()
-            .await
-            .map_err(|e| {
-                DevicePollError::Transient(anyhow::anyhow!(
-                    "could not reach GitHub: {}",
-                    e.without_url()
-                ))
-            })?
-            .error_for_status()
-            .map_err(|e| {
-                DevicePollError::Transient(anyhow::anyhow!(
-                    "waiting for the sign-in: {}",
-                    e.without_url()
-                ))
-            })?;
-        let reply: Reply = crate::http::json(response).await.map_err(|e| {
-            DevicePollError::Transient(e.context("reading GitHub's answer to the sign-in"))
-        })?;
-        match reply.error.as_deref() {
-            None => {
-                let token = reply
-                    .access_token
-                    .filter(|t| !t.is_empty())
-                    .ok_or_else(|| {
-                        DevicePollError::Final(anyhow::anyhow!(
-                            "GitHub approved the sign-in without a token"
-                        ))
-                    })?;
-                let from_now = |secs: Option<i64>| {
-                    jiff::Timestamp::now()
-                        .saturating_add(jiff::SignedDuration::from_secs(secs?))
-                        .ok()
-                };
-                // An OAuth app with "Expire user access tokens" gives an
-                // eight-hour token and a refresh token, which renews it
-                // without the client secret, as for a GitHub App.
-                let refresh = reply
-                    .refresh_token
-                    .filter(|t| !t.is_empty())
-                    .map(|token| Refresh {
-                        token,
-                        expires_at: from_now(reply.refresh_token_expires_in),
-                    });
-                return Ok((token, from_now(reply.expires_in), refresh));
-            }
-            Some("authorization_pending") => {}
-            // GitHub says how long to wait from now on; clamp to >= 1s so `0`
-            // cannot busy-loop.
-            Some("slow_down") => {
-                interval = reply
-                    .interval
-                    .map(|s| Duration::from_secs(s.max(1)))
-                    .unwrap_or(interval + Duration::from_secs(5));
-            }
-            Some("expired_token") => {
-                return Err(DevicePollError::Final(anyhow::anyhow!(
-                    "the sign-in code expired before it was approved"
-                )));
-            }
-            Some("access_denied") => {
-                return Err(DevicePollError::Final(anyhow::anyhow!(
-                    "the sign-in was cancelled on GitHub"
-                )));
-            }
-            Some(error) => {
-                return Err(DevicePollError::Final(anyhow::anyhow!(
-                    "GitHub refused the sign-in: {}",
-                    OAuthError {
-                        error: error.to_string(),
-                        error_description: reply.error_description,
-                    }
-                    .describe()
-                )));
-            }
+    let response = crate::http::client()
+        .post(format!("{}/login/oauth/access_token", web_base()))
+        .header("Accept", "application/json")
+        .form(&[
+            ("client_id", pending.source.client_id.as_str()),
+            ("device_code", pending.device_code.as_str()),
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+        ])
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)
+        .context("could not reach GitHub")?;
+    let status = response.status();
+    if !status.is_success() {
+        let message = format!("GitHub answered {status} while waiting for the sign-in");
+        return Err(crate::http::answered(status, message));
+    }
+    let reply: Reply = crate::http::json(response, Limit::Small)
+        .await
+        .context("reading GitHub's answer to the sign-in")?;
+    let refused = |why: String| Ok(Poll::Refused(anyhow::anyhow!(why)));
+    match reply.error.as_deref() {
+        None => {
+            let Some(token) = reply.access_token.filter(|t| !t.is_empty()) else {
+                return refused("GitHub approved the sign-in without a token".into());
+            };
+            let from_now = |secs: Option<i64>| {
+                jiff::Timestamp::now()
+                    .saturating_add(jiff::SignedDuration::from_secs(secs?))
+                    .ok()
+            };
+            // An OAuth app with "Expire user access tokens" gives an
+            // eight-hour token and a refresh token, which renews it without
+            // the client secret, as for a GitHub App.
+            let refresh = reply
+                .refresh_token
+                .filter(|t| !t.is_empty())
+                .map(|token| Refresh {
+                    token,
+                    expires_at: from_now(reply.refresh_token_expires_in),
+                });
+            Ok(Poll::Approved(Approved {
+                token,
+                expires_at: from_now(reply.expires_in),
+                refresh,
+            }))
         }
-        if jiff::Timestamp::now() >= pending.expires_at {
-            return Err(DevicePollError::Final(anyhow::anyhow!(
-                "the sign-in was not approved in time"
-            )));
+        Some("authorization_pending") => Ok(Poll::Pending),
+        // GitHub says how long to wait from now on.
+        Some("slow_down") => Ok(Poll::SlowDown(reply.interval.map(Duration::from_secs))),
+        Some("expired_token") => refused("the sign-in code expired before it was approved".into()),
+        Some("access_denied") => refused("the sign-in was cancelled on GitHub".into()),
+        Some(error) => {
+            let error = OAuthError {
+                error: error.to_string(),
+                error_description: reply.error_description,
+            };
+            refused(format!("GitHub refused the sign-in: {}", error.describe()))
         }
     }
 }
@@ -480,8 +440,8 @@ pub async fn device_login(
     let client_id = require_client_id(integration, config)?;
     let (pending, start) = start_device(client_id, config).await?;
     prompt(&start);
-    let (token, expires_at, refresh) = poll_device(&pending).await?;
-    keep_token(integration, config, &token, expires_at, refresh).await
+    let approved = poll_device(&pending).await?;
+    keep_token(integration, config, approved, || Ok(())).await
 }
 
 /// Starts a device sign-in and keeps it for [`finish_device_login`], so the
@@ -492,61 +452,32 @@ pub async fn start_device_login(
 ) -> anyhow::Result<DeviceStart> {
     let client_id = require_client_id(integration, config)?;
     let (pending, start) = start_device(client_id, config).await?;
-    store::set(&pending_key(integration), &pending)?;
+    let key = pending_key(integration);
+    Slot::new(integration, &key).keep(&pending).await?;
     Ok(start)
 }
 
-/// Whether a device sign-in [`start_device_login`] started is waiting.
-/// One whose code expired is not: nobody can enter that code any more.
-pub fn has_pending_login(integration: &str) -> anyhow::Result<bool> {
-    Ok(store::get::<PendingDevice>(&pending_key(integration))?
-        .is_some_and(|pending| pending.expires_at > jiff::Timestamp::now()))
-}
-
-/// Forgets a device sign-in [`start_device_login`] started, as when a
-/// sign-in that still works is kept instead.
-pub fn forget_pending_login(integration: &str) -> anyhow::Result<()> {
-    store::delete(&pending_key(integration))?;
-    Ok(())
-}
-
 /// Waits for the sign-in [`start_device_login`] started, then checks and
-/// stores the token as [`login`] does. The started sign-in is forgotten
-/// once it ends (approved, refused, or expired), but kept on transient
-/// network failures while the code is still valid.
+/// stores the token as [`login`] does. The started sign-in is over once
+/// approved, refused or expired, and can be waited for again after another
+/// failure.
 pub async fn finish_device_login(
     integration: &str,
     config: &GitHubConfig,
 ) -> anyhow::Result<Account> {
     let key = pending_key(integration);
-    let Some(pending) = store::get::<PendingDevice>(&key)? else {
-        bail!(
-            "no device sign-in was started for '{integration}'; run `fob login {integration} --start` first"
-        );
-    };
-    if Some(pending.client_id.as_str()) != client_id(config) {
-        store::delete(&key)?;
-        bail!(
-            "the sign-in started for '{integration}' was through another OAuth app; run `fob login {integration} --start` again"
-        );
-    }
-    if pending.expires_at <= jiff::Timestamp::now() {
-        store::delete(&key)?;
-        bail!(
-            "the code of the sign-in started for '{integration}' expired; run `fob login {integration} --start` again"
-        );
-    }
-    match poll_device(&pending).await {
-        Ok((token, expires_at, refresh)) => {
-            store::delete(&key)?;
-            keep_token(integration, config, &token, expires_at, refresh).await
-        }
-        Err(DevicePollError::Final(e)) => {
-            store::delete(&key)?;
-            Err(e)
-        }
-        Err(DevicePollError::Transient(e)) => Err(e),
-    }
+    let slot = Slot::new(integration, &key);
+    let pending = slot
+        .started(|app: &App| {
+            (Some(app.client_id.as_str()) != client_id(config))
+                .then_some("through another OAuth app")
+        })
+        .await?;
+    let polled = poll_device(&pending).await;
+    slot.finish(pending, polled, async |approved, pending| {
+        keep_token(integration, config, approved, || slot.take(pending)).await
+    })
+    .await
 }
 
 /// Not `Debug`: it holds the token.
@@ -682,7 +613,7 @@ async fn whoami(token: &str) -> anyhow::Result<Answer> {
     struct User {
         login: String,
     }
-    let user: User = crate::http::json(response)
+    let user: User = crate::http::json(response, Limit::Small)
         .await
         .context("reading GitHub's answer about the token's account")?;
     Ok(Answer::Account(Account {
@@ -735,10 +666,15 @@ async fn orgs(token: &str) -> anyhow::Result<Vec<String>> {
     struct Org {
         login: String,
     }
+    impl Listed for Org {
+        fn id(&self) -> &str {
+            &self.login
+        }
+    }
     const PER_PAGE: usize = 100;
-    let mut all = Vec::new();
-    // Ten pages are a thousand organisations: more than anyone belongs to.
-    for page in 1..=10 {
+    let pages = Pages::new("listing the account's organisations");
+    let mut all = Entries::new();
+    for page in 1..=MAX_PAGES {
         let url = format!("{}/user/orgs?per_page={PER_PAGE}&page={page}", api_base());
         let response = request(&url, token)
             .send()
@@ -748,16 +684,19 @@ async fn orgs(token: &str) -> anyhow::Result<Vec<String>> {
         if !status.is_success() {
             bail!("GitHub answered {status} when listing the account's organisations");
         }
-        let orgs: Vec<Org> = crate::http::json(response)
+        let orgs: Vec<Org> = crate::http::json(response, Limit::Listing)
             .await
             .context("reading the account's organisations")?;
         let last = orgs.len() < PER_PAGE;
-        all.extend(orgs.into_iter().map(|o| o.login));
+        let progress = all.add(orgs);
         if last {
-            break;
+            return Ok(all.all.into_iter().map(|o| o.login).collect());
+        }
+        if !progress {
+            return Err(pages.unfinished("the provider gave the same page twice"));
         }
     }
-    Ok(all)
+    Err(pages.unfinished(&format!("it goes on after {MAX_PAGES} pages")))
 }
 
 /// Checks `token` with GitHub and stores it for `integration`; returns whom
@@ -768,7 +707,12 @@ pub async fn login(
     config: &GitHubConfig,
     token: &str,
 ) -> anyhow::Result<Account> {
-    keep_token(integration, config, token, None, None).await
+    let given = Approved {
+        token: token.to_string(),
+        expires_at: None,
+        refresh: None,
+    };
+    keep_token(integration, config, given, || Ok(())).await
 }
 
 /// A GitHub App sign-in's refresh token and when it expires.
@@ -779,13 +723,17 @@ pub(crate) struct Refresh {
 
 /// Checks `token` and stores it as [`login`] does, under the renewal lock so
 /// a concurrent renewal cannot overwrite a new sign-in.
-pub(crate) async fn keep_token(
+async fn keep_token(
     integration: &str,
     config: &GitHubConfig,
-    token: &str,
-    expires_at: Option<jiff::Timestamp>,
-    refresh: Option<Refresh>,
+    approved: Approved,
+    first: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<Account> {
+    let Approved {
+        token,
+        expires_at,
+        refresh,
+    } = approved;
     let token = token.trim();
     if token.is_empty() {
         bail!("no token given");
@@ -807,6 +755,7 @@ pub(crate) async fn keep_token(
         None => (None, None),
     };
     let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
+    first()?;
     store::set(
         &token_key(integration),
         &Stored {
@@ -1086,9 +1035,12 @@ async fn renew(integration: &str, config: &GitHubConfig) -> Result<Stored> {
                     e.without_url()
                 ))
             })?;
-        let tokens: RefreshResponse = crate::http::json(response).await.map_err(|e| {
-            RefreshError::Other(e.context("reading GitHub's answer to the token request"))
-        })?;
+        let tokens: RefreshResponse =
+            crate::http::json(response, Limit::Small)
+                .await
+                .map_err(|e| {
+                    RefreshError::Other(e.context("reading GitHub's answer to the token request"))
+                })?;
         if let Some(error) = &tokens.error {
             let detail = match &tokens.error_description {
                 Some(d) => format!("{d} ({error})"),

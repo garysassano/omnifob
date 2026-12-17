@@ -128,18 +128,78 @@ fn without_query(mut e: reqwest::Error) -> reqwest::Error {
     e
 }
 
+/// The most of an answer that is read, by what it holds. Each is several
+/// times what the largest real one takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Limit {
+    /// Tokens, or one object.
+    Small,
+    /// A page of accounts, projects or the like, of up to a kilobyte each.
+    Listing,
+    /// A page of 1000 IAM roles, each with a trust policy of up to 8192
+    /// characters that URL encoding can triple.
+    Policies,
+}
+
+impl Limit {
+    const fn bytes(self) -> usize {
+        match self {
+            Limit::Small => 1 << 20,
+            Limit::Listing => 16 << 20,
+            Limit::Policies => 64 << 20,
+        }
+    }
+}
+
+/// How much of an error answer is read, to show a line of it.
+const ERROR_BYTES: usize = 64 << 10;
+
+/// The body of an answer, which fails rather than exceed `limit`.
+pub(crate) async fn body(response: reqwest::Response, limit: Limit) -> anyhow::Result<Vec<u8>> {
+    let (body, whole) = read(response, limit.bytes()).await?;
+    anyhow::ensure!(
+        whole,
+        "the answer is larger than {} MiB, more than fob reads",
+        limit.bytes() >> 20
+    );
+    Ok(body)
+}
+
+/// [`body`] as text.
+pub(crate) async fn text(response: reqwest::Response, limit: Limit) -> anyhow::Result<String> {
+    let body = body(response, limit).await?;
+    Ok(String::from_utf8(body)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+/// Up to `most` bytes of an answer, and whether that is all of it.
+async fn read(mut response: reqwest::Response, most: usize) -> reqwest::Result<(Vec<u8>, bool)> {
+    let announced = response.content_length().unwrap_or(0);
+    let mut body = Vec::with_capacity(usize::try_from(announced).unwrap_or(most).min(most));
+    while let Some(chunk) = response.chunk().await.map_err(without_query)? {
+        let room = most - body.len();
+        if chunk.len() > room {
+            body.extend_from_slice(&chunk[..room]);
+            return Ok((body, false));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok((body, true))
+}
+
 /// The JSON of an answer that may hold a token. Unlike
 /// `reqwest::Response::json`, its error never quotes the body.
 pub(crate) async fn json<T: serde::de::DeserializeOwned>(
     response: reqwest::Response,
+    limit: Limit,
 ) -> anyhow::Result<T> {
-    crate::redact::from_json(response.bytes().await.map_err(without_query)?)
-        .context("unexpected answer")
+    crate::redact::from_json(body(response, limit).await?).context("unexpected answer")
 }
 
 /// What an error answer says, as [`crate::redact::provider_error`] shows it.
 pub(crate) async fn error_text(response: reqwest::Response) -> String {
-    crate::redact::provider_error(&response.text().await.unwrap_or_default())
+    let body = read(response, ERROR_BYTES).await.unwrap_or_default().0;
+    crate::redact::provider_error(&String::from_utf8_lossy(&body))
 }
 
 /// How long to wait before sending a request again after `attempt` retries

@@ -303,6 +303,68 @@ async fn discovery_lists_projects_across_pages_and_service_accounts() {
     );
 }
 
+/// Page tokens that lead back to a page already read are an error, not an
+/// endless listing nor a shorter one, and stay out of the message. A project
+/// on two pages is listed once, and an empty last page ends the listing.
+#[tokio::test]
+async fn a_project_listing_ends_or_fails() {
+    for (last, finishes) in [("", true), ("secret-a", false)] {
+        let (_guard, server) = setup().await;
+        let config = gcp_config("");
+        browser_login(&server, "g", &config).await;
+        for (token, projects, next) in [
+            (None, json!([{ "projectId": "proj-a" }]), "secret-a"),
+            (
+                Some("secret-a"),
+                json!([{ "projectId": "proj-a" }, { "projectId": "proj-b" }]),
+                "secret-b",
+            ),
+            (Some("secret-b"), json!([]), last),
+        ] {
+            let mut mock = Mock::given(method("GET")).and(path("/v1/projects"));
+            mock = match token {
+                Some(token) => mock.and(query_param("pageToken", token)),
+                None => mock,
+            };
+            let page = json!({ "projects": projects, "nextPageToken": next });
+            mock.respond_with(ResponseTemplate::new(200).set_body_json(page))
+                .with_priority(if token.is_some() { 1 } else { 2 })
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        let found = gcp::discover("g", &config).await;
+        if finishes {
+            let ids: Vec<_> = found.unwrap().into_iter().map(|p| p.id).collect();
+            assert_eq!(ids, ["g/proj-a/user", "g/proj-b/user", "g/deploy/deploy"]);
+        } else {
+            let error = format!("{:#}", found.unwrap_err());
+            assert!(error.contains("listing projects did not finish"), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+    }
+}
+
+/// An answer far larger than a token's is not read to its end.
+#[tokio::test]
+async fn an_oversized_token_answer_is_refused() {
+    let (_guard, server) = setup().await;
+    let config = gcp_config("");
+    browser_login(&server, "g", &config).await;
+    let padded =
+        json!({ "access_token": "user-access-2", "expires_in": 3599, "x": "x".repeat(1 << 20) });
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(padded))
+        .mount(&server)
+        .await;
+    let error = gcp::check("g", &config).await.unwrap_err();
+    let error = format!("{error:#}");
+    assert!(error.contains("larger than 1 MiB"), "{error}");
+    assert!(gcp::account("g").unwrap().is_some(), "kept");
+}
+
 fn config_with_projects() -> GcpConfig {
     gcp_config(r#"projects = ["only-this"]"#)
 }

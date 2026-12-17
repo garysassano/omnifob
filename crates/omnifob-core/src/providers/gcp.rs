@@ -27,7 +27,8 @@ use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{GcpConfig, GcpServiceAccount};
-use crate::http::Retry;
+use crate::http::{Limit, Retry};
+use crate::listing::{Entries, Listed, Pages};
 use crate::oauth::{Loopback, Pkce};
 use crate::providers::sign_in;
 use crate::{Credentials, Error, Profile, Result, Target, store};
@@ -291,10 +292,9 @@ async fn exchange(form: &[(&str, &str)]) -> std::result::Result<TokenResponse, E
         .await
         .map_err(|e| ExchangeError::Other(e.into()))?;
     let status = response.status();
-    let text = response
-        .text()
+    let text = crate::http::text(response, Limit::Small)
         .await
-        .map_err(|e| ExchangeError::Other(e.into()))?;
+        .map_err(ExchangeError::Other)?;
     if !status.is_success() {
         #[derive(Deserialize)]
         struct Body {
@@ -553,7 +553,7 @@ async fn token_info(access_token: &str) -> anyhow::Result<TokenInfo> {
     if !response.status().is_success() {
         bail!("Google does not accept the token ({})", response.status());
     }
-    crate::http::json(response).await
+    crate::http::json(response, Limit::Small).await
 }
 
 /// Checks the stored sign-in by renewing it.
@@ -583,6 +583,12 @@ struct Project {
     name: Option<String>,
 }
 
+impl Listed for Project {
+    fn id(&self) -> &str {
+        &self.project_id
+    }
+}
+
 /// Every active project the account can see.
 async fn list_projects(integration: &str, config: &GcpConfig) -> Result<Vec<Project>> {
     with_access_token(integration, config, |token| async move {
@@ -604,7 +610,8 @@ async fn list_projects_with(
         next_page_token: Option<String>,
     }
     let http = crate::http::client();
-    let mut projects = Vec::new();
+    let mut projects = Entries::new();
+    let mut pages = Pages::new("listing projects");
     let mut page_token: Option<String> = None;
     loop {
         let endpoint = url(Endpoint::Projects);
@@ -632,13 +639,14 @@ async fn list_projects_with(
                 crate::http::error_text(response).await
             );
         }
-        let page: Page = crate::http::json(response).await?;
-        projects.extend(page.projects);
-        match page.next_page_token.filter(|t| !t.is_empty()) {
-            Some(t) => page_token = Some(t),
-            None => break,
+        let page: Page = crate::http::json(response, Limit::Listing).await?;
+        projects.add(page.projects);
+        page_token = pages.follow(page.next_page_token)?;
+        if page_token.is_none() {
+            break;
         }
     }
+    let mut projects = projects.all;
     projects.sort_by(|a, b| a.project_id.cmp(&b.project_id));
     Ok(projects)
 }
@@ -904,7 +912,7 @@ async fn impersonate(
         let message = format!("impersonating {} failed ({status}){hint}: {text}", sa.email);
         return Err(crate::http::answered(status, message));
     }
-    let response: Response = crate::http::json(response).await?;
+    let response: Response = crate::http::json(response, Limit::Small).await?;
     Ok((response.access_token, response.expire_time))
 }
 

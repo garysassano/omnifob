@@ -11,6 +11,7 @@ mod azure;
 mod cloudflare_mint;
 mod cloudflare_oauth;
 mod command;
+mod device;
 mod gcp;
 mod github;
 mod rename;

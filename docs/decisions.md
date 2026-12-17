@@ -961,3 +961,22 @@ Google's endpoint answered every failure with 400 `invalid_grant`, which google-
 - There is **no `Retry-After`**: fob has already waited as the provider asked, within its own limit, and does not know how long the rest takes. google-auth and botocore do not read one here, and MSAL's five seconds without one are short enough.
 - Errors that only wrap another are unwrapped before they leave a provider: a transparent wrapper hides the type of what it holds.
 - The endpoints' HTTP reader refuses a request whose end could be read two ways (a repeated or signed `Content-Length`, a space before a colon, a folded line, a bare line feed), and the limit on the head holds wherever its end falls within a read.
+
+## 2026-12-17: One device flow, whose attempts are told apart
+
+Identity Center, Azure and GitHub each had their own polling, and the first two forgot the started sign-in after any failure, so a lost connection during `--wait` threw away an approval. None compared what they removed or stored with what was there by then.
+
+- `providers/device.rs` polls for all three and knows five **outcomes**: approved, pending, slow down, refused, failed. Each provider translates its own errors into them. A failure that may pass is asked again at doubling intervals until the code expires (RFC 8628, section 3.5); any other answer that says nothing about the code ends the command but keeps the attempt.
+- An attempt is **identified by its device code**, compared under the sign-in's lock before its tokens are stored or it is removed. What an attempt gets after a newer `--start`, a sign-out or a rename is dropped.
+- **No lock is held while a person decides**, so two `--wait`s may poll for one code. The provider gives one of them the tokens and tells the other that the code is used, which may happen before the first has stored them. A refused attempt is therefore marked as over rather than removed, and whoever holds the tokens can still store them.
+- Tokens are handed out once. When an answer was lost and the next one is a refusal, the message says that the approval may have been in it and to start again. fob cannot get those tokens back.
+
+## 2026-12-17: A listing is whole, or it is an error
+
+Every listing followed the provider's pages for as long as it named another, and what a sync does not find is taken to be gone. The AWS SDK's paginators end without an error when a page token repeats, so part of an organization could have replaced all of it.
+
+- `listing.rs` follows tokens, markers, links and page numbers for every provider. A page named **twice**, "more" without saying where, or more than **1000 pages** is an error, and the profiles synced before stay. The message names the listing, never the token or link.
+- Cloudflare's **totals** can change while its pages are read, so they only say whether to go on. An empty page ends the listing, and an entry on two pages counts once. Without a total, only a page that is exactly full is followed by another.
+- **One Azure tenant of several** that cannot be asked for now keeps the subscriptions synced from it before, with a warning, and the rest is updated. Failing the whole sync would let one guest tenant hold up the others. A tenant that refuses is skipped as before, since its subscriptions cannot be used either.
+- **Answers are read up to a limit**: 1 MiB for tokens and single objects, 16 MiB for a page of a listing, 64 MiB for a page of IAM roles (1000 trust policies of 8192 characters, URL-encoded), and the first 64 KiB of an error. The AWS SDK reads its own answers and has no such limit.
+- No token is deleted because a list lacks it: Cloudflare tokens are deleted by the IDs fob recorded.

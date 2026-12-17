@@ -29,7 +29,9 @@ use super::sts::{CHAINED_MAX, RoleRequest, SESSION_MIN, assume_role};
 use super::{describe_error, error_body, service_endpoint};
 use crate::config::AwsSsoConfig;
 use crate::http::Unavailable;
+use crate::listing::Pages;
 use crate::oauth::percent_encode;
+use crate::providers::device::{self, Attempt, Poll, PollError, Slot};
 use crate::providers::sign_in;
 use crate::{Credentials, Error, Profile, Result, Target, oauth, store};
 
@@ -133,7 +135,7 @@ fn registration_key(integration: &str, flow: Flow) -> String {
     format!("aws-sso/{integration}/client/{}", flow.as_str())
 }
 
-fn pending_key(integration: &str) -> String {
+pub(crate) fn pending_key(integration: &str) -> String {
     format!("aws-sso/{integration}/pending")
 }
 
@@ -145,19 +147,6 @@ pub fn keys(integration: &str) -> Vec<String> {
         registration_key(integration, Flow::DeviceCode),
         pending_key(integration),
     ]
-}
-
-/// A device sign-in waiting for approval, kept between `fob login --start`
-/// and `fob login --wait`, which may run in different processes: Identity
-/// Center keeps the authorization, and the device code finds it again. Not
-/// `Debug`: whoever polls with the device code gets the token once the
-/// person approves, so it is kept in the keychain like the token itself.
-#[derive(Clone, Serialize, Deserialize)]
-struct PendingDevice {
-    registration: Registration,
-    device_code: String,
-    interval_secs: u64,
-    expires_at: Timestamp,
 }
 
 /// What the user must do to approve a sign-in.
@@ -264,10 +253,10 @@ pub async fn login(
             let (pending, shown) = start_device(integration, config, &oidc).await?;
             prompt(&shown);
             let token = poll_device(&oidc, &pending).await?;
-            (pending.registration, token)
+            (pending.source, token)
         }
     };
-    keep_token(integration, config, registration, &token).await
+    keep_token(integration, config, &registration, &token, || Ok(())).await
 }
 
 /// What `fob login --start` shows: where to approve, and until when.
@@ -285,66 +274,43 @@ pub async fn start_device_login(
 ) -> anyhow::Result<DeviceStart> {
     let oidc = oidc_client(&config.sso_region);
     let (pending, prompt) = start_device(integration, config, &oidc).await?;
-    store::set(&pending_key(integration), &pending)?;
+    let key = pending_key(integration);
+    Slot::new(integration, &key).keep(&pending).await?;
     Ok(DeviceStart {
         prompt,
         expires_at: pending.expires_at,
     })
 }
 
-/// Whether a device sign-in [`start_device_login`] started is waiting.
-/// One whose code expired is not: nobody can enter that code any more.
-pub fn has_pending_login(integration: &str) -> anyhow::Result<bool> {
-    Ok(store::get::<PendingDevice>(&pending_key(integration))?
-        .is_some_and(|pending| pending.expires_at > Timestamp::now()))
-}
-
-/// Forgets a device sign-in [`start_device_login`] started, as when a
-/// sign-in that still works is kept instead.
-pub fn forget_pending_login(integration: &str) -> anyhow::Result<()> {
-    store::delete(&pending_key(integration))?;
-    Ok(())
-}
-
 /// Waits for the sign-in [`start_device_login`] started to be approved,
-/// then keeps it as `login` does. The started sign-in is forgotten once it
-/// ends either way.
+/// then keeps it as `login` does. The started sign-in is over once approved,
+/// refused or expired, and can be waited for again after another failure.
 pub async fn finish_device_login(integration: &str, config: &AwsSsoConfig) -> anyhow::Result<()> {
     let key = pending_key(integration);
-    let Some(pending) = store::get::<PendingDevice>(&key)? else {
-        bail!(
-            "no device sign-in was started for '{integration}'; run `fob login {integration} --start` first"
-        );
-    };
-    if pending.registration.start_url != config.start_url
-        || pending.registration.region != config.sso_region
-    {
-        store::delete(&key)?;
-        bail!(
-            "the sign-in started for '{integration}' was for another portal; run `fob login {integration} --start` again"
-        );
-    }
-    if pending.expires_at <= Timestamp::now() {
-        store::delete(&key)?;
-        bail!(
-            "the code of the sign-in started for '{integration}' expired; run `fob login {integration} --start` again"
-        );
-    }
-    let oidc = oidc_client(&config.sso_region);
-    let polled = poll_device(&oidc, &pending).await;
-    // Approved, refused or expired, the device code is spent.
-    store::delete(&key)?;
-    keep_token(integration, config, pending.registration, &polled?).await
+    let slot = Slot::new(integration, &key);
+    let pending = slot
+        .started(|r: &Registration| {
+            (r.start_url != config.start_url || r.region != config.sso_region)
+                .then_some("for another portal")
+        })
+        .await?;
+    let polled = poll_device(&oidc_client(&config.sso_region), &pending).await;
+    slot.finish(pending, polled, async |token, pending| {
+        let take = || slot.take(pending);
+        keep_token(integration, config, &pending.source, &token, take).await
+    })
+    .await
 }
 
 /// Stores the session a sign-in produced, under the renewal's lock, so a
 /// renewal of the previous session that is under way cannot store the old
-/// session over it.
+/// session over it. `first` runs under the lock too, and can refuse.
 async fn keep_token(
     integration: &str,
     config: &AwsSsoConfig,
-    registration: Registration,
+    registration: &Registration,
     token: &CreateTokenOutput,
+    first: impl FnOnce() -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
     let now = Timestamp::now();
@@ -357,10 +323,11 @@ async fn keep_token(
             .to_string(),
         expires_at: after_secs(now, token.expires_in().into()),
         refresh_token: token.refresh_token().map(str::to_string),
-        client_id: registration.client_id,
-        client_secret: registration.client_secret,
+        client_id: registration.client_id.clone(),
+        client_secret: registration.client_secret.clone(),
         client_expires_at: registration.expires_at,
     };
+    first()?;
     crate::cache::replacing_sign_in(integration, || store::set(&token_key(integration), &stored))?;
     crate::providers::ended::clear(integration);
     Ok(())
@@ -522,7 +489,7 @@ async fn start_device(
     integration: &str,
     config: &AwsSsoConfig,
     oidc: &aws_sdk_ssooidc::Client,
-) -> anyhow::Result<(PendingDevice, SignInPrompt)> {
+) -> anyhow::Result<(Attempt<Registration>, SignInPrompt)> {
     let registration = registration(integration, config, oidc, Flow::DeviceCode).await?;
     let device = oidc
         .start_device_authorization()
@@ -542,46 +509,48 @@ async fn start_device(
         url,
         user_code: device.user_code().map(str::to_string),
     };
-    let pending = PendingDevice {
-        device_code: device
+    let pending = Attempt::new(
+        registration,
+        device
             .device_code()
             .context("no device code returned")?
             .to_string(),
-        interval_secs: device.interval().max(1) as u64,
-        expires_at: after_secs(Timestamp::now(), device.expires_in().into()),
-        registration,
-    };
+        device.interval().max(1) as u64,
+        device.expires_in().into(),
+    );
     Ok((pending, prompt))
 }
 
 /// Polls until the person approves the device sign-in, or its code expires.
 async fn poll_device(
     oidc: &aws_sdk_ssooidc::Client,
-    pending: &PendingDevice,
-) -> anyhow::Result<CreateTokenOutput> {
-    let mut interval = Duration::from_secs(pending.interval_secs);
-    loop {
-        tokio::time::sleep(interval).await;
+    pending: &Attempt<Registration>,
+) -> std::result::Result<CreateTokenOutput, PollError> {
+    device::poll(pending, async || {
         let result = oidc
             .create_token()
-            .client_id(&pending.registration.client_id)
-            .client_secret(&pending.registration.client_secret)
+            .client_id(&pending.source.client_id)
+            .client_secret(&pending.source.client_secret)
             .grant_type("urn:ietf:params:oauth:grant-type:device_code")
             .device_code(&pending.device_code)
             .send()
             .await;
-        match result {
-            Ok(token) => return Ok(token),
-            Err(e) => match e.as_service_error() {
-                Some(CreateTokenError::AuthorizationPendingException(_)) => {}
-                Some(CreateTokenError::SlowDownException(_)) => interval += Duration::from_secs(5),
-                _ => bail!("waiting for sign-in approval: {}", describe(&e)),
-            },
+        let e = match result {
+            Ok(token) => return Poll::Approved(token),
+            Err(e) => e,
+        };
+        let failure = super::call_failed(
+            &e,
+            format!("waiting for sign-in approval: {}", describe(&e)),
+        );
+        match e.as_service_error() {
+            Some(CreateTokenError::AuthorizationPendingException(_)) => Poll::Pending,
+            Some(CreateTokenError::SlowDownException(_)) => Poll::SlowDown(None),
+            _ if is_refusal(&e) => Poll::Refused(failure),
+            _ => Poll::Failed(failure),
         }
-        if Timestamp::now() > pending.expires_at {
-            bail!("sign-in was not approved before the code expired");
-        }
-    }
+    })
+    .await
 }
 
 /// Ends the portal session at Identity Center, as `aws sso logout` does, so
@@ -825,6 +794,31 @@ enum RefreshError {
     Transient(anyhow::Error),
 }
 
+/// Whether `CreateToken` refused the code or refresh token for good.
+fn is_refusal(e: &SdkError<CreateTokenError, HttpResponse>) -> bool {
+    // Connecting to the allowed network fixes this; the session at Identity
+    // Center is intact.
+    if network_controls_denied(e) {
+        return false;
+    }
+    match e.as_service_error() {
+        Some(
+            CreateTokenError::InvalidGrantException(_)
+            | CreateTokenError::ExpiredTokenException(_)
+            | CreateTokenError::InvalidClientException(_)
+            | CreateTokenError::UnauthorizedClientException(_)
+            | CreateTokenError::AccessDeniedException(_),
+        ) => true,
+        // `InvalidRequestException` without a reason is final too: the same
+        // refresh token and client get the same answer however often they
+        // are sent, as Identity Center answers a session that ended hours
+        // ago. With a KMS reason the key is at fault, which its
+        // administrator can fix, so the session is kept.
+        Some(CreateTokenError::InvalidRequestException(_)) => error_reason(e).is_none(),
+        _ => false,
+    }
+}
+
 async fn refresh(token: &SsoToken) -> std::result::Result<SsoToken, RefreshError> {
     let refreshed = oidc_client(&token.region)
         .create_token()
@@ -835,27 +829,7 @@ async fn refresh(token: &SsoToken) -> std::result::Result<SsoToken, RefreshError
         .send()
         .await
         .map_err(|e| {
-            if network_controls_denied(&e) {
-                // Connecting to the allowed network fixes this; the session
-                // at Identity Center is intact.
-                return RefreshError::Transient(super::call_failed(&e, describe(&e)));
-            }
-            // `InvalidRequestException` without a reason is final too: the
-            // same refresh token and client get the same answer however often
-            // they are sent, as Identity Center answers a session that ended
-            // hours ago. With a KMS reason the key is at fault, which its
-            // administrator can fix, so the session is kept.
-            let refused = match e.as_service_error() {
-                Some(
-                    CreateTokenError::InvalidGrantException(_)
-                    | CreateTokenError::ExpiredTokenException(_)
-                    | CreateTokenError::InvalidClientException(_)
-                    | CreateTokenError::UnauthorizedClientException(_)
-                    | CreateTokenError::AccessDeniedException(_),
-                ) => true,
-                Some(CreateTokenError::InvalidRequestException(_)) => error_reason(&e).is_none(),
-                _ => false,
-            };
+            let refused = is_refusal(&e);
             let client_refused = matches!(
                 e.as_service_error(),
                 Some(
@@ -1038,33 +1012,47 @@ async fn list_roles(
     portal: &aws_sdk_sso::Client,
     token: &str,
 ) -> std::result::Result<Vec<(String, String, Vec<String>)>, PortalError> {
-    let accounts: Vec<_> = portal
+    // The SDK takes a token that repeats for the end of the list, which
+    // would pass a part of it off as all; `Pages` fails instead.
+    let mut pages = portal
         .list_accounts()
         .access_token(token)
         // The most a page holds: fewer calls against an API that throttles.
         .max_results(MAX_PAGE)
         .into_paginator()
-        .items()
-        .send()
-        .try_collect()
-        .await
-        .map_err(|e| portal_error("listing accounts", e))?;
+        .stop_on_duplicate_token(false)
+        .send();
+    let mut read = Pages::new("listing accounts");
+    let mut accounts = Vec::new();
+    while let Some(page) = pages.next().await {
+        let page = page.map_err(|e| portal_error("listing accounts", e))?;
+        read.follow(page.next_token).map_err(PortalError::Other)?;
+        accounts.extend(page.account_list.unwrap_or_default());
+    }
+    let mut seen = std::collections::HashSet::new();
+    accounts.retain(|a| seen.insert(a.account_id.clone()));
 
     let per_account = futures_util::stream::iter(accounts.iter().map(|account| async move {
         let account_id = account.account_id().ok_or_else(|| {
             PortalError::Other(anyhow!("the portal listed an account without its ID"))
         })?;
-        let roles = portal
+        let mut pages = portal
             .list_account_roles()
             .access_token(token)
             .account_id(account_id)
             .max_results(MAX_PAGE)
             .into_paginator()
-            .items()
-            .send()
-            .try_collect()
-            .await
-            .map_err(|e| portal_error("listing roles", e))?;
+            .stop_on_duplicate_token(false)
+            .send();
+        let mut read = Pages::new(format!("listing the roles of account {account_id}"));
+        let mut roles = Vec::new();
+        while let Some(page) = pages.next().await {
+            let page = page.map_err(|e| portal_error("listing roles", e))?;
+            read.follow(page.next_token).map_err(PortalError::Other)?;
+            roles.extend(page.role_list.unwrap_or_default());
+        }
+        let mut seen = std::collections::HashSet::new();
+        roles.retain(|r| seen.insert(r.role_name.clone()));
         Ok::<_, PortalError>((
             account_id.to_string(),
             account.account_name().unwrap_or(account_id).to_string(),
