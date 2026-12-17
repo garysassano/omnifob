@@ -19,6 +19,7 @@ mod import_export;
 mod logging;
 mod login;
 mod login_ui;
+mod picker;
 mod rename;
 mod renew;
 mod shell;
@@ -26,6 +27,7 @@ mod skill;
 mod status;
 mod sync;
 mod templates;
+mod ui;
 
 use std::io::IsTerminal;
 use std::process::ExitCode;
@@ -129,8 +131,8 @@ pub fn main() -> ExitCode {
             code
         }
         Err(e) => {
-            if e.downcast_ref::<login_ui::Cancelled>().is_some() && interactive() {
-                return ExitCode::from(130);
+            if was_cancelled(&e) {
+                return ExitCode::from(CANCELLED);
             }
             report(&e);
             if is_exec {
@@ -142,6 +144,14 @@ pub fn main() -> ExitCode {
             }
         }
     }
+}
+
+/// The exit code after the person left a screen, as after `Ctrl+C`.
+const CANCELLED: u8 = 130;
+
+/// Whether the person left a screen, which has said so already.
+fn was_cancelled(e: &anyhow::Error) -> bool {
+    e.is::<ui::Cancelled>() && interactive()
 }
 
 /// Prints a failure for the person, and under an agent (or with
@@ -752,6 +762,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             // As `env` does: 125 when fob fails, so it is not mistaken for the
             // command's own status.
             return Ok(result.unwrap_or_else(|e| {
+                if was_cancelled(&e) {
+                    return ExitCode::from(CANCELLED);
+                }
                 report(&e);
                 ExitCode::from(exec::FOB_FAILED)
             }));

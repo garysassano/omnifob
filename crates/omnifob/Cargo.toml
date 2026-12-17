@@ -19,7 +19,7 @@ base64.workspace = true
 clap = { version = "4.6.10", features = ["derive"] }
 clap_complete = { version = "4.6.12", features = ["unstable-dynamic"] }
 crossterm = "0.29.0"
-dialoguer = { version = "0.12.0", default-features = false, features = ["fuzzy-select", "password"] }
+dialoguer = { version = "0.12.0", default-features = false, features = ["password"] }
 futures-util.workspace = true
 jiff.workspace = true
 omnifob-core = { version = "0.27.0", path = "../omnifob-core" }
