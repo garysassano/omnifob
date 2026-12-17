@@ -4,17 +4,18 @@
 //! aligned Link, Code, and Browser rows and inline copy/open/switch actions.
 //! While waiting, single letters act: `o` opens in the selected browser, `b`
 //! switches between configured `[browsers]` and the system default, `c` copies
-//! the link and `x` the code (with inline `✓ Copied` feedback), `v` expands a
-//! shortened URL and `d` switches to cross-device sign-in. Screens with an
-//! input box take `Ctrl+O`, `Ctrl+B` and `Ctrl+Y` (copy the link, as `Ctrl+C`
-//! cancels) instead, since plain letters type into the box; waiting screens
-//! take those too.
+//! the link and `x` the code (with inline `✓ Copied` feedback), `v` shows and
+//! hides a shortened URL in full, and `d` switches between signing in on this machine and from
+//! another device, in place. Screens with an input box take `Ctrl+O`, `Ctrl+B`,
+//! `Ctrl+Y` (copy the link, as `Ctrl+C` cancels) and `Ctrl+D` instead, since
+//! plain letters type into the box; waiting screens take those too.
 //! `Ctrl+C`/`Esc` (and `q` while waiting) cancel.
 //!
 //! When running under a coding agent, in a script/pipe, or with `NO_COLOR`,
 //! output stays plain text with no ANSI escapes, OSC 8 hyperlinks, or raw-mode
 //! prompts.
 
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::io::{IsTerminal, Write};
 use std::sync::Arc;
@@ -80,26 +81,103 @@ pub(crate) struct UrlPrompt {
     pub(crate) code: Option<String>,
     /// `true` when `url` already embeds `code` (e.g. AWS SSO `verification_uri_complete`).
     pub(crate) code_in_url: bool,
-    /// `true` when pressing `d` can switch from loopback to cross-device sign-in.
-    pub(crate) can_switch_device: bool,
+    /// The other way to sign in that `d` switches to, if there is one.
+    pub(crate) switch: Option<SwitchTo>,
     /// Plain-text title line used for non-interactive / agent stderr output.
     pub(crate) plain_title: String,
     /// Extra plain-text lines used for non-interactive / agent stderr output.
     pub(crate) plain_notes: Vec<String>,
 }
 
+/// The way to sign in that `d` switches to, from the other one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SwitchTo {
+    /// Approving on any device, with a code.
+    OtherDevice,
+    /// Approving in a browser on this machine.
+    ThisMachine,
+}
+
+impl SwitchTo {
+    fn hint(self) -> &'static str {
+        match self {
+            Self::OtherDevice => "other device",
+            Self::ThisMachine => "this machine",
+        }
+    }
+}
+
+/// What the screens of one sign-in share, so that switching to the other way
+/// to sign in redraws the screen in place and keeps the selected browser.
+#[derive(Default)]
+pub(crate) struct Screen {
+    /// Widths of the lines above the cursor that belong to the screen shown
+    /// last. Widths rather than rows, since a resized terminal wraps anew.
+    lines: RefCell<Vec<usize>>,
+    /// The next screen replaces the one shown last.
+    replace: Cell<bool>,
+    /// Index of the selected browser in [`browser::targets`].
+    browser: Cell<usize>,
+}
+
+impl Screen {
+    /// Prints the lines above the card, in place of the previous screen after
+    /// a switch.
+    fn print_intro(&self, prompt: &UrlPrompt) {
+        let p = Palette::detect();
+        let mut intro = render_header(&prompt.header);
+        intro.push_str(&format!("  {}\n", prompt.title));
+        for note in &prompt.notes {
+            intro.push_str(&format!("  {}{note}{}\n", p.muted(), p.reset()));
+        }
+        intro.push('\n');
+
+        let shown = self
+            .lines
+            .replace(intro.lines().map(measure_text_width).collect());
+        let erase = if self.replace.take() {
+            format!("\x1b[{}A\r\x1b[J", rows_of(&shown, terminal_cols()))
+        } else {
+            String::new()
+        };
+        let mut err = std::io::stderr();
+        let _ = write!(err, "{erase}{intro}");
+        let _ = err.flush();
+    }
+
+    /// Has the next screen replace this one, which put `lines` more lines
+    /// under its intro.
+    fn switch(&self, lines: impl IntoIterator<Item = usize>) {
+        self.lines.borrow_mut().extend(lines);
+        self.replace.set(true);
+    }
+}
+
+/// Rows that lines of these widths take on a terminal of `cols` columns.
+fn rows_of(widths: &[usize], cols: usize) -> usize {
+    widths.iter().map(|w| w.div_ceil(cols).max(1)).sum()
+}
+
 /// Result of [`run_waiting`].
 pub(crate) enum WaitOutcome<T> {
     Completed(anyhow::Result<T>),
-    SwitchToDevice,
+    /// `d` was pressed: sign in the other way ([`UrlPrompt::switch`]).
+    Switch,
     Cancelled,
 }
 
-/// Result of [`prompt_input`].
-pub(crate) enum InputOutcome {
-    Submitted(String),
-    Cancelled,
+/// Marker error of [`prompt_input`] when `Ctrl+D` asks to sign in the other
+/// way ([`InputOptions::switch`]).
+#[derive(Debug)]
+pub(crate) struct Switched;
+
+impl std::fmt::Display for Switched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("switched to the other way to sign in")
+    }
 }
+
+impl std::error::Error for Switched {}
 
 /// Palette abstraction supporting truecolor terminals, 16-color terminals, and `NO_COLOR`.
 #[derive(Clone, Copy)]
@@ -416,7 +494,12 @@ fn render_card_lines(p: Palette, state: &CardState<'_>, cols: usize) -> Vec<Stri
     let full_url = if state.input {
         String::new()
     } else {
-        format!("  {}", button(p, "v", "Full URL"))
+        let label = if state.url_expanded {
+            "Hide URL"
+        } else {
+            "Full URL"
+        };
+        format!("  {}", button(p, "v", label))
     };
     let open_label = if state.code.is_some() && !state.code_in_url {
         "Open & copy code"
@@ -461,7 +544,7 @@ fn render_card_lines(p: Palette, state: &CardState<'_>, cols: usize) -> Vec<Stri
     } else {
         copy_link
     };
-    let expand_part = if was_shortened && !state.url_expanded {
+    let expand_part = if was_shortened {
         full_url
     } else {
         String::new()
@@ -681,22 +764,6 @@ where
     result
 }
 
-/// Prints a subtle progress/info note (e.g. switched flow).
-pub(crate) fn print_note(message: &str) {
-    if interactive() {
-        let p = Palette::detect();
-        eprintln!(
-            "{}↻{} {}{message}{}\n",
-            p.accent(),
-            p.reset(),
-            p.muted(),
-            p.reset()
-        );
-    } else {
-        eprintln!("fob: {message}");
-    }
-}
-
 /// Prints the non-waiting layout for `fob login --start`.
 pub(crate) fn print_start_screen(
     config: &Config,
@@ -810,8 +877,16 @@ impl Drop for WaitingTermGuard {
 
 /// Action initiated by the user from the keyboard while waiting for sign-in.
 enum UiAction {
-    SwitchToDevice,
+    Switch,
     Cancelled,
+}
+
+/// How the waiting screen was left.
+struct WaitingEnd {
+    /// Index of the selected browser.
+    browser: usize,
+    /// Widths of the lines between the intro and the cursor.
+    lines: Vec<usize>,
 }
 
 /// Runs a waiting browser/device sign-in (`login_fut`) paired with the
@@ -820,6 +895,7 @@ pub(crate) async fn run_waiting<T, F, Fut>(
     config: &Config,
     name: &str,
     mode: OpenMode,
+    screen: &Screen,
     start_login: F,
 ) -> WaitOutcome<T>
 where
@@ -841,26 +917,27 @@ where
     });
     let mut login_fut = Box::pin(start_login(show));
 
-    // Wait for the provider to produce the URL/code, or fail early.
-    let prompt = tokio::select! {
-        res = &mut login_fut => return WaitOutcome::Completed(res),
-        received = prompt_rx => match received {
-            Ok(prompt) => prompt,
-            Err(_) => return WaitOutcome::Completed(login_fut.await),
-        },
+    // Wait for the provider to produce the URL/code, or fail early. After a
+    // switch the previous screen stays until then.
+    let started = async {
+        tokio::select! {
+            res = &mut login_fut => Err(res),
+            received = prompt_rx => Ok(received),
+        }
+    };
+    let started = if screen.replace.get() {
+        with_spinner("Switching...", started).await
+    } else {
+        started.await
+    };
+    let prompt = match started {
+        Ok(Ok(prompt)) => prompt,
+        Ok(Err(_)) => return WaitOutcome::Completed(login_fut.await),
+        Err(res) => return WaitOutcome::Completed(res),
     };
 
-    let p = Palette::detect();
     let targets = browser::targets(config, name);
-
-    // Print the static header + intro above the live card.
-    eprint!("{}", render_header(&prompt.header));
-    eprintln!("  {}", prompt.title);
-    for note in &prompt.notes {
-        eprintln!("  {}{note}{}", p.muted(), p.reset());
-    }
-    eprintln!();
-    let _ = std::io::stderr().flush();
+    screen.print_intro(&prompt);
 
     // Start the blocking raw-mode live card + spinner + key listener.
     let stop = Arc::new(AtomicBool::new(false));
@@ -869,6 +946,7 @@ where
     let config_ui = config.clone();
     let targets_ui = targets;
     let prompt_ui = prompt.clone();
+    let selected = screen.browser.get();
 
     let ui_handle = tokio::task::spawn_blocking(move || {
         run_waiting_loop(
@@ -876,9 +954,10 @@ where
             &targets_ui,
             &prompt_ui,
             mode,
+            selected,
             &stop_ui,
             action_tx,
-        );
+        )
     });
 
     let outcome = tokio::select! {
@@ -891,31 +970,38 @@ where
             // closes immediately.
             drop(login_fut);
             match action {
-                Ok(UiAction::SwitchToDevice) => WaitOutcome::SwitchToDevice,
+                Ok(UiAction::Switch) => WaitOutcome::Switch,
                 Ok(UiAction::Cancelled) | Err(_) => WaitOutcome::Cancelled,
             }
         }
     };
 
-    let _ = ui_handle.await;
+    if let Ok(Some(end)) = ui_handle.await
+        && matches!(outcome, WaitOutcome::Switch)
+    {
+        screen.browser.set(end.browser);
+        screen.switch(end.lines);
+    }
     outcome
 }
 
+/// Draws the card and handles keys until `stop` or an action that ends the
+/// screen. `None` when the terminal cannot be set up.
 fn run_waiting_loop(
     config: &Config,
     targets: &[browser::Target],
     prompt: &UrlPrompt,
     mode: OpenMode,
+    mut selected: usize,
     stop: &AtomicBool,
     action_tx: oneshot::Sender<UiAction>,
-) {
+) -> Option<WaitingEnd> {
     const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     const FOOTER_ROWS: usize = 4; // blank + spinner + blank + hints
 
     let p = Palette::detect();
     let has_separate_code = prompt.code.is_some() && !prompt.code_in_url;
     let can_switch_browser = mode.can_open() && targets.len() > 1;
-    let mut selected: usize = 0;
     let mut url_expanded = false;
     let mut link_copied_until: Option<Instant> = None;
     let mut code_copied_until: Option<Instant> = None;
@@ -940,15 +1026,24 @@ fn run_waiting_loop(
     let card_rows = initial_card.len();
     let total_rows = card_rows + FOOTER_ROWS;
 
-    let Ok(mut _guard) = WaitingTermGuard::enter(total_rows, FOOTER_ROWS) else {
-        return;
+    // The full URL and a blank line go above the card while shown.
+    let url_lines = [2 + measure_text_width(&prompt.url), 0];
+    let end = |browser: usize, url_expanded: bool| {
+        // The card and the blank line the guard leaves under it.
+        let mut lines = vec![0; card_rows + 1];
+        if url_expanded {
+            lines.extend(url_lines);
+        }
+        Some(WaitingEnd { browser, lines })
     };
+
+    let _guard = WaitingTermGuard::enter(total_rows, FOOTER_ROWS).ok()?;
 
     let mut frame: usize = 0;
 
     loop {
         if stop.load(Ordering::Relaxed) {
-            return;
+            return end(selected, url_expanded);
         }
         let now = Instant::now();
         if toast_until.is_some_and(|until| now >= until) {
@@ -980,8 +1075,8 @@ fn run_waiting_loop(
         );
 
         let mut hints = Vec::new();
-        if prompt.can_switch_device {
-            hints.push(key_hint(p, "d", "other device"));
+        if let Some(switch) = prompt.switch {
+            hints.push(key_hint(p, "d", switch.hint()));
         }
         hints.push(key_hint(p, "Ctrl+C / q", "cancel"));
         let hints_line = fit(&format!("  {}", hints.join("   ")), cols);
@@ -1028,14 +1123,14 @@ fn run_waiting_loop(
             match (code, modifiers) {
                 (KeyCode::Char('c' | 'C'), m) if m.contains(KeyModifiers::CONTROL) => {
                     let _ = action_tx.send(UiAction::Cancelled);
-                    return;
+                    return end(selected, url_expanded);
                 }
                 (
                     KeyCode::Esc | KeyCode::Char('q' | 'Q'),
                     KeyModifiers::NONE | KeyModifiers::SHIFT,
                 ) => {
                     let _ = action_tx.send(UiAction::Cancelled);
-                    return;
+                    return end(selected, url_expanded);
                 }
                 // `o` and `b` also take `Ctrl`, as on screens with an input box.
                 (KeyCode::Char('b' | 'B'), m)
@@ -1118,35 +1213,35 @@ fn run_waiting_loop(
                         }
                     }
                 }
-                (KeyCode::Char('v' | 'V'), KeyModifiers::NONE | KeyModifiers::SHIFT)
-                    if !url_expanded =>
-                {
-                    // Clear the live block, print the full URL cleanly in scrollback
-                    // so the user can inspect/select it, then re-allocate the live block below.
+                (KeyCode::Char('v' | 'V'), KeyModifiers::NONE | KeyModifiers::SHIFT) => {
+                    // Clear from the top of the live block, or of the full URL
+                    // above it, then make room for the block again.
+                    let mut up = total_rows;
+                    if url_expanded {
+                        up += rows_of(&url_lines, terminal_cols());
+                    }
+                    let mut redraw = format!("\x1b[{up}A\r\x1b[J");
+                    url_expanded = !url_expanded;
+                    if url_expanded {
+                        redraw.push_str(&format!(
+                            "  {}{}{}{}\r\n\r\n",
+                            p.link(),
+                            p.underline(),
+                            prompt.url,
+                            p.reset(),
+                        ));
+                    }
+                    redraw.push_str(&"\r\n".repeat(total_rows));
                     let mut err = std::io::stderr();
-                    let _ = write!(err, "\x1b[{total_rows}A");
-                    for _ in 0..total_rows {
-                        let _ = write!(err, "\r\x1b[2K\n");
-                    }
-                    let _ = write!(
-                        err,
-                        "\x1b[{total_rows}A\r  {}{}{}{}\r\n\r\n",
-                        p.link(),
-                        p.underline(),
-                        prompt.url,
-                        p.reset(),
-                    );
-                    for _ in 0..total_rows {
-                        let _ = write!(err, "\r\n");
-                    }
+                    let _ = write!(err, "{redraw}");
                     let _ = err.flush();
-                    url_expanded = true;
                 }
-                (KeyCode::Char('d' | 'D'), KeyModifiers::NONE | KeyModifiers::SHIFT)
-                    if prompt.can_switch_device =>
+                // `Ctrl+D` as on screens with an input box.
+                (KeyCode::Char('d' | 'D'), m)
+                    if !m.contains(KeyModifiers::ALT) && prompt.switch.is_some() =>
                 {
-                    let _ = action_tx.send(UiAction::SwitchToDevice);
-                    return;
+                    let _ = action_tx.send(UiAction::Switch);
+                    return end(selected, url_expanded);
                 }
                 _ => {}
             }
@@ -1159,20 +1254,18 @@ fn run_waiting_loop(
 /// screen. The interactive compact card itself is drawn inside [`prompt_input`] so
 /// `Ctrl+B` (switch browser), `Ctrl+Y` (copy link), and `Ctrl+O` (open) update
 /// the card in place right above the input line.
-pub(crate) fn show_paste_screen(config: &Config, name: &str, prompt: &UrlPrompt, mode: OpenMode) {
-    if !interactive() {
+pub(crate) fn show_paste_screen(
+    config: &Config,
+    name: &str,
+    prompt: &UrlPrompt,
+    mode: OpenMode,
+    screen: &Screen,
+) {
+    if interactive() {
+        screen.print_intro(prompt);
+    } else {
         print_plain_prompt(config, name, prompt, mode);
-        return;
     }
-
-    let p = Palette::detect();
-    eprint!("{}", render_header(&prompt.header));
-    eprintln!("  {}", prompt.title);
-    for note in &prompt.notes {
-        eprintln!("  {}{note}{}", p.muted(), p.reset());
-    }
-    eprintln!();
-    let _ = std::io::stderr().flush();
 }
 
 /// Options for [`prompt_input`].
@@ -1183,6 +1276,9 @@ pub(crate) struct InputOptions<'a> {
     pub(crate) show_card: bool,
     pub(crate) open_mode: OpenMode,
     pub(crate) empty_reads_clipboard: bool,
+    /// The other way to sign in that `Ctrl+D` switches to, with the screen
+    /// [`show_paste_screen`] printed. Without it, `Ctrl+D` cancels.
+    pub(crate) switch: Option<(SwitchTo, &'a Screen)>,
 }
 
 /// RAII guard for inline raw-mode input with bracketed paste enabled.
@@ -1208,12 +1304,13 @@ impl Drop for InputTermGuard {
 /// Styled inline text/secret prompt with an optional live compact card above it
 /// supporting `Ctrl+O` (open in selected browser), `Ctrl+B` (switch browser in
 /// place), `Ctrl+Y` (copy link with inline `✓ Copied`), bracketed paste, and
-/// masked dots.
+/// masked dots. Fails with [`Cancelled`] or [`Switched`] when the person
+/// leaves it.
 pub(crate) fn prompt_input(
     config: &Config,
     name: &str,
     opts: &InputOptions<'_>,
-) -> anyhow::Result<InputOutcome> {
+) -> anyhow::Result<String> {
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
         bail!("no terminal to prompt for input");
     }
@@ -1221,7 +1318,7 @@ pub(crate) fn prompt_input(
     let p = Palette::detect();
     let targets = browser::targets(config, name);
     let can_switch_browser = opts.url.is_some() && opts.open_mode.can_open() && targets.len() > 1;
-    let mut selected: usize = 0;
+    let mut selected = opts.switch.map_or(0, |(_, screen)| screen.browser.get());
     let mut link_copied = false;
 
     let mut shortcut_parts = Vec::new();
@@ -1236,6 +1333,9 @@ pub(crate) fn prompt_input(
             shortcut_parts.push(key_hint(p, "Ctrl+B", "browser"));
         }
         shortcut_parts.push(key_hint(p, "Ctrl+Y", "copy link"));
+    }
+    if let Some((switch, _)) = opts.switch {
+        shortcut_parts.push(key_hint(p, "Ctrl+D", switch.hint()));
     }
     shortcut_parts.push(key_hint(p, "Ctrl+C", "cancel"));
     let shortcuts = shortcut_parts.join("   ");
@@ -1273,7 +1373,7 @@ pub(crate) fn prompt_input(
     }
     stderr.flush()?;
 
-    let _guard = InputTermGuard::enter()?;
+    let guard = InputTermGuard::enter()?;
     let mut buf: Vec<char> = Vec::new();
 
     // On the very first draw the cursor is below the allocated block (total_rows
@@ -1371,18 +1471,30 @@ pub(crate) fn prompt_input(
                 kind: KeyEventKind::Press,
                 ..
             }) => match (code, modifiers) {
+                (KeyCode::Char('d' | 'D'), m)
+                    if m.contains(KeyModifiers::CONTROL)
+                        && let Some((_, screen)) = opts.switch =>
+                {
+                    finish_lines();
+                    screen.browser.set(selected);
+                    // The cursor is on the row under the input.
+                    screen.switch(vec![0; header_rows + 1]);
+                    return Err(Switched.into());
+                }
                 (KeyCode::Char('c' | 'C' | 'd' | 'D'), m) if m.contains(KeyModifiers::CONTROL) => {
                     finish_lines();
-                    return Ok(InputOutcome::Cancelled);
+                    drop(guard);
+                    return Err(cancelled());
                 }
                 (KeyCode::Esc, KeyModifiers::NONE) => {
                     finish_lines();
-                    return Ok(InputOutcome::Cancelled);
+                    drop(guard);
+                    return Err(cancelled());
                 }
                 (KeyCode::Enter, _) => {
                     finish_lines();
                     let value: String = buf.into_iter().collect();
-                    return Ok(InputOutcome::Submitted(value.trim().to_string()));
+                    return Ok(value.trim().to_string());
                 }
                 (KeyCode::Char('b' | 'B'), m)
                     if m.contains(KeyModifiers::CONTROL) && can_switch_browser =>
@@ -1602,6 +1714,12 @@ mod tests {
         };
         let card = render_card_lines(p, &state, 80).join("\n");
         assert!(card.contains("[Ctrl+Y] Copy link"), "{card}");
+    }
+
+    #[test]
+    fn rows_count_wrapped_lines() {
+        assert_eq!(rows_of(&[], 80), 0);
+        assert_eq!(rows_of(&[0, 80, 81, 200], 80), 1 + 1 + 2 + 3);
     }
 
     #[test]

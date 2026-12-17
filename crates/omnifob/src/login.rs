@@ -11,7 +11,7 @@ use omnifob_core::providers::{self, aws, azure, cloudflare, gcp, github, token};
 use omnifob_core::{Error, Integration, paths};
 
 use crate::login_ui::{
-    self, InputOptions, InputOutcome, OpenMode, ScreenHeader, UrlPrompt, WaitOutcome,
+    self, InputOptions, OpenMode, Screen, ScreenHeader, SwitchTo, UrlPrompt, WaitOutcome,
 };
 use crate::{App, agent, clipboard, interactive};
 
@@ -113,6 +113,10 @@ impl App {
             );
         }
         let mode = OpenMode::resolve(no_browser);
+        let screen = Screen::default();
+        // Whether a browser on this machine can finish a sign-in here.
+        let local_browser = !omnifob_core::oauth::browser_is_elsewhere();
+        let this_machine = local_browser.then_some(SwitchTo::ThisMachine);
         let mut detail: Option<String> = None;
         let mut plain_detail: Option<String> = None;
         match integration {
@@ -144,7 +148,7 @@ impl App {
                 };
                 loop {
                     let is_device = matches!(flow, aws::sso::Flow::DeviceCode);
-                    let outcome = login_ui::run_waiting(&self.config, name, mode, |show| {
+                    let outcome = login_ui::run_waiting(&self.config, name, mode, &screen, |show| {
                         aws::sso::login(name, config, flow, move |prompt| {
                             let code_in_url = prompt
                                 .user_code
@@ -187,7 +191,11 @@ impl App {
                                 url: prompt.url.clone(),
                                 code: prompt.user_code.clone(),
                                 code_in_url,
-                                can_switch_device: !is_device,
+                                switch: if is_device {
+                                    this_machine
+                                } else {
+                                    Some(SwitchTo::OtherDevice)
+                                },
                                 plain_title,
                                 plain_notes,
                             });
@@ -199,11 +207,12 @@ impl App {
                             res?;
                             break;
                         }
-                        WaitOutcome::SwitchToDevice => {
-                            login_ui::print_note(
-                                "Switched to cross-device sign-in (works on any device)",
-                            );
-                            flow = aws::sso::Flow::DeviceCode;
+                        WaitOutcome::Switch => {
+                            flow = if is_device {
+                                aws::sso::Flow::Browser
+                            } else {
+                                aws::sso::Flow::DeviceCode
+                            };
                         }
                         WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
                     }
@@ -216,7 +225,7 @@ impl App {
                 if !force && self.keeps_sign_in(name, integration).await {
                     return Ok(());
                 }
-                let mut browser_here = !device_code && !omnifob_core::oauth::browser_is_elsewhere();
+                let mut browser_here = !device_code && local_browser;
                 let identity = loop {
                     if !browser_here && !interactive() {
                         bail!(
@@ -224,7 +233,7 @@ impl App {
                         );
                     }
                     if browser_here {
-                        let outcome = login_ui::run_waiting(&self.config, name, mode, |show| {
+                        let outcome = login_ui::run_waiting(&self.config, name, mode, &screen, |show| {
                             aws::login::login(
                                 name,
                                 config,
@@ -239,7 +248,7 @@ impl App {
                                         url: url.to_string(),
                                         code: None,
                                         code_in_url: false,
-                                        can_switch_device: true,
+                                        switch: Some(SwitchTo::OtherDevice),
                                         plain_title: format!(
                                             "fob: pick the console session for '{name}' in your browser"
                                         ),
@@ -254,17 +263,12 @@ impl App {
                         .await;
                         match outcome {
                             WaitOutcome::Completed(res) => break res?,
-                            WaitOutcome::SwitchToDevice => {
-                                login_ui::print_note(
-                                    "Switched to cross-device sign-in (works on any device)",
-                                );
-                                browser_here = false;
-                            }
+                            WaitOutcome::Switch => browser_here = !browser_here,
                             WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
                         }
                     } else {
                         let paste_url = std::cell::RefCell::new(String::new());
-                        let identity = aws::login::login(
+                        let outcome = aws::login::login(
                             name,
                             config,
                             false,
@@ -281,17 +285,17 @@ impl App {
                                     url: url.to_string(),
                                     code: None,
                                     code_in_url: false,
-                                    can_switch_device: false,
+                                    switch: this_machine,
                                     plain_title: format!(
                                         "fob: open this on any device, pick the console session for '{name}', and copy the code AWS shows"
                                     ),
                                     plain_notes: Vec::new(),
                                 };
-                                login_ui::show_paste_screen(&self.config, name, &prompt, mode);
+                                login_ui::show_paste_screen(&self.config, name, &prompt, mode, &screen);
                             },
                             || {
                                 let url = paste_url.borrow();
-                                match login_ui::prompt_input(
+                                login_ui::prompt_input(
                                     &self.config,
                                     name,
                                     &InputOptions {
@@ -301,15 +305,16 @@ impl App {
                                         show_card: true,
                                         open_mode: mode,
                                         empty_reads_clipboard: false,
+                                        switch: this_machine.map(|to| (to, &screen)),
                                     },
-                                )? {
-                                    InputOutcome::Submitted(code) => Ok(code),
-                                    InputOutcome::Cancelled => Err(login_ui::cancelled()),
-                                }
+                                )
                             },
                         )
-                        .await?;
-                        break identity;
+                        .await;
+                        match outcome {
+                            Err(e) if e.is::<login_ui::Switched>() => browser_here = true,
+                            res => break res?,
+                        }
                     }
                 };
                 detail = Some(format!("{identity} (renews up to 12h)"));
@@ -324,7 +329,7 @@ impl App {
                 if !force && self.keeps_sign_in(name, integration).await {
                     return Ok(());
                 }
-                let mut browser_here = !device_code && !omnifob_core::oauth::browser_is_elsewhere();
+                let mut browser_here = !device_code && local_browser;
                 let can_cross_device = config.client_id.is_none();
                 let email = loop {
                     if !browser_here && !interactive() {
@@ -333,7 +338,7 @@ impl App {
                         );
                     }
                     if browser_here {
-                        let outcome = login_ui::run_waiting(&self.config, name, mode, |show| {
+                        let outcome = login_ui::run_waiting(&self.config, name, mode, &screen, |show| {
                             gcp::login(
                                 name,
                                 config,
@@ -356,7 +361,7 @@ impl App {
                                         url: url.to_string(),
                                         code: None,
                                         code_in_url: false,
-                                        can_switch_device: can_cross_device,
+                                        switch: can_cross_device.then_some(SwitchTo::OtherDevice),
                                         plain_title: format!(
                                             "fob: approve the sign-in for '{name}' in your browser"
                                         ),
@@ -371,17 +376,12 @@ impl App {
                         .await;
                         match outcome {
                             WaitOutcome::Completed(res) => break res?,
-                            WaitOutcome::SwitchToDevice => {
-                                login_ui::print_note(
-                                    "Switched to cross-device sign-in (works on any device)",
-                                );
-                                browser_here = false;
-                            }
+                            WaitOutcome::Switch => browser_here = !browser_here,
                             WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
                         }
                     } else {
                         let paste_url = std::cell::RefCell::new(String::new());
-                        let email = gcp::login(
+                        let outcome = gcp::login(
                             name,
                             config,
                             false,
@@ -394,17 +394,17 @@ impl App {
                                     url: url.to_string(),
                                     code: None,
                                     code_in_url: false,
-                                    can_switch_device: false,
+                                    switch: this_machine,
                                     plain_title: format!(
                                         "fob: open this on any device, approve the sign-in for '{name}', and copy the code Google shows"
                                     ),
                                     plain_notes: Vec::new(),
                                 };
-                                login_ui::show_paste_screen(&self.config, name, &prompt, mode);
+                                login_ui::show_paste_screen(&self.config, name, &prompt, mode, &screen);
                             },
                             || {
                                 let url = paste_url.borrow();
-                                match login_ui::prompt_input(
+                                login_ui::prompt_input(
                                     &self.config,
                                     name,
                                     &InputOptions {
@@ -414,15 +414,16 @@ impl App {
                                         show_card: true,
                                         open_mode: mode,
                                         empty_reads_clipboard: false,
+                                        switch: this_machine.map(|to| (to, &screen)),
                                     },
-                                )? {
-                                    InputOutcome::Submitted(code) => Ok(code),
-                                    InputOutcome::Cancelled => Err(login_ui::cancelled()),
-                                }
+                                )
                             },
                         )
-                        .await?;
-                        break email;
+                        .await;
+                        match outcome {
+                            Err(e) if e.is::<login_ui::Switched>() => browser_here = true,
+                            res => break res?,
+                        }
                     }
                 };
                 detail = Some(email.clone());
@@ -435,10 +436,10 @@ impl App {
                 if !force && self.keeps_sign_in(name, integration).await {
                     return Ok(());
                 }
-                let mut browser_here = !device_code && !omnifob_core::oauth::browser_is_elsewhere();
+                let mut browser_here = !device_code && local_browser;
                 let username = loop {
                     let is_device = !browser_here;
-                    let outcome = login_ui::run_waiting(&self.config, name, mode, |show| {
+                    let outcome = login_ui::run_waiting(&self.config, name, mode, &screen, |show| {
                         azure::login(name, config, browser_here, move |prompt| {
                             let (title, notes, plain_title, plain_notes) = if is_device {
                                 (
@@ -477,7 +478,11 @@ impl App {
                                 url: prompt.url.to_string(),
                                 code: prompt.user_code.map(str::to_string),
                                 code_in_url: false,
-                                can_switch_device: !is_device,
+                                switch: if is_device {
+                                    this_machine
+                                } else {
+                                    Some(SwitchTo::OtherDevice)
+                                },
                                 plain_title,
                                 plain_notes,
                             });
@@ -486,12 +491,7 @@ impl App {
                     .await;
                     match outcome {
                         WaitOutcome::Completed(res) => break res?,
-                        WaitOutcome::SwitchToDevice => {
-                            login_ui::print_note(
-                                "Switched to cross-device sign-in (works on any device)",
-                            );
-                            browser_here = false;
-                        }
+                        WaitOutcome::Switch => browser_here = !browser_here,
                         WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
                     }
                 };
@@ -505,7 +505,7 @@ impl App {
                 if !force && self.keeps_sign_in(name, integration).await {
                     return Ok(());
                 }
-                let outcome = login_ui::run_waiting(&self.config, name, mode, |show| {
+                let outcome = login_ui::run_waiting(&self.config, name, mode, &screen, |show| {
                     cloudflare::oauth::login(name, config, move |url| {
                         show(UrlPrompt {
                             header: header(name, "Cloudflare · OAuth", None),
@@ -517,7 +517,7 @@ impl App {
                             url: url.to_string(),
                             code: None,
                             code_in_url: false,
-                            can_switch_device: false,
+                            switch: None,
                             plain_title: format!(
                                 "fob: approve the sign-in for '{name}' in your browser"
                             ),
@@ -530,7 +530,7 @@ impl App {
                 .await;
                 let session = match outcome {
                     WaitOutcome::Completed(res) => res?,
-                    WaitOutcome::SwitchToDevice => unreachable!("Cloudflare has no device flow"),
+                    WaitOutcome::Switch => unreachable!("Cloudflare has no device flow"),
                     WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
                 };
                 if let Some(ends) = session {
@@ -563,12 +563,12 @@ impl App {
                         url: url.clone(),
                         code: None,
                         code_in_url: false,
-                        can_switch_device: false,
+                        switch: None,
                         plain_title: cloudflare_bootstrap_help(config.minting()).to_string(),
                         plain_notes: Vec::new(),
                     };
-                    login_ui::show_paste_screen(&self.config, name, &prompt, mode);
-                    let typed = match login_ui::prompt_input(
+                    login_ui::show_paste_screen(&self.config, name, &prompt, mode, &screen);
+                    let typed = login_ui::prompt_input(
                         &self.config,
                         name,
                         &InputOptions {
@@ -578,11 +578,9 @@ impl App {
                             show_card: true,
                             open_mode: mode,
                             empty_reads_clipboard: true,
+                            switch: None,
                         },
-                    )? {
-                        InputOutcome::Submitted(val) => val,
-                        InputOutcome::Cancelled => return Err(login_ui::cancelled()),
-                    };
+                    )?;
                     if typed.trim().is_empty() {
                         clipboard::read_token()?
                     } else {
@@ -622,7 +620,7 @@ impl App {
                         "{}",
                         login_ui::render_header(&header(name, "AWS IAM user", None))
                     );
-                    let id = match login_ui::prompt_input(
+                    let id = login_ui::prompt_input(
                         &self.config,
                         name,
                         &InputOptions {
@@ -632,12 +630,10 @@ impl App {
                             show_card: false,
                             open_mode: OpenMode::NoBrowser,
                             empty_reads_clipboard: false,
+                            switch: None,
                         },
-                    )? {
-                        InputOutcome::Submitted(val) => val,
-                        InputOutcome::Cancelled => return Err(login_ui::cancelled()),
-                    };
-                    let secret = match login_ui::prompt_input(
+                    )?;
+                    let secret = login_ui::prompt_input(
                         &self.config,
                         name,
                         &InputOptions {
@@ -647,11 +643,9 @@ impl App {
                             show_card: false,
                             open_mode: OpenMode::NoBrowser,
                             empty_reads_clipboard: false,
+                            switch: None,
                         },
-                    )? {
-                        InputOutcome::Submitted(val) => val,
-                        InputOutcome::Cancelled => return Err(login_ui::cancelled()),
-                    };
+                    )?;
                     (id, secret)
                 };
                 let arn = aws::iam::login(name, config, &key_id, &secret).await?;
@@ -679,7 +673,7 @@ impl App {
                 let mut saved_client_id = new_client_id;
                 let username = config.username.clone();
                 let step = two_step_app.then_some("Step 2 of 2");
-                let outcome = login_ui::run_waiting(&self.config, name, mode, |show| {
+                let outcome = login_ui::run_waiting(&self.config, name, mode, &screen, |show| {
                     github::device_login(name, &config, move |start| {
                         // Persist the newly entered client_id only once GitHub
                         // accepted it for the device flow.
@@ -697,7 +691,7 @@ impl App {
                             url: start.url.clone(),
                             code: Some(start.user_code.clone()),
                             code_in_url: false,
-                            can_switch_device: false,
+                            switch: None,
                             plain_title: format!(
                                 "fob: approve the sign-in to '{name}' on GitHub, as {username}"
                             ),
@@ -708,7 +702,7 @@ impl App {
                 .await;
                 let account = match outcome {
                     WaitOutcome::Completed(res) => res?,
-                    WaitOutcome::SwitchToDevice => unreachable!("GitHub uses device flow"),
+                    WaitOutcome::Switch => unreachable!("GitHub only has the device flow"),
                     WaitOutcome::Cancelled => return Err(login_ui::cancelled()),
                 };
                 let desc = account.describe();
@@ -756,12 +750,12 @@ impl App {
                         url: url.clone(),
                         code: None,
                         code_in_url: false,
-                        can_switch_device: false,
+                        switch: None,
                         plain_title: plain,
                         plain_notes: Vec::new(),
                     };
-                    login_ui::show_paste_screen(&self.config, name, &prompt, mode);
-                    let typed = match login_ui::prompt_input(
+                    login_ui::show_paste_screen(&self.config, name, &prompt, mode, &screen);
+                    let typed = login_ui::prompt_input(
                         &self.config,
                         name,
                         &InputOptions {
@@ -771,11 +765,9 @@ impl App {
                             show_card: true,
                             open_mode: mode,
                             empty_reads_clipboard: true,
+                            switch: None,
                         },
-                    )? {
-                        InputOutcome::Submitted(val) => val,
-                        InputOutcome::Cancelled => return Err(login_ui::cancelled()),
-                    };
+                    )?;
                     if typed.trim().is_empty() {
                         clipboard::read_token()?
                     } else {
@@ -822,7 +814,7 @@ impl App {
                     eprint!("{}", login_ui::render_header(&header(name, "token", None)));
                     for secret in &names {
                         let label = format!("{secret}:");
-                        let value = match login_ui::prompt_input(
+                        let value = login_ui::prompt_input(
                             &self.config,
                             name,
                             &InputOptions {
@@ -832,11 +824,9 @@ impl App {
                                 show_card: false,
                                 open_mode: OpenMode::NoBrowser,
                                 empty_reads_clipboard: false,
+                                switch: None,
                             },
-                        )? {
-                            InputOutcome::Submitted(val) => val,
-                            InputOutcome::Cancelled => return Err(login_ui::cancelled()),
-                        };
+                        )?;
                         values.insert(secret.clone(), value);
                     }
                 }
@@ -872,7 +862,7 @@ impl App {
             url: url.clone(),
             code: None,
             code_in_url: false,
-            can_switch_device: false,
+            switch: None,
             plain_title: format!(
                 "fob: register an OAuth app for '{name}' on GitHub, as {username} (once per account)"
             ),
@@ -882,7 +872,7 @@ impl App {
                 "• click Register application, then copy the Client ID".to_string(),
             ],
         };
-        login_ui::show_paste_screen(&self.config, name, &prompt, mode);
+        login_ui::show_paste_screen(&self.config, name, &prompt, mode, &Screen::default());
 
         // Over SSH the clipboard fob reads is the remote machine's, not the
         // one the Client ID was copied on; it is pasted into the prompt.
@@ -890,7 +880,7 @@ impl App {
         let mut first = true;
         let client_id = loop {
             let show_card = std::mem::replace(&mut first, false);
-            let typed = match login_ui::prompt_input(
+            let typed = login_ui::prompt_input(
                 &self.config,
                 name,
                 &InputOptions {
@@ -900,11 +890,9 @@ impl App {
                     show_card,
                     open_mode: mode,
                     empty_reads_clipboard: clipboard_here,
+                    switch: None,
                 },
-            )? {
-                InputOutcome::Submitted(val) => val,
-                InputOutcome::Cancelled => return Err(login_ui::cancelled()),
-            };
+            )?;
             let id = if clipboard_here && typed.is_empty() {
                 match clipboard::read() {
                     Ok(id) if is_oauth_client_id(&id) => {
@@ -1018,7 +1006,7 @@ impl App {
             url: url.clone(),
             code: Some(code.clone()),
             code_in_url,
-            can_switch_device: false,
+            switch: None,
             plain_title: format!("fob: approve the sign-in for '{name}' on any device"),
             plain_notes: Vec::new(),
         };
