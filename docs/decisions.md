@@ -926,3 +926,18 @@ Every command that got credentials near their end started a renewal in the backg
 - `saved: true` was considered and left out: `integrations` lists only what was saved, and two statements of one fact can disagree.
 - Leaving a sign-in (Esc) no longer brings up the next one. What was found is saved, and the command ends as cancelled.
 - **Warnings** are what the person may have to act on although the command went on, and all of them go through one path, so they read alike and are in every `--json` output, whatever `OMNIFOB_LOG` shows. Progress, notes on what was done and prompts stay plain lines on stderr.
+
+## 2026-12-17: Cloudflare's consent is explained step by step, and optional scopes stay optional
+
+Cloudflare asks for accounts and for permissions on separate pages, and leaves the one switch minting needs off even when the client requires it. One line of advice mentioned both, and whoever missed a step found out from missing profiles. `fob login` now lists the steps, and the errors and warnings that follow from a missed one name the command that mends it (`--force`, as a plain `fob login` keeps a sign-in that works).
+
+A stored sign-in was replaced when it lacked any scope the templates could use, so declining an optional one meant a new consent page on every `fob login`. Only the base scopes and those of required permissions count now.
+
+## 2026-12-17: A Cloudflare sign-in is finished from another device by pasting the redirect address
+
+Cloudflare gives third-party clients no device flow and shows no code to copy, so a browser elsewhere ends on a localhost address it cannot open. That address holds the answer. `fob login` now takes it in a masked prompt, chosen like the other providers' cross-device sign-ins.
+
+- **One attempt, two ways to answer it.** The listener and the prompt take turns on the same link, so pressing `d` after approving loses nothing, and only one of them can redeem the code.
+- **The prompt accepts this sign-in's redirect and nothing else**: the registered address, its `state`, one code. Another paste is refused without a request, and can be corrected until the ten minutes are over. No message repeats what was pasted or what the provider wrote in it.
+- **Only in a terminal.** An agent could pass the address on, but a chat is no place for it. Without a terminal fob still waits on its port, for local browsers and forwarded ports.
+- **Rejected:** Wrangler's client ID, for its device flow (it is Cloudflare's own, with the scopes Wrangler needs), and a relay page of our own, which would see every code.

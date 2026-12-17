@@ -170,6 +170,50 @@ impl App {
         Ok(name.to_string())
     }
 
+    /// Asks for the address a browser on another device ended on, until it is
+    /// this sign-in's answer or the time is up. Nothing pasted is shown.
+    fn paste_redirect(
+        &self,
+        name: &str,
+        attempt: &cloudflare::oauth::Attempt,
+        mode: OpenMode,
+        screen: &Screen,
+        switch: Option<SwitchTo>,
+    ) -> anyhow::Result<String> {
+        let url = attempt.url();
+        let prompt = cloudflare_consent_screen(name, &url, Some(switch), true);
+        login_ui::show_paste_screen(&self.config, name, &prompt, mode, screen);
+        let mut label = "Paste the whole address the browser ended on:".to_string();
+        let mut first = true;
+        loop {
+            let typed = login_ui::prompt_input(
+                &self.config,
+                name,
+                &InputOptions {
+                    label: &label,
+                    mask: true,
+                    url: first.then_some(url.as_str()),
+                    show_card: first,
+                    open_mode: mode,
+                    empty_reads_clipboard: false,
+                    switch: switch.filter(|_| first).map(|to| (to, screen)),
+                    deadline: Some(attempt.deadline),
+                },
+            )?;
+            match attempt.pasted(&typed) {
+                Ok(code) => return Ok(code),
+                Err(omnifob_core::oauth::PasteError::Unusable(why)) => {
+                    label = format!(
+                        "{why} Paste the one starting with {}?",
+                        cloudflare::oauth::REDIRECT_URI
+                    );
+                    first = false;
+                }
+                Err(refused) => return Err(refused.into()),
+            }
+        }
+    }
+
     pub(crate) async fn login(
         &self,
         name: &str,
@@ -188,9 +232,10 @@ impl App {
                     | Integration::Gcp(_)
                     | Integration::Azure(_)
             )
+            && !matches!(integration, Integration::Cloudflare(c) if c.uses_oauth())
         {
             bail!(
-                "--device-code only applies to AWS IAM Identity Center, AWS console sign-in, Google and Azure integrations"
+                "--device-code only applies to AWS IAM Identity Center, AWS console sign-in, Google, Azure and Cloudflare browser sign-ins"
             );
         }
         let mode = OpenMode::resolve(no_browser);
@@ -391,6 +436,7 @@ impl App {
                                         open_mode: mode,
                                         empty_reads_clipboard: false,
                                         switch: this_machine.map(|to| (to, &screen)),
+                                        deadline: None,
                                     },
                                 )
                             },
@@ -502,6 +548,7 @@ impl App {
                                         open_mode: mode,
                                         empty_reads_clipboard: false,
                                         switch: this_machine.map(|to| (to, &screen)),
+                                        deadline: None,
                                     },
                                 )
                             },
@@ -594,36 +641,39 @@ impl App {
                 if !force && self.keeps_sign_in(name, integration).await {
                     return Ok(());
                 }
-                let outcome = login_ui::run_waiting(&self.config, name, mode, &screen, |show| {
-                    cloudflare::oauth::login(name, config, move |url| {
-                        show(UrlPrompt {
-                            header: header(name, "Cloudflare · OAuth", None),
-                            title: "Approve the sign-in in your browser on this machine:"
-                                .to_string(),
-                            notes: vec![
-                                "Pick the accounts, and turn on Account API Tokens Write under Sensitive scopes.".to_string(),
-                            ],
-                            url: url.to_string(),
-                            code: None,
-                            code_in_url: false,
-                            switch: None,
-                            plain_title: format!(
-                                "fob: approve the sign-in for '{name}' in your browser"
-                            ),
-                            plain_notes: vec![
-                                "Pick the accounts, and turn on Account API Tokens Write under Sensitive scopes.".to_string(),
-                            ],
-                        });
-                    })
-                })
-                .await;
-                let session = match outcome {
-                    WaitOutcome::Completed(res) => res?,
-                    WaitOutcome::Switch => unreachable!("Cloudflare has no device flow"),
-                    WaitOutcome::Cancelled => {
-                        return Err(ui::cancelled(login_ui::SIGN_IN_CANCELLED));
+                if device_code && !interactive() {
+                    bail!(
+                        "no terminal to paste the address into; run `fob login {name} --device-code` in one"
+                    );
+                }
+                // Without a terminal nothing can be pasted, but a forwarded
+                // port may still bring the browser's answer here.
+                let mut browser_here = !device_code && (local_browser || !interactive());
+                let attempt = cloudflare::oauth::Attempt::new(name, config)?;
+                let code = loop {
+                    if browser_here {
+                        let outcome =
+                            login_ui::run_waiting(&self.config, name, mode, &screen, |show| {
+                                attempt.callback(move |url| {
+                                    show(cloudflare_consent_screen(name, url, None, local_browser));
+                                })
+                            })
+                            .await;
+                        match outcome {
+                            WaitOutcome::Completed(res) => break res?,
+                            WaitOutcome::Switch => browser_here = false,
+                            WaitOutcome::Cancelled => {
+                                return Err(ui::cancelled(login_ui::SIGN_IN_CANCELLED));
+                            }
+                        }
+                    } else {
+                        match self.paste_redirect(name, &attempt, mode, &screen, this_machine) {
+                            Err(e) if e.is::<login_ui::Switched>() => browser_here = true,
+                            code => break code?,
+                        }
                     }
                 };
+                let session = attempt.finish(config, &code).await?;
                 if let Some(ends) = session {
                     let until = ends.strftime("%Y-%m-%d %H:%M UTC");
                     detail = Some(format!("session lasts until {until}"));
@@ -670,6 +720,7 @@ impl App {
                             open_mode: mode,
                             empty_reads_clipboard: true,
                             switch: None,
+                            deadline: None,
                         },
                     )?;
                     if typed.trim().is_empty() {
@@ -722,6 +773,7 @@ impl App {
                             open_mode: OpenMode::NoBrowser,
                             empty_reads_clipboard: false,
                             switch: None,
+                            deadline: None,
                         },
                     )?;
                     let secret = login_ui::prompt_input(
@@ -735,6 +787,7 @@ impl App {
                             open_mode: OpenMode::NoBrowser,
                             empty_reads_clipboard: false,
                             switch: None,
+                            deadline: None,
                         },
                     )?;
                     (id, secret)
@@ -859,6 +912,7 @@ impl App {
                             open_mode: mode,
                             empty_reads_clipboard: true,
                             switch: None,
+                            deadline: None,
                         },
                     )?;
                     if typed.trim().is_empty() {
@@ -918,6 +972,7 @@ impl App {
                                 open_mode: OpenMode::NoBrowser,
                                 empty_reads_clipboard: false,
                                 switch: None,
+                                deadline: None,
                             },
                         )?;
                         values.insert(secret.clone(), value);
@@ -984,6 +1039,7 @@ impl App {
                     open_mode: mode,
                     empty_reads_clipboard: clipboard_here,
                     switch: None,
+                    deadline: None,
                 },
             )?;
             let id = if clipboard_here && typed.is_empty() {
@@ -1217,8 +1273,12 @@ impl App {
         let accounts = self.cloudflare_accounts(name);
         // Signing out also ends the access omnifob handed out.
         match providers::revoke_all(name, &integration, &accounts).await {
-            Ok(0) | Err(Error::NeedsLogin { .. }) => {}
+            Ok(0) => {}
             Ok(n) => eprintln!("fob: deleted {n} token(s) omnifob had minted"),
+            Err(Error::NeedsLogin { .. }) => tracing::warn!(
+                run = format!("fob login {name}"),
+                "the sign-in of '{name}' has ended, so tokens it minted were not deleted; they stay valid until they expire, or until `fob login {name}` and `fob revoke --all`"
+            ),
             Err(e) => tracing::warn!("could not delete minted tokens: {e:#}"),
         }
         if let Integration::AwsSso(config) = &integration {
@@ -1278,6 +1338,64 @@ fn forget_pending_login(name: &str, integration: &Integration) -> anyhow::Result
     }
 }
 
+/// The screen of a Cloudflare sign-in, with what to do on the consent pages
+/// one step per line. With `paste`, it is answered on another device, and
+/// that is the way to switch back to this one.
+fn cloudflare_consent_screen(
+    name: &str,
+    url: &str,
+    paste: Option<Option<SwitchTo>>,
+    local_browser: bool,
+) -> UrlPrompt {
+    let mut steps = vec![
+        "1. Select every account fob should reach, then Review permissions.".to_string(),
+        "2. Under Additional access > Sensitive scopes, turn on Account API Tokens Write, even if it is marked as required.".to_string(),
+        "3. Check the accounts (Edit changes them), then Authorize.".to_string(),
+    ];
+    let mut plain_notes = steps.clone();
+    let (title, switch) = match paste {
+        Some(switch) => {
+            steps.push("4. The browser may then say it cannot reach localhost. Copy the whole address from its address bar and paste it here, and nowhere else: it completes this sign-in.".to_string());
+            (
+                "Open this link on any device and approve the sign-in:",
+                switch,
+            )
+        }
+        None => {
+            steps.push(
+                "Signing in from another device? Press d, also after approving there.".to_string(),
+            );
+            (
+                "Approve the sign-in in your browser on this machine:",
+                Some(SwitchTo::OtherDevice),
+            )
+        }
+    };
+    if !local_browser {
+        plain_notes.push(format!(
+            "The browser must reach port 8977 of this machine as its own localhost; without that, run `fob login {name}` in a terminal here and paste the address it ends on."
+        ));
+    }
+    UrlPrompt {
+        header: header(
+            name,
+            match paste {
+                Some(_) => "Cloudflare · OAuth · cross-device",
+                None => "Cloudflare · OAuth",
+            },
+            None,
+        ),
+        title: title.to_string(),
+        notes: steps,
+        url: url.to_string(),
+        code: None,
+        code_in_url: false,
+        switch,
+        plain_title: format!("fob: approve the sign-in for '{name}' in your browser"),
+        plain_notes,
+    }
+}
+
 /// Why `--start` and `--wait` do not apply to integration `name`, and how
 /// it signs in instead.
 fn two_step_only(name: &str, integration: &Integration) -> String {
@@ -1297,8 +1415,8 @@ fn two_step_only(name: &str, integration: &Integration) -> String {
         Integration::Command(_) => {
             format!("`fob login {name}` runs the integration's configured command")
         }
-        Integration::AwsLogin(_) | Integration::Gcp(_) => format!(
-            "`fob login {name}` signs in to '{name}' through a browser on this machine, or with --device-code through a code pasted back here"
+        Integration::AwsLogin(_) | Integration::Gcp(_) | Integration::Cloudflare(_) => format!(
+            "`fob login {name}` signs in to '{name}' through a browser on this machine, or with --device-code through what the browser shows there, pasted back here"
         ),
         _ => format!("`fob login {name}` signs in to '{name}' through a browser on this machine"),
     };

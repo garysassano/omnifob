@@ -98,6 +98,18 @@ impl Loopback {
     /// [`wait_for_code`]. Dropping the future (a cancelled sign-in, a
     /// caller's timeout) stops the wait within a poll and frees the port.
     pub async fn code(self, path: &str, state: &str, provider: &str) -> anyhow::Result<String> {
+        self.code_within(CALLBACK_TIMEOUT, path, state, provider)
+            .await
+    }
+
+    /// [`Self::code`] with another time limit.
+    pub async fn code_within(
+        self,
+        timeout: Duration,
+        path: &str,
+        state: &str,
+        provider: &str,
+    ) -> anyhow::Result<String> {
         let (path, state, provider) = (path.to_string(), state.to_string(), provider.to_string());
         let cancel = Cancel(Arc::new(AtomicBool::new(false)));
         let cancelled = cancel.0.clone();
@@ -106,7 +118,7 @@ impl Loopback {
                 &self.listener,
                 &path,
                 &state,
-                CALLBACK_TIMEOUT,
+                timeout,
                 &provider,
                 &cancelled,
             )
@@ -572,6 +584,83 @@ fn parse_callback(query: &str, state: &str, provider: &str) -> Option<anyhow::Re
     )
 }
 
+/// Why a pasted address did not give a code.
+#[derive(Debug, thiserror::Error)]
+pub enum PasteError {
+    /// Not this sign-in's answer, which may still be pasted.
+    #[error("{0}")]
+    Unusable(&'static str),
+    /// The provider's answer is no.
+    #[error("{0}")]
+    Refused(String),
+}
+
+/// The most a pasted address may hold; one with every scope a provider
+/// repeats in it is far shorter.
+const MAX_PASTE: usize = 16 * 1024;
+
+/// The code in the address a browser on another device was sent to, pasted
+/// whole: `redirect_uri` with this sign-in's `state` and one code. The
+/// address is only read, never opened. Neither it nor what the provider put
+/// in it is repeated in an error, as it holds the code.
+pub fn code_in_redirect(
+    pasted: &str,
+    redirect_uri: &str,
+    state: &str,
+    provider: &str,
+) -> Result<String, PasteError> {
+    let unusable = |why| Err(PasteError::Unusable(why));
+    let pasted = pasted.trim();
+    if pasted.is_empty() {
+        return unusable("Nothing was pasted.");
+    }
+    let query = pasted
+        .strip_prefix(redirect_uri)
+        .and_then(|rest| rest.strip_prefix('?'))
+        .filter(|query| query.len() <= MAX_PASTE && !query.contains(['#', ' ']));
+    let Some(query) = query else {
+        return unusable("That is not the whole address the browser ended on.");
+    };
+    let Ok(url) = reqwest::Url::parse(&format!("{redirect_uri}?{query}")) else {
+        return unusable("That is not the whole address the browser ended on.");
+    };
+    let values = |name: &str| -> Vec<String> {
+        url.query_pairs()
+            .filter(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+            .collect()
+    };
+    if values("state") != [state] {
+        return unusable("That address belongs to another sign-in.");
+    }
+    match (&values("code")[..], &values("error")[..]) {
+        ([code], []) if !code.trim().is_empty() => Ok(code.clone()),
+        ([], [error]) if error == "access_denied" => Err(PasteError::Refused(format!(
+            "the sign-in was declined at {provider}"
+        ))),
+        // The names RFC 6749 gives, in section 4.1.2.1.
+        ([], [error])
+            if matches!(
+                error.as_str(),
+                "invalid_request"
+                    | "unauthorized_client"
+                    | "unsupported_response_type"
+                    | "invalid_scope"
+                    | "server_error"
+                    | "temporarily_unavailable"
+            ) =>
+        {
+            Err(PasteError::Refused(format!(
+                "{provider} refused the sign-in: {error}"
+            )))
+        }
+        ([], [_]) => Err(PasteError::Refused(format!(
+            "{provider} refused the sign-in"
+        ))),
+        _ => unusable("That address holds no sign-in code."),
+    }
+}
+
 /// Percent-encodes everything but RFC 3986's unreserved characters.
 pub(crate) fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -624,6 +713,69 @@ mod tests {
             decode_jwt_payload::<Needs>(&token).is_err(),
             "missing claim"
         );
+    }
+
+    #[test]
+    fn a_pasted_redirect_gives_its_code_only_when_it_is_exactly_this_one() {
+        const HERE: &str = "http://localhost:8977/callback";
+        let read = |pasted: &str| code_in_redirect(pasted, HERE, "s-1", "Acme");
+        for (pasted, code) in [
+            (format!("{HERE}?code=c-1&state=s-1"), "c-1"),
+            (
+                format!("  {HERE}?state=s-1&code=c%2F1%2B2&scope=a.read+b.write%20c\n"),
+                "c/1+2",
+            ),
+            (
+                format!("{HERE}?code=c-1&state=s-1&scope={}", "x.read+".repeat(900)),
+                "c-1",
+            ),
+        ] {
+            assert_eq!(read(&pasted).unwrap(), code);
+        }
+        for pasted in [
+            String::new(),
+            "secret-9".into(),
+            HERE.to_string(),
+            format!("{HERE}?"),
+            format!("{HERE}?code=secret-9"),
+            format!("{HERE}?code=secret-9&state=other"),
+            format!("{HERE}?code=secret-9&state=s-1&state=s-1"),
+            format!("{HERE}?code=secret-9&state=s-1&state=other"),
+            format!("{HERE}?code=secret-9&code=secret-8&state=s-1"),
+            format!("{HERE}?code=secret-9&error=access_denied&state=s-1"),
+            format!("{HERE}?code=&state=s-1"),
+            format!("{HERE}?code=%20&state=s-1"),
+            format!("{HERE}?state=s-1"),
+            format!("{HERE}?code=secret-9&state=s-1#x"),
+            format!("{HERE}/?code=secret-9&state=s-1"),
+            format!("{HERE}/../callback?code=secret-9&state=s-1"),
+            format!("{HERE}?code=secret-9&state=s-1 {HERE}?code=secret-8&state=s-1"),
+            "http://localhost:8976/callback?code=secret-9&state=s-1".into(),
+            "http://localhost/callback?code=secret-9&state=s-1".into(),
+            "http://127.0.0.1:8977/callback?code=secret-9&state=s-1".into(),
+            "https://localhost:8977/callback?code=secret-9&state=s-1".into(),
+            "http://localhost:8977@evil.example/callback?code=secret-9&state=s-1".into(),
+            "http://me:pw@localhost:8977/callback?code=secret-9&state=s-1".into(),
+            "http://localhost.evil.example:8977/callback?code=secret-9&state=s-1".into(),
+            format!("{HERE}?code=secret-9&state=s-1&x={}", "y".repeat(MAX_PASTE)),
+        ] {
+            let err = read(&pasted).unwrap_err();
+            assert!(matches!(err, PasteError::Unusable(_)), "{pasted}: {err}");
+            assert!(!format!("{err} {err:?}").contains("secret"), "{err}");
+        }
+        for (query, said) in [
+            (
+                "error=access_denied&error_description=secret-9",
+                "declined at Acme",
+            ),
+            ("error=invalid_scope", "invalid_scope"),
+            ("error=secret-9", "Acme refused the sign-in"),
+        ] {
+            let err = read(&format!("{HERE}?{query}&state=s-1")).unwrap_err();
+            assert!(matches!(err, PasteError::Refused(_)), "{err}");
+            let text = err.to_string();
+            assert!(text.contains(said) && !text.contains("secret"), "{text}");
+        }
     }
 
     #[test]
