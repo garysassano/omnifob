@@ -22,7 +22,7 @@ crossterm = "0.29.0"
 dialoguer = { version = "0.12.1", default-features = false, features = ["password"] }
 futures-util.workspace = true
 jiff.workspace = true
-omnifob-core = { version = "0.27.0", path = "../omnifob-core" }
+omnifob-core = { version = "0.28.0", path = "../omnifob-core" }
 open = "5.4.5"
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "signal", "sync", "time"] }
