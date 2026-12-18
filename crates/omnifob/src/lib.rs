@@ -758,16 +758,17 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     handed.push("env");
                 }
                 handed.extend(via.iter().copied());
-                app.audit(
-                    &profile,
-                    &handed.join(", "),
-                    creds.expires_at,
-                    creds.token_id.as_deref(),
-                );
+                let handed = handed.join(", ");
+                let audit = |event| {
+                    let token_id = creds.token_id.as_deref();
+                    app.audit(&profile, event, &handed, creds.expires_at, token_id);
+                };
+                audit(omnifob_core::audit::Event::Launch);
+                let failed = || audit(omnifob_core::audit::Event::LaunchFailed);
                 if via.is_empty() {
-                    return exec(&profile, &creds, &command);
+                    return exec(&profile, &creds, &command, failed);
                 }
-                exec::run_to_end(&profile, &creds, &command, provision).await
+                exec::run_to_end(&profile, &creds, &command, provision, failed).await
             }
             .await;
             // As `env` does: 125 when fob fails, so it is not mistaken for the

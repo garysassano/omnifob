@@ -268,8 +268,6 @@ impl App {
                         orgs: Vec::new(),
                     },
                 );
-                crate::record_use(&profile.id);
-                self.audit(&profile, "git-credential", expires_at, None);
                 // Tell downstream helpers not to persist fob's token (when git
                 // understands `ephemeral`), and bound any helper that still
                 // caches expiring tokens with `password_expiry_utc`.
@@ -282,6 +280,12 @@ impl App {
                 if let Some(at) = expires_at {
                     writeln!(out, "password_expiry_utc={}", at.as_second())?;
                 }
+                // Once git has the answer: a write that failed handed
+                // nothing out.
+                out.flush()?;
+                crate::record_use(&profile.id);
+                let event = omnifob_core::audit::Event::Handed;
+                self.audit(&profile, event, "git-credential", expires_at, None);
             }
             Reply::Refuse(why) => {
                 eprintln!("fob: {why}");

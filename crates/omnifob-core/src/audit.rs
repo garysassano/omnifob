@@ -1,16 +1,39 @@
-//! The local audit log: one JSON line per credential handed out, appended
-//! to `audit.jsonl` in the state directory when `[audit] enabled = true`.
-//! It records what was handed to whom and until when, never a secret.
+//! The local audit log: one JSON line per event in a credential's handout,
+//! appended to `audit.jsonl` in the state directory when `[audit] enabled =
+//! true`. It records what was handed to whom, how and until when, never a
+//! secret, a URL, a policy or the command's arguments.
 
 use std::io::Write;
 
 use jiff::Timestamp;
 use serde::Serialize;
 
-/// One handout.
+/// What an [`Entry`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Event {
+    /// Handed to whoever asked: printed, answered to git or Cargo, copied,
+    /// or opened in the browser. Written once that has happened.
+    Handed,
+    /// Put in the environment of a command that is about to start. On
+    /// Unix fob becomes the command, so a start that works leaves nothing
+    /// more.
+    Launch,
+    /// The command after a [`Launch`](Self::Launch) did not start: not
+    /// found, or not permitted.
+    LaunchFailed,
+    /// The token minted for one command was deleted after it ended.
+    Revoked,
+    /// The token minted for one command could not be deleted after it
+    /// ended; it stays tracked for `fob revoke`.
+    RevokeFailed,
+}
+
+/// One event.
 #[derive(Debug, Clone, Serialize)]
 pub struct Entry<'a> {
     pub timestamp: Timestamp,
+    pub event: Event,
     /// The fob command (`exec`, `creds`, `env`, `console`).
     pub command: &'a str,
     pub profile: &'a str,
@@ -66,6 +89,7 @@ mod tests {
         let _entered = context.enter();
         let entry = Entry {
             timestamp: Timestamp::from_second(0).unwrap(),
+            event: Event::Launch,
             command: "exec",
             profile: "a/b/c",
             integration: "a",
@@ -88,6 +112,7 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0]["agent"], "CLAUDECODE");
+        assert_eq!(lines[0]["event"], "launch");
         assert!(lines[0].get("token_id").is_none());
         assert!(lines[1].get("agent").is_none());
         assert_eq!(lines[1]["token_id"], "t1");
@@ -118,6 +143,7 @@ mod tests {
                     for _ in 0..50 {
                         record(&Entry {
                             timestamp: Timestamp::from_second(thread).unwrap(),
+                            event: Event::Handed,
                             command: "exec",
                             profile,
                             integration: "a",
@@ -155,6 +181,7 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
         let entry = Entry {
             timestamp: Timestamp::from_second(0).unwrap(),
+            event: Event::Launch,
             command: "exec",
             profile: "a/b/c",
             integration: "a",

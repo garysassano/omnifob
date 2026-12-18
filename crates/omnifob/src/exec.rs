@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 use jiff::Timestamp;
+use omnifob_core::audit::Event;
 use omnifob_core::credentials::AWS_CREDENTIAL_VARS;
 use omnifob_core::provision::{self, Provision};
 use omnifob_core::{Credentials, Integration, Profile, Target, providers};
@@ -25,6 +26,39 @@ fn could_not_start(program: &str, e: &std::io::Error) -> ExitCode {
         std::io::ErrorKind::NotFound => 127,
         _ => 126,
     })
+}
+
+/// What [`audit`] records.
+pub(crate) struct Audited<'a> {
+    pub(crate) command: &'a str,
+    pub(crate) profile: &'a Profile,
+    pub(crate) event: Event,
+    pub(crate) via: &'a str,
+    pub(crate) expires_at: Option<Timestamp>,
+    pub(crate) token_id: Option<&'a str>,
+}
+
+/// Appends a line to the audit log when `config` turns it on, with the
+/// fields every entry shares; one that cannot be written is reported and
+/// does not stop the command.
+pub(crate) fn audit(config: &omnifob_core::Config, audited: Audited<'_>) {
+    if !config.audit.enabled {
+        return;
+    }
+    let entry = omnifob_core::audit::Entry {
+        timestamp: Timestamp::now(),
+        event: audited.event,
+        command: audited.command,
+        profile: &audited.profile.id,
+        integration: &audited.profile.integration,
+        agent: crate::agent::marker(),
+        via: audited.via,
+        expires_at: audited.expires_at,
+        token_id: audited.token_id,
+    };
+    if let Err(e) = omnifob_core::audit::record(&entry) {
+        tracing::warn!("could not write the audit log: {e:#}");
+    }
 }
 
 pub(crate) fn expiry_note(creds: &Credentials) -> String {
@@ -162,7 +196,13 @@ impl App {
         let creds = self
             .unaudited_credentials(profile, use_cache, &terms)
             .await?;
-        self.audit(profile, via, creds.expires_at, creds.token_id.as_deref());
+        self.audit(
+            profile,
+            Event::Handed,
+            via,
+            creds.expires_at,
+            creds.token_id.as_deref(),
+        );
         Ok(creds)
     }
 
@@ -222,26 +262,22 @@ impl App {
     pub(crate) fn audit(
         &self,
         profile: &Profile,
+        event: Event,
         via: &str,
         expires_at: Option<Timestamp>,
         token_id: Option<&str>,
     ) {
-        if !self.config.audit.enabled {
-            return;
-        }
-        let entry = omnifob_core::audit::Entry {
-            timestamp: Timestamp::now(),
-            command: self.command,
-            profile: &profile.id,
-            integration: &profile.integration,
-            agent: crate::agent::marker(),
-            via,
-            expires_at,
-            token_id,
-        };
-        if let Err(e) = omnifob_core::audit::record(&entry) {
-            tracing::warn!("could not write the audit log: {e:#}");
-        }
+        audit(
+            &self.config,
+            Audited {
+                command: self.command,
+                profile,
+                event,
+                via,
+                expires_at,
+                token_id,
+            },
+        );
     }
 
     /// The endpoints and files `fob exec` adds for a profile: Azure's
@@ -315,7 +351,13 @@ impl App {
                     .with_login(|| providers::gcp::id_token(&profile.integration, config))
                     .await?;
                 record_use(&profile.id);
-                self.audit(profile, "gcp-executable", Some(expires_at), None);
+                self.audit(
+                    profile,
+                    Event::Handed,
+                    "gcp-executable",
+                    Some(expires_at),
+                    None,
+                );
                 provision::gcp_executable_response(&token, expires_at)
             }
             (CredsFormat::GcpExecutable, _) => {
@@ -340,7 +382,7 @@ impl App {
                             })
                             .await?;
                         record_use(&profile.id);
-                        self.audit(profile, "k8s-exec", Some(at), None);
+                        self.audit(profile, Event::Handed, "k8s-exec", Some(at), None);
                         (token, Some(at))
                     }
                     Target::Gcp { .. } | Target::GcpServiceAccount { .. } => {
@@ -398,21 +440,30 @@ impl App {
             .await
             .with_context(|| format!("getting credentials for {}", profile.id))?;
         record_use(&profile.id);
-        self.audit(
-            profile,
-            "env, for one command",
-            creds.expires_at,
-            Some(&token_id),
-        );
-        let status = run_to_end(profile, &creds, command, Provision::default()).await;
+        const VIA: &str = "env, for one command";
+        let audit = |event| self.audit(profile, event, VIA, creds.expires_at, Some(&token_id));
+        audit(Event::Launch);
+        let status = run_to_end(profile, &creds, command, Provision::default(), || {
+            audit(Event::LaunchFailed);
+        })
+        .await;
         match providers::revoke_token(&self.config, profile, &token_id).await {
-            Ok(true) => eprintln!("fob: revoked the token for {}", profile.id),
-            Ok(false) => eprintln!("fob: the token for {} was already gone", profile.id),
-            Err(e) => tracing::warn!(
-                "could not revoke the token {token_id} for {} ({e:#}); it stays tracked, and `fob revoke {}` tries again",
-                profile.id,
-                profile.id
-            ),
+            Ok(gone) => {
+                audit(Event::Revoked);
+                if gone {
+                    eprintln!("fob: revoked the token for {}", profile.id);
+                } else {
+                    eprintln!("fob: the token for {} was already gone", profile.id);
+                }
+            }
+            Err(e) => {
+                audit(Event::RevokeFailed);
+                tracing::warn!(
+                    "could not revoke the token {token_id} for {} ({e:#}); it stays tracked, and `fob revoke {}` tries again",
+                    profile.id,
+                    profile.id
+                );
+            }
         }
         status
     }
@@ -635,11 +686,14 @@ fn code_byte(code: i32) -> u8 {
 /// Runs a command to its end and returns its exit status. Ctrl-C reaches the
 /// command, not omnifob, so omnifob can clean up after it; `SIGINT`,
 /// `SIGHUP` and `SIGTERM` sent to omnifob alone are passed on to it.
+/// Runs `command` with `creds` and the endpoints of `provision` until it
+/// ends; `failed` is called when it does not start.
 pub(crate) async fn run_to_end(
     profile: &Profile,
     creds: &Credentials,
     command: &[String],
     provision: Provision,
+    failed: impl FnOnce(),
 ) -> anyhow::Result<ExitCode> {
     let (remove, set) = with_provision(command_env(profile, creds), &provision);
     let mut cmd = tokio::process::Command::new(&command[0]);
@@ -672,7 +726,10 @@ pub(crate) async fn run_to_end(
     );
     let mut child = match cmd.spawn() {
         Ok(child) => child,
-        Err(e) => return Ok(could_not_start(&command[0], &e)),
+        Err(e) => {
+            failed();
+            return Ok(could_not_start(&command[0], &e));
+        }
     };
     let status = loop {
         #[cfg(unix)]
@@ -760,10 +817,13 @@ fn with_provision(
     (remove, set)
 }
 
+/// Runs `command` with `creds` in fob's place; `failed` is called when it
+/// does not start.
 pub(crate) fn exec(
     profile: &Profile,
     creds: &Credentials,
     command: &[String],
+    failed: impl FnOnce(),
 ) -> anyhow::Result<ExitCode> {
     let (remove, set) = command_env(profile, creds);
     let mut cmd = std::process::Command::new(&command[0]);
@@ -772,19 +832,22 @@ pub(crate) fn exec(
         cmd.env_remove(name);
     }
     cmd.envs(set);
-    run_replacing(cmd, &command[0])
+    run_replacing(cmd, &command[0], failed)
 }
 
 /// Runs `cmd` in fob's place and returns its status: on Unix fob becomes
-/// the command; elsewhere fob waits for it. `program` names it in errors.
+/// the command; elsewhere fob waits for it. `program` names it in errors,
+/// and `failed` is called when it does not start.
 pub(crate) fn run_replacing(
     mut cmd: std::process::Command,
     program: &str,
+    failed: impl FnOnce(),
 ) -> anyhow::Result<ExitCode> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let err = cmd.exec();
+        failed();
         Ok(could_not_start(program, &err))
     }
     #[cfg(not(unix))]
@@ -799,7 +862,10 @@ pub(crate) fn run_replacing(
         );
         let status = match cmd.status() {
             Ok(status) => status,
-            Err(e) => return Ok(could_not_start(program, &e)),
+            Err(e) => {
+                failed();
+                return Ok(could_not_start(program, &e));
+            }
         };
         // Windows exit codes are 32-bit; nothing is left to clean up, so
         // pass the command's code on whole.
