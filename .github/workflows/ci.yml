@@ -65,7 +65,9 @@ jobs:
           OMNIFOB_TEST_SHELLS: ${{ runner.os == 'Linux' && 'fish pwsh' || runner.os == 'macOS' && 'pwsh' || '' }}
         run: mbx test --locked
 
-  # The library's documentation, and both crates as crates.io would get them.
+  # The library's documentation, and both crates as crates.io would get them,
+  # built from the packages as a user of crates.io would build them: the
+  # CLI against the packaged library, not the workspace's.
   docs:
     name: Docs and packaging
     if: >-
@@ -101,7 +103,7 @@ jobs:
           - name: Package
             env:
               CARGO_TARGET_DIR: ${{ runner.temp }}/package-target
-            run: cargo package --workspace --locked --no-verify
+            run: cargo package --workspace --locked
 
   msrv:
     name: MSRV (${{ matrix.os }})

@@ -121,6 +121,56 @@ jobs:
             tar -czf "$name.tar.gz" "$name"
           fi
           rm -r "$name"
+      # The archive as a user unpacks it: one folder named like the archive,
+      # holding both programs, the README and the license and nothing else,
+      # and programs that run and report the version in Cargo.toml. The
+      # cross-compiled Intel macOS build cannot run here, so its programs are
+      # checked for their architecture instead.
+      - name: Check the archive
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ inputs.version }}
+          CROSS: ${{ matrix.cross || false }}
+        run: |
+          set -euo pipefail
+          name="omnifob-${VERSION}-${TARGET}"
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [[ "$VERSION" != dev && "$VERSION" != "v$version" ]]; then
+            echo "::error::archive version $VERSION is not v$version from Cargo.toml"
+            exit 1
+          fi
+          ext=""
+          [[ "$TARGET" == *windows* ]] && ext=".exe"
+          mkdir unpacked
+          if [[ "$TARGET" == *windows* ]]; then
+            7z x -bd -ounpacked "dist/$name.zip" >/dev/null
+          else
+            tar -xzf "dist/$name.tar.gz" -C unpacked
+          fi
+          found=$(cd unpacked && find . -mindepth 1 | sed 's|^\./||' | sort)
+          expected=$(printf '%s\n' "$name" "$name/LICENSE" "$name/README.md" "$name/fob$ext" "$name/omnifob$ext" | sort)
+          if [[ "$found" != "$expected" ]]; then
+            echo "::error::$name's archive holds something else than expected:"
+            diff <(echo "$expected") <(echo "$found") || true
+            exit 1
+          fi
+          for bin in fob omnifob; do
+            program="unpacked/$name/$bin$ext"
+            if [[ "$CROSS" == true ]]; then
+              arch=$(lipo -archs "$program")
+              if [[ "$arch" != x86_64 ]]; then
+                echo "::error::$bin in $name is built for $arch"
+                exit 1
+              fi
+            else
+              reported=$("$program" --version)
+              if [[ "$reported" != "$bin $version" ]]; then
+                echo "::error::$bin in $name reports '$reported', not '$bin $version'"
+                exit 1
+              fi
+            fi
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.target }}

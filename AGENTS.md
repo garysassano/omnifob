@@ -49,7 +49,13 @@ Release notes live only in GitHub releases; there is no CHANGELOG.md. They are w
    git push origin vX.Y.Z
    ```
 
-5. The release workflow builds the binaries, publishes them with build provenance (GitHub records each asset's SHA-256 digest, so there is no checksum file), uses the tag message after its first line as the release text, and then publishes `omnifob-core` and `omnifob` to crates.io via Trusted Publishing (`crates-io-publishing` environment). A tag without notes falls back to GitHub's generated notes, with a warning.
+5. The release workflow first refuses a tag whose version differs from the three files of step 1, or that is not signed and annotated with the `omnifob vX.Y.Z` line and `###` headings; nothing is published then, so delete the tag (`git push origin :refs/tags/vX.Y.Z`, `git tag -d vX.Y.Z`) and create it again. It then builds the binaries, checks each archive's contents and runs its programs, publishes them with build provenance (GitHub records each asset's SHA-256 digest, so there is no checksum file), uses the tag message after its first line as the release text, and then publishes `omnifob-core` and `omnifob` to crates.io via Trusted Publishing (`crates-io-publishing` environment).
 6. Check the release page, the downloads against each asset's `digest` in the API, `gh attestation verify`, `mise use github:garysassano/omnifob@X.Y.Z`, and `cargo binstall omnifob --version X.Y.Z` (the `github-releases` skill has the commands).
 
 To fix the notes of a published release, edit the release on GitHub (`gh release edit vX.Y.Z --notes-file ...`); tags are not rewritten.
+
+When a job fails after the GitHub release exists, the tag is published: never delete or move it.
+
+- Check what went out: `gh release view vX.Y.Z` (six assets), and whether crates.io has each crate's version (`https://index.crates.io/om/ni/omnifob-core` and `.../omnifob`).
+- Rerun only the failed jobs (`gh run rerun <run id> --failed`). The crates step publishes only the crates crates.io lacks, so it recovers after the library went out and the CLI did not. The release job does not recover once `gh release create` has run; upload missing assets with `gh release upload vX.Y.Z <files> --clobber` from the run's artifacts instead.
+- A defect in what was published is fixed by a new patch release, not by replacing it: crates.io versions can only be yanked.

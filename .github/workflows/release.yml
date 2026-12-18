@@ -20,8 +20,12 @@ permissions:
   contents: read
 
 jobs:
-  # A tag that does not name the version in Cargo.toml would publish
-  # binaries reporting another version.
+  # A tag that does not name the version everywhere it is written would
+  # publish binaries or crates reporting another version, and a tag without
+  # its notes, or tagged without --cleanup=verbatim (which drops the `###`
+  # headings), would publish a release without them. The signature is only
+  # required, not checked against a key: GitHub does not enforce signed tags
+  # here, and `git tag -v` locally is what proves who signed it.
   version:
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
@@ -30,13 +34,42 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - name: Check the tag against Cargo.toml
+      - name: Check the versions
         env:
           TAG: ${{ github.ref_name }}
         run: |
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
-          if [ "v$version" != "$TAG" ]; then
-            echo "::error::tag $TAG does not match version $version in Cargo.toml"
+          core=$(sed -n 's/^omnifob-core = { version = "\([^"]*\)".*/\1/p' crates/omnifob/Cargo.toml)
+          skill=$(sed -n 's/^  fob-version: "\(.*\)"$/\1/p' skills/omnifob/SKILL.md)
+          status=0
+          for found in "Cargo.toml:$version" "crates/omnifob/Cargo.toml's omnifob-core:$core" "skills/omnifob/SKILL.md's fob-version:$skill"; do
+            if [ "v${found##*:}" != "$TAG" ]; then
+              echo "::error::tag $TAG does not match ${found%:*} (${found##*:})"
+              status=1
+            fi
+          done
+          exit "$status"
+      - name: Check the tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          git fetch --no-tags --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG"
+          if [ "$(git cat-file -t "$TAG")" != tag ]; then
+            echo "::error::$TAG is a lightweight tag; create it with git tag -s"
+            exit 1
+          fi
+          if [ -z "$(git tag -l --format='%(contents:signature)' "$TAG")" ]; then
+            echo "::error::$TAG is not signed, or its message does not end in a newline; create it with git tag -s -F notes.md"
+            exit 1
+          fi
+          subject=$(git tag -l --format='%(contents:subject)' "$TAG")
+          if [ "$subject" != "omnifob $TAG" ]; then
+            echo "::error::$TAG's message starts with '$subject' instead of 'omnifob $TAG'"
+            exit 1
+          fi
+          notes=$(git tag -l --format='%(contents:body)' "$TAG")
+          if ! grep -q '^### ' <<<"$notes"; then
+            echo "::error::$TAG's notes have no ### headings; tag with --cleanup=verbatim -F notes.md"
             exit 1
           fi
 
@@ -82,14 +115,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: |
-          if [ -s notes.md ]; then
-            notes=(--notes-file notes.md)
-          else
-            echo "::warning::tag $TAG has no release notes in its message; using generated notes"
-            notes=(--generate-notes)
-          fi
-          gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" "${notes[@]}" --verify-tag
+        run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md --verify-tag
 
   publish-crates:
     needs: release
@@ -120,7 +146,22 @@ jobs:
       - name: Authenticate with crates.io
         id: auth
         uses: rust-lang/crates-io-auth-action@v1
-      - name: Publish workspace
+      # Each crate unless crates.io has this version already, so rerunning a
+      # job that failed after publishing the library publishes the CLI. The
+      # library goes first: the CLI's package resolves it from crates.io.
+      - name: Publish the crates
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
-        run: cargo publish --workspace --locked
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          for crate in omnifob-core omnifob; do
+            # An unreachable index counts as unpublished: cargo publish then
+            # refuses a version that exists.
+            index=$(curl -sSf "https://index.crates.io/om/ni/$crate") || index=""
+            if grep -q "\"vers\":\"$version\"" <<<"$index"; then
+              echo "$crate $version is on crates.io already"
+              continue
+            fi
+            cargo publish -p "$crate" --locked
+          done

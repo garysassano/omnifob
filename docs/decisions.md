@@ -1093,3 +1093,12 @@ GitHub CLI 2.108 asks for `offline_access` in its device flow by default, so `gh
 - It is a key rather than `offline_access` in `extra_scopes`, because GitHub does not list it among a token's scopes: fob would find the stored sign-in missing a scope and ask for a new one each time. The key also leaves room to make it the default, with `false` as the way out, as gh has `--no-expiring`.
 - It is not the default yet. gh refreshes with its app's client secret, which is in its source; fob renews device-flow tokens with the client ID alone, as GitHub documents for the device flow, and that has only met mocks. A renewal GitHub refused would end every sign-in after eight hours.
 - A token stored before the key was set is kept, as gh keeps existing credentials: the switch happens at the next `fob login`.
+
+## 2026-12-18: The release workflow checks what it publishes
+
+A release used to rely on the steps in AGENTS.md being followed: the tag was checked against `Cargo.toml` only, a tag without notes fell back to GitHub's generated ones, and an archive was published as packaged.
+
+- The version job also checks the CLI's `omnifob-core` requirement and the skill's `fob-version`, and refuses a lightweight or unsigned tag, a first line other than `omnifob vX.Y.Z`, and notes without `###` headings (a tag made without `--cleanup=verbatim`). Notes are required, so the generated-notes fallback is gone. The signature is required but not verified against a key: GitHub has no ruleset enforcing signed tags here, and checking the signer in CI would need the trusted keys, their rotation and recovery written down first; `git tag -v` before pushing is the check.
+- Each archive is unpacked and must hold exactly one folder with `fob`, `omnifob`, `README.md` and `LICENSE`; the programs must report the version in `Cargo.toml`, or, for the Intel macOS build cross-compiled on Apple Silicon, be built for x86_64.
+- The crates step publishes each crate only if crates.io lacks its version, so rerunning a failed job finishes a publication the library got through and the CLI did not; `cargo publish --workspace` would refuse the library that is already there.
+- CI's package job builds the packaged crates (`cargo package` without `--no-verify`), the CLI against the packaged library as a crates.io user would build it. It costs about 80 seconds cold. The local pre-push check keeps `--no-verify`.
