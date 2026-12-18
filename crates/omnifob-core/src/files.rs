@@ -339,6 +339,8 @@ mod tests {
         assert!(remove_durable(&file).unwrap());
         assert!(!remove_durable(&file).unwrap());
         sync_dir(&dir).unwrap();
+        // Only Unix syncs a directory; elsewhere there is nothing to fail.
+        #[cfg(unix)]
         assert!(sync_dir(&dir.join("missing")).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }

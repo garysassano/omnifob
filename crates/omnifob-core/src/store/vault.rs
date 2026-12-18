@@ -1516,7 +1516,10 @@ mod tests {
                 .collect();
             assert_eq!(names, [HEADER], "no second header, nothing staged left");
             if first == second {
-                assert!(results.iter().all(std::result::Result::is_ok), "{results:?}");
+                assert!(
+                    results.iter().all(std::result::Result::is_ok),
+                    "{results:?}"
+                );
                 for key in ["key/one", "key/two"] {
                     assert_eq!(entry(&dir, Some(first), key).get_password().unwrap(), key);
                 }
