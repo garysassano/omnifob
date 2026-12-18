@@ -3769,7 +3769,15 @@ fn state_directories_sharing_a_keychain_see_each_others_changes() {
     assert_eq!(value(true, &command, "VALUE"), "run-1");
     let (ok, _, stderr) = run(
         true,
-        &["exec", &command, "--no-cache", "--", "/bin/true"],
+        &[
+            "exec",
+            &command,
+            "--no-cache",
+            "--",
+            "/bin/sh",
+            "-c",
+            "true",
+        ],
         None,
     );
     assert!(ok, "{stderr}");
@@ -3779,7 +3787,11 @@ fn state_directories_sharing_a_keychain_see_each_others_changes() {
 
     // Signed out in one is signed out in the other.
     assert!(run(true, &["logout", "t"], None).0);
-    let (ok, _, stderr) = run(false, &["exec", &token, "--", "/bin/true"], None);
+    let (ok, _, stderr) = run(
+        false,
+        &["exec", &token, "--", "/bin/sh", "-c", "true"],
+        None,
+    );
     assert!(!ok);
     assert!(stderr.contains("fob login t"), "{stderr}");
 }
