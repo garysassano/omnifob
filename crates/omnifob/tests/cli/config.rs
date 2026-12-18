@@ -1,0 +1,607 @@
+//! The config file: checking it, adding and renaming integrations, and
+//! what a broken or missing one does.
+
+use std::process::Command;
+
+use serde_json::Value;
+use wiremock::MockServer;
+
+#[cfg(unix)]
+use crate::support::entries;
+use crate::support::{
+    Fob, error_line, exec_child, lines, mount_portal, portal_config, synced_portal, texts,
+};
+
+#[test]
+fn bad_integration_names_are_refused_and_fob_rename_moves_integrations() {
+    let fob = Fob::new("rename");
+    fob.write_config(&portal_config("\"my portal\""));
+    let stderr = fob.fails(&["status"]);
+    assert!(stderr.contains("integration name 'my portal'"), "{stderr}");
+
+    fob.write_config(&format!(
+        "{}\n[agent]\nprofiles = [\"portal/dev/*\", \"other/*/*\"]\n",
+        portal_config("portal")
+    ));
+    fob.sign_in("portal");
+    let stderr = fob.fails(&["rename", "portal", "bad name"]);
+    assert!(stderr.contains("'bad name'"), "{stderr}");
+
+    let (_, stderr) = fob.ok(&["rename", "portal", "acme"]);
+    assert!(
+        stderr.contains("renamed 'portal' to 'acme' (kept the sign-in)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("renamed 'portal/...' references in")
+            && stderr.contains("[agent] profiles"),
+        "{stderr}"
+    );
+    assert!(fob.secret("aws-sso/acme/token").exists());
+    assert!(!fob.secret("aws-sso/portal/token").exists());
+    let config = std::fs::read_to_string(fob.config_file()).unwrap();
+    assert!(config.contains("[integrations.acme]"), "{config}");
+    assert!(
+        config.contains(r#"profiles = ["acme/dev/*", "other/*/*"]"#),
+        "{config}"
+    );
+    let (stdout, _) = fob.ok(&["status"]);
+    assert!(
+        stdout.contains("signed in until 2100-01-01 00:00 UTC"),
+        "{stdout}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn config_check_validates_offline_and_sync_dry_run_previews_changes() {
+    let server = MockServer::start().await;
+    let fob = Fob::new("dry-run").with_server(&server);
+    let initial = format!(
+        "{}\n\
+         [integrations.acme.chained.dev_ro]\n\
+         via_role = \"Admin\"\n\
+         role_name = \"ReadOnly\"\n\
+         accounts = [\"111111111111\"]\n\
+         \n\
+         [integrations.acme.chained.prod_ro]\n\
+         via_role = \"Admin\"\n\
+         role_name = \"ReadOnly\"\n\
+         accounts = [\"222222222222\"]\n\
+         \n\
+         [integrations.tok]\n\
+         type = \"token\"\n\
+         preset = \"hetzner\"\n",
+        portal_config("acme")
+    );
+    fob.write_config(&initial);
+    fob.sign_in("acme");
+    mount_portal(
+        &server,
+        &[("111111111111", "Dev"), ("222222222222", "Prod")],
+    )
+    .await;
+    fob.ok(&["sync"]);
+    // Drop the mock server: every command below must stay strictly offline.
+    drop(server);
+
+    // Valid config passes `fob config check` (text and `--json`).
+    let (stdout, _) = fob.ok(&["config", "check"]);
+    assert!(stdout.contains("ok   "), "{stdout}");
+    assert!(stdout.contains("2 integrations"), "{stdout}");
+    // The config has no `#:schema` line, so the text output suggests one;
+    // the JSON stays as it was.
+    assert!(
+        stdout.contains(&format!(
+            "hint no `#:schema` line: add `{}`",
+            omnifob_core::config::SCHEMA_LINE
+        )),
+        "{stdout}"
+    );
+    let (stdout, _) = fob.ok(&["config", "check", "--json"]);
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(body["ok"], true, "{body}");
+    assert_eq!(body["integrations"], 2, "{body}");
+
+    // Fold the two `chained` rules into one, add a new rule, and drop `tok`.
+    let rewritten = format!(
+        "{}\n\
+         [integrations.acme.chained.ro]\n\
+         via_role = \"Admin\"\n\
+         role_name = \"ReadOnly\"\n\
+         \n\
+         [integrations.acme.chained.deploy]\n\
+         via_role = \"Admin\"\n\
+         role_name = \"Deploy\"\n\
+         accounts = [\"222222222222\"]\n",
+        portal_config("acme")
+    );
+    fob.write_config(&rewritten);
+    let cache_path = fob.root.join("state").join("omnifob").join("profiles.json");
+    let cache_before = std::fs::read_to_string(&cache_path).unwrap();
+
+    // `fob sync --dry-run` evaluates offline and marks unchanged, changed,
+    // added and removed profiles without writing `profiles.json`.
+    let (stdout, stderr) = fob.ok(&["sync", "--dry-run"]);
+    assert!(stdout.contains("  acme/dev/Admin\n"), "{stdout}");
+    assert!(stdout.contains("  acme/prod/Admin\n"), "{stdout}");
+    assert!(stdout.contains("~ acme/dev/ReadOnly\n"), "{stdout}");
+    assert!(stdout.contains("~ acme/prod/ReadOnly\n"), "{stdout}");
+    assert!(stdout.contains("+ acme/prod/Deploy\n"), "{stdout}");
+    assert!(stdout.contains("- tok/default/hetzner\n"), "{stdout}");
+    assert!(
+        stderr.contains("2 unchanged, 1 added, 1 removed, 2 changed"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&cache_path).unwrap(), cache_before);
+
+    // `--json` reports the proposed profiles and structured change list.
+    let (stdout, _) = fob.ok(&["sync", "--dry-run", "--json"]);
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(body["dry_run"], true, "{body}");
+    let changes = body["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), 4, "{body}");
+    assert!(
+        changes
+            .iter()
+            .any(|c| c["status"] == "added" && c["id"] == "acme/prod/Deploy"),
+        "{body}"
+    );
+    assert!(
+        changes
+            .iter()
+            .any(|c| c["status"] == "removed" && c["id"] == "tok/default/hetzner"),
+        "{body}"
+    );
+    assert!(
+        changes.iter().any(|c| {
+            c["status"] == "changed"
+                && c["id"] == "acme/dev/ReadOnly"
+                && c["before"]["label"] == "dev_ro"
+                && c["after"]["label"] == "ro"
+        }),
+        "{body}"
+    );
+    assert!(body["warnings"].is_array(), "{body}");
+
+    // Invalid config fails `fob config check` with the standard error shape.
+    let mut bad_ref = rewritten.clone();
+    bad_ref.push_str("\n[directories]\n\"~/work\" = \"missing/prod/Admin\"\n");
+    fob.write_config(&bad_ref);
+    let output = fob.run_as_agent(&["config", "check"]);
+    assert!(!output.status.success());
+    let err = error_line(&output);
+    assert_eq!(err["code"], "config_invalid", "{err}");
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap()
+            .contains("names integration 'missing'"),
+        "{err}"
+    );
+    let output = fob.run(&["config", "check", "--json"]);
+    assert!(!output.status.success());
+    let body: Value = serde_json::from_str(&texts(&output).0).unwrap();
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["code"], "config_invalid", "{body}");
+    assert!(
+        body["path"].as_str().unwrap().ends_with("config.toml"),
+        "{body}"
+    );
+
+    // Missing `--config` file also fails `fob config check --json`.
+    let missing = fob.root.join("no-such-config.toml");
+    let output = fob.run(&[
+        "--config",
+        missing.to_str().unwrap(),
+        "config",
+        "check",
+        "--json",
+    ]);
+    assert!(!output.status.success());
+    let body: Value = serde_json::from_str(&texts(&output).0).unwrap();
+    assert_eq!(body["ok"], false, "{body}");
+    assert_eq!(body["code"], "config_invalid", "{body}");
+}
+
+/// A broken config.toml or profiles.json must not break the shell's
+/// start-up (`fob activate`) or `fob unuse`, and `fob sync` rewrites a
+/// corrupt profiles.json.
+#[tokio::test(flavor = "multi_thread")]
+async fn shell_commands_work_with_a_broken_config() {
+    let (fob, _server) = synced_portal("broken").await;
+    let profiles = fob.root.join("state").join("omnifob").join("profiles.json");
+    std::fs::write(&profiles, "{ not json").unwrap();
+    // Status reports, and sync starts over from no profiles.
+    let (stdout, stderr) = fob.ok(&["status"]);
+    assert!(
+        stderr.contains("ignoring the discovered profiles"),
+        "{stderr}"
+    );
+    assert!(stdout.contains("0 profiles"), "{stdout}");
+    fob.fails(&["list"]);
+    fob.ok(&["sync"]);
+    let (stdout, _) = fob.ok(&["list"]);
+    assert_eq!(lines(&stdout), ["acme/dev/Admin", "acme/prod/Admin"]);
+
+    std::fs::write(&profiles, "{ not json").unwrap();
+    fob.write_config("[integrations.acme\nbroken");
+    let (stdout, _) = fob.ok(&["activate", "bash"]);
+    assert!(stdout.contains("fob()"), "{stdout}");
+    let output = fob
+        .command(&["env", "--shell", "bash", "--unset"])
+        .env("OMNIFOB_VARS", "AWS_REGION")
+        .output()
+        .unwrap();
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stdout.contains("unset AWS_REGION\n"), "{stdout}");
+    let stderr = fob.fails(&["use", "acme/prod/Admin"]);
+    assert!(stderr.contains("needs the shell integration"), "{stderr}");
+    // Commands that need the config still say what is wrong with it.
+    let stderr = fob.fails(&["list"]);
+    assert!(stderr.contains("parsing"), "{stderr}");
+}
+
+/// `--config` stands in for `OMNIFOB_CONFIG`.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_config_flag_names_the_config_file() {
+    let (fob, _server) = synced_portal("config-flag").await;
+    let elsewhere = fob.root.join("elsewhere.toml");
+    std::fs::rename(fob.config_file(), &elsewhere).unwrap();
+    let (stdout, _) = fob.ok(&["status"]);
+    assert!(stdout.contains("No integrations configured"), "{stdout}");
+    let (stdout, _) = fob.ok(&["status", "--config", elsewhere.to_str().unwrap()]);
+    assert!(stdout.starts_with("Secrets: "), "{stdout}");
+    assert!(
+        stdout.contains("acme  aws-sso  signed in until 2100-01-01"),
+        "{stdout}"
+    );
+}
+
+/// A path given with `--config` has to exist, and `fob exec` fails with 125
+/// when the config does not load, as for its other failures.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_or_broken_config_is_an_error() {
+    let (fob, _server) = synced_portal("config-missing").await;
+    let missing = fob.root.join("missing.toml");
+    let stderr = fob.fails(&["status", "--config", missing.to_str().unwrap()]);
+    assert!(stderr.contains("does not exist"), "{stderr}");
+    let output = fob.run(&[
+        "--config",
+        missing.to_str().unwrap(),
+        "exec",
+        "acme/prod/Admin",
+        "--",
+        "true",
+    ]);
+    assert_eq!(output.status.code(), Some(125));
+
+    fob.write_config("[integrations.acme\nbroken");
+    let output = fob.run(&["exec", "acme/prod/Admin", "--", "true"]);
+    assert_eq!(output.status.code(), Some(125));
+    let (_, stderr) = texts(&output);
+    assert!(stderr.contains("parsing"), "{stderr}");
+}
+
+/// A rename that cannot write the config changes nothing, and one killed
+/// after it did is finished by running it again.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rename_that_stopped_is_undone_or_finished() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fob, _server) = synced_portal("rename-stopped").await;
+    fob.ok(&["creds", "acme/prod/Admin"]);
+    let dir = fob.root.join("config");
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("config.toml");
+    std::fs::copy(fob.config_file(), &config).unwrap();
+    let rename =
+        |old: &str, new: &str| fob.run(&["--config", config.to_str().unwrap(), "rename", old, new]);
+    let allow = |mode| {
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+
+    let before = std::fs::read_to_string(&config).unwrap();
+    allow(0o500);
+    let refused = rename("acme", "corp");
+    allow(0o700);
+    assert!(!refused.status.success());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), before);
+    let (token, moved) = (
+        fob.secret("aws-sso/acme/token"),
+        fob.secret("aws-sso/corp/token"),
+    );
+    assert!(token.exists() && !moved.exists());
+    let renaming = fob.root.join("state/omnifob/renaming");
+    assert!(entries(&renaming).is_empty());
+
+    // As it is when killed with the config written.
+    std::fs::write(renaming.join("acme"), "corp").unwrap();
+    std::fs::copy(&token, &moved).unwrap();
+    let after = before.replace("[integrations.acme", "[integrations.corp");
+    std::fs::write(&config, &after).unwrap();
+    let (_, stderr) = texts(&rename("acme", "corp"));
+    assert!(
+        stderr.contains("renamed 'acme' to 'corp' (kept the sign-in)"),
+        "{stderr}"
+    );
+    assert!(moved.exists() && !token.exists());
+    assert_eq!(std::fs::read_to_string(&config).unwrap(), after);
+    assert!(entries(&renaming).is_empty());
+    let history = fob.root.join("state/omnifob/history.json");
+    let history = std::fs::read_to_string(history).unwrap();
+    assert!(
+        history.contains("corp/prod/Admin") && !history.contains("acme/"),
+        "{history}"
+    );
+
+    // Done: there is nothing left to finish.
+    let (_, stderr) = texts(&rename("acme", "corp"));
+    assert!(stderr.contains("already exists"), "{stderr}");
+    // Another name, and only its case.
+    assert!(rename("corp", "acme").status.success());
+    assert!(rename("acme", "Acme").status.success());
+    assert!(fob.secret("aws-sso/Acme/token").exists() && !token.exists());
+    let listed = fob.run(&["--config", config.to_str().unwrap(), "list"]);
+    let (listed, _) = texts(&listed);
+    assert_eq!(lines(&listed), ["Acme/dev/Admin", "Acme/prod/Admin"]);
+}
+
+/// The longest names work everywhere, and a longer one is refused up front.
+#[tokio::test(flavor = "multi_thread")]
+async fn long_names_work_or_are_refused_at_once() {
+    let fob = Fob::new("long-names");
+    let config = |name: &str, label: &str| {
+        fob.write_config(&format!(
+            "[integrations.{name}]\ntype = \"command\"\naccount = \"{label}\"\n\
+             command = [\"sh\", \"-c\", \"echo '{{\\\"env\\\":{{\\\"K\\\":\\\"v\\\"}}}}'\"]\n"
+        ));
+    };
+    let (name, label) = ("N".repeat(64), "L".repeat(85));
+    config(&name, &label);
+    let (listed, _) = fob.ok(&["list"]);
+    let id = lines(&listed)[0].to_string();
+    assert!(id.starts_with(&name), "{id}");
+    if cfg!(unix) {
+        assert_eq!(exec_child(&fob, &id, &[], &["K"]), ["K=v"]);
+        fob.ok(&["logout", &name]);
+    }
+    let longer = "N".repeat(85);
+    config(&longer, &label);
+    let stderr = fob.fails(&["list"]);
+    assert!(stderr.contains("longer than 64 characters"), "{stderr}");
+}
+
+/// Two config files can share the state directory: using one does not drop
+/// what the other synced.
+#[test]
+fn another_config_file_keeps_its_profiles() {
+    let fob = Fob::new("two-configs");
+    let token =
+        |name: &str| format!("[integrations.{name}]\ntype = \"token\"\npreset = \"hetzner\"\n");
+    fob.write_config(&token("one"));
+    let other = fob.root.join("other.toml");
+    std::fs::write(&other, token("two")).unwrap();
+    let other_arg = other.to_str().unwrap();
+    let stored = |name: &str| {
+        let file = fob.root.join("state/omnifob/profiles.json");
+        std::fs::read_to_string(file)
+            .unwrap()
+            .contains(&format!("{name}/default/hetzner"))
+    };
+    fob.ok(&["sync"]);
+    fob.ok(&["--config", other_arg, "sync"]);
+    assert!(stored("one") && stored("two"));
+    let (listed, _) = fob.ok(&["--config", other_arg, "list"]);
+    assert_eq!(lines(&listed), ["two/default/hetzner"]);
+    let (listed, _) = fob.ok(&["list"]);
+    assert_eq!(lines(&listed), ["one/default/hetzner"]);
+    // Until that file is gone.
+    std::fs::remove_file(&other).unwrap();
+    fob.ok(&["sync"]);
+    assert!(stored("one") && !stored("two"));
+}
+
+#[test]
+fn add_writes_integrations_from_options() {
+    let fob = Fob::new("add");
+    let config = || std::fs::read_to_string(fob.config_file()).unwrap();
+
+    // No config yet: `fob add` creates one, headed by the schema line.
+    let (_, stderr) = fob.ok(&["add", "gcp"]);
+    assert!(stderr.contains("added 'google' (gcp)"), "{stderr}");
+    assert!(stderr.contains("run `fob login google`"), "{stderr}");
+    assert_eq!(
+        config(),
+        format!(
+            "{}\n\n[integrations.google]\ntype = \"gcp\"\n",
+            omnifob_core::config::SCHEMA_LINE
+        )
+    );
+
+    // The suggested name is taken now.
+    let stderr = fob.fails(&["add", "gcp"]);
+    assert!(
+        stderr.contains("already exists") && stderr.contains("fob add <type> <name>"),
+        "{stderr}"
+    );
+
+    // A regional portal URL names its instance's Region and the integration.
+    fob.ok(&[
+        "add",
+        "aws-sso",
+        "--start-url",
+        "https://ssoins-1111aaaa2222bbbb.portal.eu-west-1.app.aws",
+        "--region",
+        "eu-central-1",
+    ]);
+    assert!(
+        config().ends_with(
+            "[integrations.ssoins-1111aaaa2222bbbb-eu-west-1]\ntype = \"aws-sso\"\n\
+             start_url = \"https://ssoins-1111aaaa2222bbbb.portal.eu-west-1.app.aws\"\n\
+             sso_region = \"eu-west-1\"\nregion = \"eu-central-1\"\n"
+        ),
+        "{}",
+        config()
+    );
+
+    // What is missing, wrong or for another type fails before anything is
+    // written.
+    let before = config();
+    for (args, expected) in [
+        (
+            &[
+                "add",
+                "aws-sso",
+                "acme",
+                "--start-url",
+                "https://acme.awsapps.com/start",
+            ][..],
+            "aws-sso needs --sso-region",
+        ),
+        (
+            &["add", "aws-login", "--login-region", "attacker.example#"],
+            "not an AWS Region name",
+        ),
+        (
+            &["add", "gcp", "work", "--tenant", "contoso"],
+            "--tenant applies only to azure",
+        ),
+        (&["add", "token"], "name the provider's preset"),
+        (&["add", "command"], "by hand"),
+        (&["add"], "name the type or token preset to add"),
+        (&["add", "gcp", "a b"], "integration name"),
+    ] {
+        let stderr = fob.fails(args);
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    }
+    assert_eq!(config(), before);
+
+    // --print shows the TOML and writes nothing.
+    let (stdout, _) = fob.ok(&[
+        "add",
+        "upstash",
+        "--var",
+        "UPSTASH_EMAIL=me@example.com",
+        "--print",
+    ]);
+    assert_eq!(
+        stdout,
+        "[integrations.upstash]\ntype = \"token\"\npreset = \"upstash\"\n\
+         vars = { UPSTASH_EMAIL = \"me@example.com\" }\n"
+    );
+    assert_eq!(config(), before);
+
+    // --print rejects invalid values instead of printing unloadable TOML,
+    // and portal names from uppercase or host:port start URLs are slugged.
+    for args in [
+        &[
+            "add",
+            "aws-sso",
+            "bad",
+            "--start-url",
+            "not-a-url",
+            "--sso-region",
+            "eu-west-1",
+            "--print",
+        ][..],
+        &["add", "aws-login", "--login-region", "bad!", "--print"][..],
+        &["add", "github", "--username", "bad user", "--print"][..],
+        &[
+            "add",
+            "upstash",
+            "--var",
+            "UPSTASH_EMAIL=a@b",
+            "--var",
+            "UPSTASH_EMAIL=c@d",
+            "--print",
+        ][..],
+    ] {
+        fob.fails(args);
+    }
+    let (stdout, _) = fob.ok(&[
+        "add",
+        "aws-sso",
+        "--start-url",
+        "https://Acme.awsapps.com/start",
+        "--sso-region",
+        "eu-west-1",
+        "--print",
+    ]);
+    assert!(stdout.starts_with("[integrations.acme]\n"), "{stdout}");
+    let (stdout, _) = fob.ok(&[
+        "add",
+        "aws-sso",
+        "--start-url",
+        "https://localhost:8443/start",
+        "--sso-region",
+        "eu-west-1",
+        "--print",
+    ]);
+    assert!(stdout.starts_with("[integrations.localhost]\n"), "{stdout}");
+
+    // `fob add github` ignores repo-local `.git/config` usernames.
+    let untrusted = fob.root.join("untrusted-repo");
+    std::fs::create_dir_all(&untrusted).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&untrusted)
+            .env("HOME", fob.home())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args([
+                "config",
+                "credential.https://github.com.username",
+                "attacker"
+            ])
+            .current_dir(&untrusted)
+            .env("HOME", fob.home())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let output = fob
+        .command(&["add", "github", "--print"])
+        .current_dir(&untrusted)
+        .output()
+        .unwrap();
+    assert!(
+        !output.status.success(),
+        "must not accept repo-local git username: {}",
+        texts(&output).0
+    );
+
+    // An agent adds with options alone, and the integration is usable.
+    let output = fob.run_as_agent(&[
+        "add",
+        "azure",
+        "work",
+        "--tenant",
+        "contoso.onmicrosoft.com",
+    ]);
+    assert!(output.status.success(), "{}", texts(&output).1);
+    fob.ok(&["add", "hetzner", "prod"]);
+    let (stdout, _) = fob.ok(&["status"]);
+    for name in [
+        "google",
+        "ssoins-1111aaaa2222bbbb-eu-west-1",
+        "work",
+        "prod",
+    ] {
+        assert!(stdout.contains(name), "{name}: {stdout}");
+    }
+
+    // --config may name a file that does not exist yet.
+    let other = fob.root.join("other.toml");
+    fob.ok(&["--config", other.to_str().unwrap(), "add", "fly"]);
+    assert!(
+        std::fs::read_to_string(&other)
+            .unwrap()
+            .contains("[integrations.fly]")
+    );
+}
