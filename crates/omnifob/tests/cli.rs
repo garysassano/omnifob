@@ -5802,10 +5802,11 @@ async fn env_and_activate_speak_each_shell() {
 }
 
 /// `fob activate` in clean Bash, Zsh, Fish and PowerShell shells, each that
-/// is installed: completion, `fob use` and `fob unuse` replacing a prior
-/// profile, a config path with spaces and shell metacharacters, a value
-/// that must not run as code, and a broken config at startup. The fixtures
-/// in `tests/shells` print `ok` or `FAIL` per check, never a value.
+/// is installed (Bash always, and Zsh on macOS): completion, `fob use` and
+/// `fob unuse` replacing a prior profile, a config path with spaces and
+/// shell metacharacters, a value that must not run as code, and a broken
+/// config at startup. The fixtures in `tests/shells` print `ok` or `FAIL`
+/// per check, never a value, and exit with success once all have run.
 #[cfg(unix)]
 #[test]
 fn activation_works_in_each_shell() {
@@ -5873,6 +5874,7 @@ fn activation_works_in_each_shell() {
             .output()
             .unwrap();
         let (stdout, stderr) = texts(&output);
+        assert!(output.status.success(), "{shell}: {stdout}\n{stderr}");
         let results: Vec<&str> = stdout
             .lines()
             .filter(|l| l.starts_with("ok ") || l.starts_with("FAIL "))
@@ -5883,8 +5885,16 @@ fn activation_works_in_each_shell() {
         assert!(!fob.root.join("PWNED").exists(), "{shell}");
         ran.push(shell);
     }
-    // CI has Bash everywhere, so at least one shell ran.
-    assert!(ran.contains(&"bash"), "{ran:?}");
+    // Each runner has Bash, and macOS also Zsh, its login shell: those must
+    // have run, so a missing one fails rather than skips.
+    let required: &[&str] = if cfg!(target_os = "macos") {
+        &["bash", "zsh"]
+    } else {
+        &["bash"]
+    };
+    for shell in required {
+        assert!(ran.contains(shell), "{shell} did not run: {ran:?}");
+    }
 }
 
 /// The first `name` on `PATH`.
