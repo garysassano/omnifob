@@ -175,9 +175,11 @@ jobs:
           - name: jactionlint
             run: jactionlint
           - name: ShellCheck
-            run: shellcheck docs/tools/refresh.sh
+            run: shellcheck docs/tools/*.sh
           - name: shfmt
-            run: shfmt -d docs/tools/refresh.sh crates/omnifob/tests/shells
+            run: shfmt -d docs/tools crates/omnifob/tests/shells
+          - name: Tool catalog script
+            run: docs/tools/refresh.test.sh
       - name: Read the inbox pin
         id: inbox
         run: |
