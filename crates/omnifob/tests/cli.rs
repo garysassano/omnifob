@@ -5806,6 +5806,69 @@ async fn a_cloudflare_sign_in_is_finished_from_another_device() {
     }
 }
 
+/// A later consent that leaves an account out takes its profiles away at
+/// the next sync. A token minted in it stays tracked with its account, so
+/// `revoke --all` still deletes it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_consent_with_fewer_accounts_drops_their_profiles() {
+    let server = MockServer::start().await;
+    let both_accounts = Mock::given(method("GET"))
+        .and(path("/accounts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true,
+            "errors": [],
+            "result": [
+                { "id": CF_ACCOUNT, "name": "Acme" },
+                { "id": "acct-two", "name": "Two" },
+            ],
+            "result_info": { "page": 1, "total_pages": 1 },
+        })))
+        .with_priority(1);
+    let granted = both_accounts.mount_as_scoped(&server).await;
+    mount_cloudflare(&server).await;
+    let fob = Fob::new("cf-fewer")
+        .with_var("OMNIFOB_CLOUDFLARE_API", &server.uri())
+        .with_var("OMNIFOB_CLOUDFLARE_DASH", &server.uri());
+    fob.write_config(
+        "[integrations.cf]\ntype = \"cloudflare\"\nclient_id = \"client-1\"\n\
+         [integrations.cf.templates.dev]\npermissions = [\"Workers Scripts Write\"]\n",
+    );
+    fob.put_secret(
+        "cloudflare/cf/oauth",
+        &json!({
+            "access_token": "oauth-access-1",
+            "expires_at": "2100-01-01T00:00:00Z",
+            "refresh_token": "oauth-refresh-1",
+            "scopes": ["account-api-tokens.write", "workers-scripts.write"],
+            "client_id": "client-1",
+        }),
+    );
+    fob.ok(&["sync"]);
+    let (stdout, _) = fob.ok(&["list", "cf", "dev"]);
+    assert_eq!(lines(&stdout), ["cf/acme/dev", "cf/two/dev"]);
+    let printed = exec_child(&fob, "cf/two/dev", &[], &["CLOUDFLARE_ACCOUNT_ID"]);
+    assert_eq!(printed, ["CLOUDFLARE_ACCOUNT_ID=acct-two"]);
+
+    // Signed in again with Two left out.
+    drop(granted);
+    let (_, stderr) = fob.ok(&["sync"]);
+    let (stdout, _) = fob.ok(&["list", "cf", "dev"]);
+    assert_eq!(lines(&stdout), ["cf/acme/dev"], "{stderr}");
+    let stderr = fob.fails(&["exec", "cf/two/dev", "--", "true"]);
+    assert!(stderr.contains("no profile matches"), "{stderr}");
+    let (_, stderr) = fob.ok(&["revoke", "--all"]);
+    assert!(stderr.contains("deleted 1 token(s)"), "{stderr}");
+    let deleted: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "DELETE")
+        .map(|r| r.url.path().to_string())
+        .collect();
+    assert_eq!(deleted, ["/accounts/acct-two/tokens/minted-1"]);
+}
+
 /// A token integration checked at a mock of its provider.
 fn token_fob(name: &str, server: &MockServer) -> Fob {
     let fob = Fob::new(name);
