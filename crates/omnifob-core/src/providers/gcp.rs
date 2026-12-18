@@ -488,15 +488,15 @@ pub fn is_signed_in(integration: &str) -> anyhow::Result<bool> {
     Ok(store::get::<Stored>(&token_key(integration))?.is_some())
 }
 
-pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::providers::SignIn> {
+/// The stored sign-in and its account, from one read.
+pub(crate) fn sign_in_state(
+    integration: &str,
+) -> anyhow::Result<(crate::providers::SignIn, Option<String>)> {
+    use crate::providers::{SignIn, SignedOutReason};
     Ok(match store::read::<Stored>(&token_key(integration))? {
-        store::Read::Present(_) => crate::providers::SignIn::Token,
-        store::Read::Absent => {
-            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NotSignedIn)
-        }
-        store::Read::Unreadable => {
-            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::OlderRelease)
-        }
+        store::Read::Present(stored) => (SignIn::Token, Some(stored.email)),
+        store::Read::Absent => (SignIn::SignedOut(SignedOutReason::NotSignedIn), None),
+        store::Read::Unreadable => (SignIn::SignedOut(SignedOutReason::OlderRelease), None),
     })
 }
 

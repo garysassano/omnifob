@@ -2928,16 +2928,18 @@ fn status_selects_one_integration_before_reading_secrets() {
 }
 
 /// `fob status` says when the token of a sign-in that renews has expired,
-/// rather than "signed in", and points to `fob check`.
+/// rather than "signed in", and points to `fob check`, without asking the
+/// provider; `fob list` agrees.
 #[tokio::test(flavor = "multi_thread")]
 async fn status_does_not_call_a_lapsed_portal_session_signed_in() {
-    let (fob, _server) = synced_portal("status-lapsed").await;
+    let (fob, server) = synced_portal("status-lapsed").await;
     let token = fob.secret("aws-sso/acme/token");
     let mut stored: Value =
         serde_json::from_str(&std::fs::read_to_string(&token).unwrap()).unwrap();
     stored["expires_at"] = json!("2020-01-01T00:00:00Z");
     stored["refresh_token"] = json!("refresh-1");
     std::fs::write(&token, stored.to_string()).unwrap();
+    let asked = server.received_requests().await.unwrap().len();
     let (stdout, _) = fob.ok(&["status"]);
     assert!(stdout.contains("acme  aws-sso  token expired"), "{stdout}");
     assert!(
@@ -2952,7 +2954,47 @@ async fn status_does_not_call_a_lapsed_portal_session_signed_in() {
     let value: Value = serde_json::from_str(&stdout).unwrap();
     let acme = &value["integrations"][0];
     assert_eq!(acme["needs_check"], json!(true), "{acme}");
+    assert_eq!(acme["signed_in"], json!(true), "{acme}");
     assert_eq!(acme["renews"], json!(true), "{acme}");
+    assert_eq!(server.received_requests().await.unwrap().len(), asked);
+    let (stdout, _) = fob.ok(&["list", "--json"]);
+    let list: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(list["profiles"][0]["sign_in"], "needs_check", "{list}");
+}
+
+/// `fob status` names the account a GitHub token belongs to, as GitHub
+/// spells it, and never the configured one when they differ: fob refuses
+/// that token, so the integration is not signed in. An expired token says
+/// it expired rather than that none is stored.
+#[test]
+fn status_names_the_github_account_of_the_token() {
+    let fob = Fob::new("status-github-account");
+    fob.write_config(
+        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"token\"\n",
+    );
+    let status = |token: Value| {
+        fob.put_secret("github/gh/token", &token);
+        let (stdout, _) = fob.ok(&["status", "--json"]);
+        let value: Value = serde_json::from_str(&stdout).unwrap();
+        value["integrations"][0].clone()
+    };
+    let row = status(json!({ "token": "dummy", "login": "OctoCat", "sign_in": "token" }));
+    assert_eq!(row["signed_in"], json!(true), "{row}");
+    assert_eq!(row["account"], json!("OctoCat"), "{row}");
+
+    let row = status(json!({ "token": "dummy", "login": "someone-else", "sign_in": "token" }));
+    assert_eq!(row["signed_in"], json!(false), "{row}");
+    assert_eq!(row["account"], Value::Null, "{row}");
+    assert_eq!(row["run"], json!("fob login gh"), "{row}");
+
+    let row = status(json!({
+        "token": "dummy",
+        "login": "octocat",
+        "sign_in": "token",
+        "expires_at": "2020-01-01T00:00:00Z",
+    }));
+    assert_eq!(row["signed_in"], json!(false), "{row}");
+    assert_eq!(row["reason"], json!("session_expired"), "{row}");
 }
 
 /// A copy of the agent skill from another release is pointed out, once

@@ -795,37 +795,47 @@ pub fn is_signed_in(integration: &str) -> anyhow::Result<bool> {
     Ok(store::get::<Stored>(&token_key(integration))?.is_some_and(|s| usable_stored(&s)))
 }
 
-pub(crate) fn sign_in_state(integration: &str) -> anyhow::Result<crate::providers::SignIn> {
+/// The sign-in stored for `integration` and the account its token belongs
+/// to, from one read. A token for another account than `config` names
+/// counts as no sign-in: fob refuses to use it.
+pub(crate) fn sign_in_state(
+    integration: &str,
+    config: &GitHubConfig,
+) -> anyhow::Result<(crate::providers::SignIn, Option<String>)> {
+    use crate::providers::{SignIn, SignedOutReason};
     let now = jiff::Timestamp::now();
-    Ok(match store::read::<Stored>(&token_key(integration))? {
-        store::Read::Absent => {
-            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::NotSignedIn)
-        }
+    let s = match store::read::<Stored>(&token_key(integration))? {
+        store::Read::Absent => return Ok((SignIn::SignedOut(SignedOutReason::NotSignedIn), None)),
         store::Read::Unreadable => {
-            crate::providers::SignIn::SignedOut(crate::providers::SignedOutReason::OlderRelease)
+            return Ok((SignIn::SignedOut(SignedOutReason::OlderRelease), None));
         }
-        store::Read::Present(s) => {
-            if !usable_stored(&s) {
-                return Ok(crate::providers::SignIn::SignedOut(
-                    crate::providers::SignedOutReason::NotSignedIn,
-                ));
-            }
-            let ends = match s.refresh_token {
-                Some(_) => s
-                    .refresh_expires_at
-                    .map(|at| (at, at > now))
-                    .or_else(|| s.expires_at.map(|at| (at, true))),
-                None => s.expires_at.map(|at| (at, false)),
-            };
-            match ends {
-                Some((expires_at, refreshable)) => crate::providers::SignIn::Session {
-                    expires_at,
-                    refreshable,
-                },
-                None => crate::providers::SignIn::Token,
-            }
-        }
-    })
+        store::Read::Present(s) => s,
+    };
+    if !same_account(&s, config) {
+        return Ok((SignIn::SignedOut(SignedOutReason::NotSignedIn), None));
+    }
+    // An expired token or refresh token stays a session that ended, so its
+    // standing says it expired rather than that nothing is stored.
+    let ends = match s.refresh_token {
+        Some(_) => s
+            .refresh_expires_at
+            .map(|at| (at, at > now))
+            .or_else(|| s.expires_at.map(|at| (at, true))),
+        None => s.expires_at.map(|at| (at, false)),
+    };
+    let sign_in = match ends {
+        Some((expires_at, refreshable)) => SignIn::Session {
+            expires_at,
+            refreshable,
+        },
+        None => SignIn::Token,
+    };
+    Ok((sign_in, Some(s.login)))
+}
+
+/// Whether `stored` belongs to the account `config` names.
+fn same_account(stored: &Stored, config: &GitHubConfig) -> bool {
+    config.username.eq_ignore_ascii_case(&stored.login)
 }
 
 /// Whether the stored sign-in matches `config`: same account, same `sign_in`
@@ -835,9 +845,7 @@ pub fn session_matches(integration: &str, config: &GitHubConfig) -> anyhow::Resu
     let Some(stored) = store::get::<Stored>(&token_key(integration))? else {
         return Ok(false);
     };
-    if !usable_stored(&stored)
-        || !config.username.eq_ignore_ascii_case(&stored.login)
-        || stored.sign_in != config.sign_in
+    if !usable_stored(&stored) || !same_account(&stored, config) || stored.sign_in != config.sign_in
     {
         return Ok(false);
     }
@@ -862,13 +870,12 @@ pub(super) fn stored(integration: &str, config: &GitHubConfig) -> Result<Stored>
     let Some(stored) = store::get::<Stored>(&token_key(integration))? else {
         return Err(crate::providers::ended::not_signed_in(integration));
     };
-    let expected = &config.username;
-    if !expected.eq_ignore_ascii_case(&stored.login) {
+    if !same_account(&stored, config) {
         return Err(Error::needs_login(
             integration,
             format!(
-                "the token stored for '{integration}' belongs to {}, but its config now names {expected}",
-                stored.login
+                "the token stored for '{integration}' belongs to {}, but its config now names {}",
+                stored.login, config.username
             ),
         ));
     }

@@ -169,6 +169,10 @@ async fn browser_sign_in_follows_az() {
         azure::account("work").unwrap().as_deref(),
         Some("me@contoso.com")
     );
+    let integration = omnifob_core::Integration::Azure(config.clone());
+    let snapshot = omnifob_core::providers::snapshot("work", &integration).unwrap();
+    assert_eq!(snapshot.sign_in, omnifob_core::providers::SignIn::Token);
+    assert_eq!(snapshot.account.as_deref(), Some("me@contoso.com"));
     // `fob login` keeps the sign-in only for the tenant it was made for.
     assert!(azure::session_matches("work", &config).unwrap());
     let home = azure_config(&format!(r#"tenant = "{HOME}""#));
