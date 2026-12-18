@@ -4893,8 +4893,9 @@ async fn exec_revokes_the_token_when_stopped() {
     }
 }
 
-/// `fob exec --revoke` exits with the command's whole 32-bit exit code on
-/// Windows, after revoking the token.
+/// `fob exec` exits with the command's whole 32-bit exit code on Windows,
+/// after revoking the token when it waits to, and with 127 for a command
+/// that is not found.
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread")]
 async fn exec_keeps_windows_exit_codes_above_255() {
@@ -4902,21 +4903,33 @@ async fn exec_keeps_windows_exit_codes_above_255() {
     mount_cloudflare(&server).await;
     let fob = cloudflare_fob("cf-exit-code", &server);
     fob.ok_with_stdin(&["login", "cf", "--token-stdin"], "boot-secret\n");
-    let output = fob
-        .command(&[
-            "exec",
-            "cf/acme/dev",
-            "--revoke",
-            "--",
-            "cmd",
-            "/c",
-            "exit 1000",
-        ])
-        .output()
-        .unwrap();
-    let (_, stderr) = texts(&output);
-    assert_eq!(output.status.code(), Some(1000), "{stderr}");
-    assert!(stderr.contains("fob: revoked the token"), "{stderr}");
+    for code in [255, 256, 1000] {
+        let exit = format!("exit {code}");
+        for revoke in [true, false] {
+            let mut args = vec!["exec", "cf/acme/dev"];
+            if revoke {
+                args.push("--revoke");
+            }
+            args.extend(["--", "cmd", "/c", &exit]);
+            let output = fob.command(&args).output().unwrap();
+            let (_, stderr) = texts(&output);
+            assert_eq!(output.status.code(), Some(code), "{args:?}: {stderr}");
+            assert_eq!(
+                stderr.contains("fob: revoked the token"),
+                revoke,
+                "{stderr}"
+            );
+        }
+    }
+    for revoke in [true, false] {
+        let mut args = vec!["exec", "cf/acme/dev"];
+        if revoke {
+            args.push("--revoke");
+        }
+        args.extend(["--", "fob-e2e-no-such-command"]);
+        let output = fob.command(&args).output().unwrap();
+        assert_eq!(output.status.code(), Some(127), "{args:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -30,11 +30,11 @@ Discovered profiles, which contain no secrets, are kept in `~/.local/state/omnif
 
 - Without a home directory, set `XDG_STATE_HOME` and `OMNIFOB_CONFIG` (or `XDG_CONFIG_HOME`): omnifob then refuses to start rather than keep its files in the current directory.
 - If `profiles.json` cannot be read, `fob sync` and `fob login` start over from no profiles and rewrite it, and `fob status` and `fob logout` carry on with a warning.
-- On Linux and macOS the state directory and the vault are readable by you only (`0700`, files `0600`), and every file in them is replaced atomically, so a concurrent `fob` never reads half of one.
+- On Linux and macOS the state directory and the vault are readable by you only (`0700`, files `0600`), and every file in them is replaced atomically, so a concurrent `fob` never reads half of one. The [audit log](agents.md#audit-log) is the exception: each entry is appended to it whole.
 
 ## Cached credentials
 
-- Credentials are cached until five minutes before they expire, and renewed in the background when a command uses them in the last quarter of their lifetime before that, so commands rarely wait for new ones. Credentials that last five minutes or less are fetched for each use.
+- Credentials are cached until five minutes before they expire, and renewed in the background when a command uses them once less than a quarter of their whole lifetime is left before those five minutes, so commands rarely wait for new ones: a one-hour credential renews in its last 20 minutes. For credentials that last 10 minutes or less, it starts halfway through the time they are handed out. Credentials that last five minutes or less are fetched for each use.
 - Cached credentials are used only for what they were asked for. After a change in the config that decides what the provider issues (a role, its session name or duration, a Region, scopes, a template's permissions, a command's arguments), or after signing in again, the next command gets new ones, without a `fob sync`. Changes to labels, browsers and console URLs keep them.
 - Credentials asked for with `--ttl` are not cached, so the next command gets the configured lifetime again.
 - A renewal in the background is skipped for roles that need a code each session (chained and console sign-ins' roles with `mfa_serial`, an IAM user's `no_session` roles and session when the user has `mfa_serial`); the next command that needs one asks for it.

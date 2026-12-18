@@ -493,8 +493,8 @@ pub(super) struct Stored {
     /// without an expiry.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) expires_at: Option<jiff::Timestamp>,
-    /// A GitHub App sign-in's refresh token, which renews the token and is
-    /// replaced each time.
+    /// The refresh token of an OAuth app with expiring user tokens, which
+    /// renews the token and is replaced each time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) refresh_token: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -643,9 +643,9 @@ fn parse_expiration(value: &str) -> Option<jiff::Timestamp> {
 }
 
 /// When `integration`'s sign-in ends, if it does, and whether it renews
-/// until then: while a GitHub App's refresh token is still valid, it renews
-/// automatically; once the refresh token itself has expired, it cannot renew
-/// and reports as expired.
+/// until then: while the refresh token of an OAuth app with expiring user
+/// tokens is still valid, it renews automatically; once the refresh token
+/// itself has expired, it cannot renew and reports as expired.
 pub fn sign_in_ends(integration: &str) -> anyhow::Result<Option<(jiff::Timestamp, bool)>> {
     let now = jiff::Timestamp::now();
     Ok(
@@ -715,7 +715,8 @@ pub async fn login(
     keep_token(integration, config, given, || Ok(())).await
 }
 
-/// A GitHub App sign-in's refresh token and when it expires.
+/// The refresh token of an OAuth app with expiring user tokens, and when it
+/// expires.
 pub(crate) struct Refresh {
     pub(crate) token: String,
     pub(crate) expires_at: Option<jiff::Timestamp>,
@@ -880,8 +881,8 @@ pub fn profile_id(integration: &str, login: &str) -> String {
 }
 
 /// One profile per integration, `<integration>/<login>/github`. The
-/// organisations are listed while signed in (renewing an expired GitHub App
-/// token first); a listing failure leaves them out rather than failing sync,
+/// organisations are listed while signed in (renewing an expired token
+/// first); a listing failure leaves them out rather than failing sync,
 /// while keychain/vault errors propagate.
 pub async fn discover(integration: &str, config: &GitHubConfig) -> Result<Vec<Profile>> {
     let login = config.username.clone();
