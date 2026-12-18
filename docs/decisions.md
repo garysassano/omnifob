@@ -1033,6 +1033,7 @@ The audit log, lock files and the vault's lock are opened in place rather than r
 
 - They are opened with `O_NOFOLLOW` on Unix: a symbolic link is refused, also one that appears after a check, so no line is appended elsewhere and no file created there. The audit log refused a link already, but checked before opening.
 - They are opened with `O_NONBLOCK` and must be regular files: a FIFO at the audit log's path made every command that records a use wait for a reader.
-- One that others can read is narrowed to its owner, as the audit log was already.
-- The state directory is the user's and private, so this guards against mistakes (a dotfiles manager's link, a leftover FIFO) more than against another user. Windows checks for a link before opening, since it follows one when opening.
+- On Unix it must belong to the user and have no other hard link, checked on the open file, before one that others can read is narrowed to its owner, as the audit log was already. Changing permissions or appending through another name would reach a file elsewhere.
+- Windows opens it with `FILE_FLAG_OPEN_REPARSE_POINT`, which opens a link or junction itself rather than its target, and refuses one from the open handle, so a link that appears after a look is refused too.
+- Only the file's own name is checked: `O_NOFOLLOW` covers the last part of a path alone. The directories above it are trusted, as the private state directory is. The state directory is the user's and private, so this guards against mistakes (a dotfiles manager's link, a leftover FIFO) more than against another user.
 - Each audit line is one append, and a test checks that eight threads recording at once leave whole lines.
