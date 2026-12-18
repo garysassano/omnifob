@@ -157,7 +157,7 @@ impl DpopKey {
 fn client(region: &str) -> aws_sdk_signin::Client {
     let config = aws_sdk_signin::Config::builder()
         .region(aws_sdk_signin::config::Region::new(region.to_string()))
-        .behavior_version(aws_sdk_signin::config::BehaviorVersion::latest());
+        .behavior_version(super::behavior_version());
     let config = super::aws_endpoint!(config, ENDPOINT_VARIABLE);
     aws_sdk_signin::Client::from_conf(config.build())
 }

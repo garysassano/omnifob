@@ -1077,3 +1077,11 @@ Each of the three worked out on its own whose credentials to use, and where a ru
 Two state directories can share one keychain: what is cached, signed in or revoked through one is seen by the other, since the generations live in the keychain (a test now covers a replaced sign-in, a forced refresh and a sign-out across two). The locks that serialize renewals and sign-in changes are files under the state directory, so they do not reach across.
 
 Moving them next to the keychain has no place to go: an OS keychain has no directory, and a fixed per-user path would ignore `XDG_STATE_HOME`, which is what tests, containers and sandboxes set to keep fob apart. The cost of two directories renewing at once is a refresh token spent twice, which ends in `fob login`, not in a wrong credential: the generation still invalidates what either cached. The secrets guide says to keep one state directory per keychain, as it says to keep one version.
+
+## 2026-12-18: AWS clients pin their SDK behavior version
+
+fob built its AWS clients with `BehaviorVersion::latest()`. The SDK releases of December 2026 (`aws-sdk-sts` 1.134, `aws-runtime` 1.12) tie a new default to behavior version `v2026_12_14`: on `ExpiredToken` the client invalidates the identity it resolved and retries, for credentials providers that can refresh. fob's clients hold fixed credentials, or carry a web identity token in the request, so the retry sends the refused values again, twice. fob already does what the retry is for: it starts a new IAM session, or gets a new web identity token. The mocks caught it as extra requests.
+
+- Every client takes its behavior version from one function in `providers/aws/mod.rs`, pinned to `v2026_11_17`, the behavior fob had.
+- AWS documents pinning as the way to keep earlier behavior. The constructor is deprecated, so the pin carries an `allow` and its reason, and a release that removes it fails to build, which forces a new decision rather than a silent change.
+- A retry classifier that forbids retrying `ExpiredToken` would have kept `latest()`, but a classifier sees a type-erased error, and reading its code means a downcast per operation fob calls.
