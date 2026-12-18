@@ -54,9 +54,10 @@ const SUFFIX: &str = ".sealed";
 /// replaced.
 const LOCK: &str = "vault.lock";
 /// Present while a re-key writes its files: `vault.json` and the sealed files
-/// staged beside their originals with [`STAGED`] added. Staged `vault.json`
-/// still there means the re-key did not commit, so the staged files are
-/// dropped; gone means it committed, so they replace the originals.
+/// staged beside their originals with [`STAGED`] added. It holds a
+/// [`Pending`] record, written before anything is staged; the header in
+/// place then says whether the re-key committed, so the staged files replace
+/// the originals, or not, so they are dropped.
 const REKEY_MARKER: &str = "rekey.pending";
 const STAGED: &str = ".rekey";
 /// Current vault format: AAD binds `format`, domain (`check` vs `secret`),
@@ -102,6 +103,20 @@ struct Header {
 }
 
 const KDF: &str = "pbkdf2-hmac-sha256";
+
+/// What a re-key is about to change, in [`REKEY_MARKER`]. Recovery decides
+/// from which of the two salts the header in place has, never from a file
+/// that is missing: a second interruption, or a write a power loss undid,
+/// could have removed that one either way.
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    /// The salt of the header being replaced.
+    old_salt: String,
+    /// The salt of the header replacing it.
+    new_salt: String,
+    /// Each sealed file re-sealed, relative to the vault's directory.
+    files: Vec<PathBuf>,
+}
 
 /// The store: its entries share one `Vault`, so the vault is unlocked
 /// once per process.
@@ -176,7 +191,9 @@ impl Vault {
     }
 
     /// Takes the vault's lock, shared or exclusive, until the file returned
-    /// is dropped. A re-key interrupted before is finished or undone first.
+    /// is dropped. Taken shared, a re-key interrupted before is finished or
+    /// undone first; taken exclusive, that is the caller's to do with
+    /// [`Vault::finish_rekey`].
     fn lock(&self, exclusive: bool) -> anyhow::Result<std::fs::File> {
         crate::files::create_private_dir(&self.dir)?;
         let path = self.dir.join(LOCK);
@@ -192,60 +209,109 @@ impl Vault {
                 .open(&path)
                 .with_context(|| format!("opening {}", path.display()))
         };
-        if !exclusive && self.dir.join(REKEY_MARKER).exists() {
+        let marker = self.dir.join(REKEY_MARKER);
+        loop {
+            let file = open()?;
+            if exclusive {
+                file.lock()
+            } else {
+                file.lock_shared()
+            }
+            .with_context(|| format!("locking {}", path.display()))?;
+            // Looked for once the lock is held: a re-key that stopped while
+            // this waited for it left the marker after any look before.
+            if exclusive || !try_exists(&marker)? {
+                return Ok(file);
+            }
+            drop(file);
             let file = open()?;
             file.lock()
                 .with_context(|| format!("locking {}", path.display()))?;
             self.finish_rekey()?;
         }
-        let file = open()?;
-        if exclusive {
-            file.lock()
-        } else {
-            file.lock_shared()
-        }
-        .with_context(|| format!("locking {}", path.display()))?;
-        Ok(file)
     }
 
     /// Finishes or undoes a re-key that stopped part-way, with the vault's
-    /// lock held exclusively.
+    /// lock held exclusively. The header in place decides: the new salt means
+    /// the re-key committed, the old one that it did not, and any other state
+    /// is refused rather than guessed at. Every directory the re-key touched
+    /// is synced before the marker goes, including those an earlier recovery
+    /// already changed, so a power loss cannot undo half of it.
     fn finish_rekey(&self) -> anyhow::Result<Option<Recovered>> {
         let marker = self.dir.join(REKEY_MARKER);
-        if !marker.exists() {
-            return Ok(None);
+        let text = match std::fs::read_to_string(&marker) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", marker.display())),
+        };
+        let refuse = |why: &str| {
+            anyhow::anyhow!(
+                "the encrypted vault in {} has an interrupted re-key that cannot be finished or undone safely: {why}; nothing was changed, and its files are as they were left",
+                self.dir.display()
+            )
+        };
+        let pending: Pending = serde_json::from_str(&text).map_err(|_| {
+            refuse(&format!(
+                "{} does not say what it changed",
+                marker.display()
+            ))
+        })?;
+        let mut files = Vec::with_capacity(pending.files.len());
+        for file in &pending.files {
+            // Only names inside the vault's directory, as a re-key writes them.
+            if !file
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
+            {
+                return Err(refuse(&format!(
+                    "{} names {}",
+                    marker.display(),
+                    file.display()
+                )));
+            }
+            files.push(self.dir.join(file));
         }
         let staged_header = self.dir.join(format!("{HEADER}{STAGED}"));
-        let mut staged = Vec::new();
-        for dir in self.sealed_dirs()? {
-            collect_staged(&dir, &mut staged)?;
-        }
-        let recovered = if staged_header.exists() {
-            for path in &staged {
-                remove_if_there(path)?;
+        let installed = self
+            .read_header()?
+            .ok_or_else(|| refuse(&format!("{HEADER} is missing")))?
+            .salt;
+        let recovered = if installed == pending.new_salt {
+            for path in &files {
+                let staged = staged(path);
+                if try_exists(&staged)? {
+                    std::fs::rename(&staged, path)
+                        .with_context(|| format!("renaming {} into place", staged.display()))?;
+                } else if !try_exists(path)? {
+                    return Err(refuse(&format!("{} is missing", path.display())));
+                }
             }
             remove_if_there(&staged_header)?;
-            sync_parents(staged.iter().chain([&staged_header]))?;
-            tracing::warn!(
-                "undid an interrupted re-key of the encrypted vault in {}: it still takes the old passphrase",
-                self.dir.display()
-            );
+            Recovered::RolledForward
+        } else if installed == pending.old_salt {
+            for path in &files {
+                remove_if_there(&staged(path))?;
+            }
+            remove_if_there(&staged_header)?;
             Recovered::RolledBack
         } else {
-            for path in &staged {
-                let target = path.with_extension("");
-                std::fs::rename(path, &target)
-                    .with_context(|| format!("renaming {} into place", path.display()))?;
-            }
-            sync_parents(&staged)?;
-            tracing::warn!(
+            return Err(refuse(&format!(
+                "{HEADER} is neither the header it replaced nor the one it wrote"
+            )));
+        };
+        sync_parents(files.iter().chain([&staged_header]))?;
+        crate::files::remove_durable(&marker)
+            .with_context(|| format!("removing {}", marker.display()))?;
+        match recovered {
+            Recovered::RolledBack => tracing::warn!(
+                "undid an interrupted re-key of the encrypted vault in {}: it still takes the old passphrase",
+                self.dir.display()
+            ),
+            Recovered::RolledForward => tracing::warn!(
                 "finished an interrupted re-key of the encrypted vault in {}: it takes the new passphrase",
                 self.dir.display()
-            );
-            Recovered::RolledForward
-        };
-        remove_if_there(&marker)?;
-        crate::files::sync_dir(&self.dir)?;
+            ),
+        }
         Ok(Some(recovered))
     }
 
@@ -723,6 +789,9 @@ pub fn rekey(
     };
 
     let _lock = vault.lock(true)?;
+    // Another re-key may have stopped part-way while this one asked for the
+    // passphrase; it is finished or undone before the salt is compared.
+    vault.finish_rekey()?;
     if vault.read_header()?.with_context(missing)?.salt != old_header.salt {
         bail!(
             "the encrypted vault in {} was re-keyed by another command meanwhile; run `fob vault passwd` again",
@@ -751,7 +820,7 @@ pub fn rekey(
         })?;
         resealed.push((path, seal(&new_key, &aad, &plain)?));
     }
-    stage(dir, &new_header, &resealed)?;
+    stage(dir, &old_header, &new_header, &resealed)?;
     commit(dir, &resealed)?;
 
     key_cache::delete(&old_header.salt);
@@ -767,8 +836,27 @@ pub fn rekey(
 
 /// Writes the marker, then the new header and every re-sealed file beside
 /// the ones they replace.
-fn stage(dir: &Path, header: &Header, resealed: &[(PathBuf, Vec<u8>)]) -> anyhow::Result<()> {
-    crate::files::write_private(&dir.join(REKEY_MARKER), b"")?;
+fn stage(
+    dir: &Path,
+    old: &Header,
+    header: &Header,
+    resealed: &[(PathBuf, Vec<u8>)],
+) -> anyhow::Result<()> {
+    let mut files = Vec::with_capacity(resealed.len());
+    for (path, _) in resealed {
+        files.push(
+            path.strip_prefix(dir)
+                .with_context(|| format!("{} is outside {}", path.display(), dir.display()))?
+                .to_path_buf(),
+        );
+    }
+    let pending = Pending {
+        old_salt: old.salt.clone(),
+        new_salt: header.salt.clone(),
+        files,
+    };
+    // On disk before anything is staged, so recovery always has it.
+    crate::files::write_durable(&dir.join(REKEY_MARKER), serde_json::to_vec(&pending)?)?;
     crate::files::write_private(
         &dir.join(format!("{HEADER}{STAGED}")),
         serde_json::to_vec_pretty(header)?,
@@ -811,8 +899,9 @@ fn commit(dir: &Path, resealed: &[(PathBuf, Vec<u8>)]) -> anyhow::Result<()> {
     // Every file is in place before the marker goes, which would otherwise
     // leave nothing to say that some still need renaming.
     sync_parents(resealed.iter().map(|(path, _)| path))?;
-    remove_if_there(&dir.join(REKEY_MARKER))?;
-    crate::files::sync_dir(dir)
+    crate::files::remove_durable(&dir.join(REKEY_MARKER))
+        .with_context(|| format!("removing {}", dir.join(REKEY_MARKER).display()))?;
+    Ok(())
 }
 
 fn staged(path: &Path) -> PathBuf {
@@ -821,21 +910,11 @@ fn staged(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The staged sealed files in `dir`.
-fn collect_staged(dir: &Path, out: &mut Vec<PathBuf>) -> anyhow::Result<()> {
-    let suffix = format!("{SUFFIX}{STAGED}");
-    let entries = match std::fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e).with_context(|| format!("reading {}", dir.display())),
-    };
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().ends_with(&suffix) && entry.path().is_file() {
-            out.push(entry.path());
-        }
-    }
-    Ok(())
+/// Whether `path` is there, where an error to find out is an error, not an
+/// answer.
+fn try_exists(path: &Path) -> anyhow::Result<bool> {
+    path.try_exists()
+        .with_context(|| format!("looking for {}", path.display()))
 }
 
 fn remove_if_there(path: &Path) -> anyhow::Result<()> {
@@ -1428,8 +1507,19 @@ mod tests {
         let path = crate::files::key_file(dir, STAGED_KEY, SUFFIX);
         let aad = secret_aad(super::super::SERVICE, &path).unwrap();
         let resealed = vec![(path, seal(&key, &aad, b"secret").unwrap())];
-        stage(dir, &header, &resealed).unwrap();
+        let old: Header =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(HEADER)).unwrap()).unwrap();
+        stage(dir, &old, &header, &resealed).unwrap();
         resealed
+    }
+
+    /// The staged files left in `dir`.
+    fn staged_left(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(STAGED))
+            .collect()
     }
 
     #[test]
@@ -1442,10 +1532,99 @@ mod tests {
             .unwrap();
         assert_eq!(secret, "secret");
         assert!(!dir.join(REKEY_MARKER).exists());
-        assert!(!dir.join(format!("{HEADER}{STAGED}")).exists());
-        let mut left = Vec::new();
-        collect_staged(&dir, &mut left).unwrap();
-        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(staged_left(&dir), Vec::<String>::new());
+    }
+
+    /// The staged header gone, as a rollback stopped part-way or a power
+    /// loss leaves it, is no sign the re-key committed: the header in place
+    /// still has the old salt, so the old passphrase still opens every secret.
+    #[test]
+    fn a_rekey_whose_staged_header_is_gone_is_undone() {
+        let scratch = scratch("rekey-no-staged-header");
+        let dir = scratch.0.join("vault");
+        let resealed = staged_rekey(&dir, "old-passphrase-1234", "new-passphrase-5678");
+        std::fs::remove_file(dir.join(format!("{HEADER}{STAGED}"))).unwrap();
+        let secret = entry(&dir, Some("old-passphrase-1234"), STAGED_KEY).get_password();
+        assert_eq!(secret.unwrap(), "secret");
+        assert!(!staged(&resealed[0].0).exists());
+        assert!(!dir.join(REKEY_MARKER).exists());
+    }
+
+    /// A recovery that renamed every file and stopped before the marker went
+    /// is finished by the next: nothing left to rename is no error.
+    #[test]
+    fn a_rekey_with_every_file_in_place_is_finished() {
+        let scratch = scratch("rekey-renamed");
+        let dir = scratch.0.join("vault");
+        let resealed = staged_rekey(&dir, "old-passphrase-1234", "new-passphrase-5678");
+        std::fs::rename(dir.join(format!("{HEADER}{STAGED}")), dir.join(HEADER)).unwrap();
+        std::fs::rename(staged(&resealed[0].0), &resealed[0].0).unwrap();
+        let secret = entry(&dir, Some("new-passphrase-5678"), STAGED_KEY).get_password();
+        assert_eq!(secret.unwrap(), "secret");
+        assert!(!dir.join(REKEY_MARKER).exists());
+    }
+
+    /// A header that is neither the one replaced nor the one written, or a
+    /// marker that does not say what the re-key changed, is refused, and
+    /// every file stays as it was.
+    #[test]
+    fn a_rekey_that_cannot_be_told_apart_is_refused() {
+        let scratch = scratch("rekey-ambiguous");
+        let dir = scratch.0.join("vault");
+        let resealed = staged_rekey(&dir, "old-passphrase-1234", "new-passphrase-5678");
+        let marker = dir.join(REKEY_MARKER);
+        let mut pending: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&marker).unwrap()).unwrap();
+        pending["old_salt"] = "c29tZXRoaW5nIGVsc2U=".into();
+        for text in [pending.to_string(), String::new()] {
+            std::fs::write(&marker, &text).unwrap();
+            let e = entry(&dir, Some("old-passphrase-1234"), STAGED_KEY)
+                .get_password()
+                .unwrap_err();
+            assert!(
+                e.to_string().contains("cannot be finished or undone"),
+                "{e}"
+            );
+            assert!(marker.exists());
+            assert!(staged(&resealed[0].0).exists());
+            assert!(dir.join(format!("{HEADER}{STAGED}")).exists());
+        }
+    }
+
+    /// A delete that waited for the lock while a re-key ran, which stopped
+    /// right after it put its header in place, finishes that re-key before
+    /// deleting: the delete is not undone by a recovery after it.
+    #[test]
+    fn a_waiting_delete_finishes_a_rekey_that_stopped_first() {
+        let scratch = scratch("rekey-waiting-delete");
+        let dir = scratch.0.join("vault");
+        let new = "new-passphrase-5678";
+        staged_rekey(&dir, "old-passphrase-1234", new);
+        let marker = dir.join(REKEY_MARKER);
+        let pending = std::fs::read(&marker).unwrap();
+        // The re-key holds the lock; the delete arrives before its marker.
+        let lock = std::fs::File::open(dir.join(LOCK)).unwrap();
+        lock.lock().unwrap();
+        std::fs::remove_file(&marker).unwrap();
+        let target = dir.clone();
+        let waiter =
+            std::thread::spawn(move || entry(&target, Some(new), STAGED_KEY).delete_credential());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !waiter.is_finished(),
+            "the delete did not wait for the lock"
+        );
+        // The re-key writes its marker, puts its header in place and stops.
+        std::fs::write(&marker, pending).unwrap();
+        std::fs::rename(dir.join(format!("{HEADER}{STAGED}")), dir.join(HEADER)).unwrap();
+        drop(lock);
+        waiter.join().unwrap().unwrap();
+        assert!(!marker.exists());
+        let read = entry(&dir, Some(new), STAGED_KEY).get_password();
+        assert!(
+            matches!(read, Err(keyring_core::Error::NoEntry)),
+            "{read:?}"
+        );
     }
 
     #[test]
