@@ -1026,3 +1026,13 @@ Atomic writes go through a synced temporary file and a rename, so a stopped proc
 - **A re-key's marker is a record** of the old and new salts and the files it re-seals, written and synced before anything is staged. Recovery decides from the header in place: the new salt finishes the re-key, the old one undoes it, and anything else is refused with every file left as it is. It never decides from a file being missing, which a rollback stopped part-way, or a write a power loss undid, can cause either way. It syncs every directory the re-key touched before the record goes, including those an earlier recovery already changed.
 - **The marker is looked for under the vault's lock**: a command that waited for the lock while a re-key ran, and that re-key stopped, finishes or undoes it before reading, writing or deleting. A delete could otherwise be undone by the recovery after it.
 - Windows is left as it is: the standard library cannot open a directory to sync it, and NTFS journals renames, so there a power loss can lose a rename the file system had not yet written. A file system that cannot sync a directory (some network ones) is taken at its word, with the same risk.
+
+## 2026-12-18: State files opened in place are regular files of the user's own
+
+The audit log, lock files and the vault's lock are opened in place rather than replaced, so what sits at their path is what gets written to or created.
+
+- They are opened with `O_NOFOLLOW` on Unix: a symbolic link is refused, also one that appears after a check, so no line is appended elsewhere and no file created there. The audit log refused a link already, but checked before opening.
+- They are opened with `O_NONBLOCK` and must be regular files: a FIFO at the audit log's path made every command that records a use wait for a reader.
+- One that others can read is narrowed to its owner, as the audit log was already.
+- The state directory is the user's and private, so this guards against mistakes (a dotfiles manager's link, a leftover FIFO) more than against another user. Windows checks for a link before opening, since it follows one when opening.
+- Each audit line is one append, and a test checks that eight threads recording at once leave whole lines.

@@ -1034,12 +1034,7 @@ const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 fn open_lock(name: &str) -> anyhow::Result<(std::fs::File, std::path::PathBuf)> {
     let path = lock_dir()?.join(lock_file_name(name));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("opening {}", path.display()))?;
+    let file = crate::files::open_private(&path, crate::files::Open::Lock)?;
     Ok((file, path))
 }
 

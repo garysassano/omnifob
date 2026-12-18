@@ -44,28 +44,12 @@ pub fn record(entry: &Entry<'_>) -> anyhow::Result<()> {
     }
     let mut line = serde_json::to_vec(entry)?;
     line.push(b'\n');
-    // The log is appended to in place, so a link at its path would send
-    // every line elsewhere.
-    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-        anyhow::bail!(
-            "{} is a symbolic link; not writing the audit log through it",
-            path.display()
-        );
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).append(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&path)?;
-    // A log created before, or by hand, readable by others is narrowed.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = file.metadata()?.permissions().mode();
-        if mode & 0o077 != 0 {
-            file.set_permissions(std::fs::Permissions::from_mode(mode & 0o600))?;
-        }
-    }
+    // Appended to in place, so a link at its path would send every line
+    // elsewhere; `open_private` refuses one, and narrows a log created
+    // before, or by hand, that others can read.
+    let mut file = crate::files::open_private(&path, crate::files::Open::Append)?;
+    // One write per line: with `O_APPEND`, lines from processes recording
+    // at once are never interleaved.
     file.write_all(&line)?;
     Ok(())
 }
@@ -116,6 +100,71 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Many commands recording at once leave one whole line each.
+    #[test]
+    fn concurrent_lines_stay_whole() {
+        let dir = std::env::temp_dir().join(format!("omnifob-audit-many-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let context = crate::Context::builder().state_dir(&dir).build();
+        let profile = "p".repeat(3000);
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                let (context, profile) = (context.clone(), &profile);
+                scope.spawn(move || {
+                    let _entered = context.enter();
+                    for _ in 0..50 {
+                        record(&Entry {
+                            timestamp: Timestamp::from_second(thread).unwrap(),
+                            command: "exec",
+                            profile,
+                            integration: "a",
+                            agent: None,
+                            via: "env",
+                            expires_at: None,
+                            token_id: None,
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        let _entered = context.enter();
+        let text = std::fs::read_to_string(file().unwrap()).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 400);
+        assert!(lines.iter().all(|l| l["profile"] == profile.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_log_is_refused_and_left_alone() {
+        let dir = std::env::temp_dir().join(format!("omnifob-audit-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let context = crate::Context::builder().state_dir(&dir).build();
+        let _entered = context.enter();
+        let path = file().unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let elsewhere = dir.join("elsewhere");
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        let entry = Entry {
+            timestamp: Timestamp::from_second(0).unwrap(),
+            command: "exec",
+            profile: "a/b/c",
+            integration: "a",
+            agent: None,
+            via: "env",
+            expires_at: None,
+            token_id: None,
+        };
+        assert!(record(&entry).is_err());
+        assert!(!elsewhere.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

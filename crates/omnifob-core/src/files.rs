@@ -238,6 +238,69 @@ fn parent(path: &Path) -> &Path {
     }
 }
 
+/// How [`open_private`] opens a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Open {
+    /// To add lines at its end, as the audit log is.
+    Append,
+    /// To hold a lock on: written to never, and never truncated.
+    Lock,
+}
+
+/// Opens one of omnifob's own files in place, creating it readable by its
+/// owner only, and only as a regular file. A symbolic link at `path` is
+/// refused without being followed, even one that appears after a check, so
+/// nothing is created or appended elsewhere; anything else that is not a
+/// regular file (a FIFO would block the open) is refused at once. A file
+/// that others can read is narrowed to its owner.
+pub fn open_private(path: &Path, how: Open) -> anyhow::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    match how {
+        Open::Append => options.create(true).append(true),
+        Open::Lock => options.create(true).truncate(false).write(true),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    // Windows follows a link when opening; it is checked for first.
+    #[cfg(not(unix))]
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        anyhow::bail!("{} is a symbolic link; not opening it", path.display());
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            anyhow::bail!("{} is a symbolic link; not opening it", path.display())
+        }
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+            anyhow::bail!("{} is not a regular file; not opening it", path.display())
+        }
+        Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("reading {}", path.display()))?;
+    if !metadata.is_file() {
+        anyhow::bail!("{} is not a regular file; not opening it", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = metadata.permissions().mode();
+        if mode & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(mode & 0o700))
+                .with_context(|| format!("making {} private", path.display()))?;
+        }
+    }
+    Ok(file)
+}
+
 /// Where a symbolic link that points at nothing yet would lead, or `path`
 /// itself when it is no link.
 fn dangling_target(path: &Path) -> PathBuf {
@@ -360,6 +423,52 @@ fn retry<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_opens_take_only_a_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("open-private");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for how in [Open::Append, Open::Lock] {
+            let file = dir.join("own");
+            open_private(&file, how).unwrap();
+            assert_eq!(mode(&file), 0o600);
+            // Readable by others before: narrowed.
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            open_private(&file, how).unwrap();
+            assert_eq!(mode(&file), 0o600);
+            std::fs::remove_file(&file).unwrap();
+
+            // A link, dangling or not, is refused and nothing is created.
+            let target = dir.join("elsewhere");
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let e = open_private(&link, how).unwrap_err().to_string();
+            assert!(e.contains("symbolic link"), "{e}");
+            assert!(!target.exists());
+            std::fs::write(&target, "kept").unwrap();
+            assert!(open_private(&link, how).is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+            std::fs::remove_file(&link).unwrap();
+            std::fs::remove_file(&target).unwrap();
+
+            // A FIFO without a reader is refused at once instead of blocking.
+            let fifo = dir.join("fifo");
+            let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path this test owns.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let e = open_private(&fifo, how).unwrap_err().to_string();
+            assert!(e.contains("not a regular file"), "{e}");
+            std::fs::remove_file(&fifo).unwrap();
+
+            let sub = dir.join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            assert!(open_private(&sub, how).is_err());
+            std::fs::remove_dir(&sub).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn durable_writes_and_removals() {
