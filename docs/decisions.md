@@ -1062,3 +1062,12 @@ Each of the three worked out on its own whose credentials to use, and where a ru
 - A **profile from `fob exec` or `fob use`** counts for all three. For git it comes after the username git sends, which is set for the directory or written in the URL: a script started with one account may still push to another's repository.
 - gh's command line is read **as gh reads it** (`gh/target.rs`, from `gh help reference` and the source at 2.107): a URL before `-R`, anything named before `GH_REPO`, every name under github.com as github.com, aliases that stand for aliases. Only the argument that is a repository or something in one is looked at, so a URL in a search or a template is no Enterprise host. The table of flags that take a value needs a look when gh adds commands; an unknown flag before the repository is the risk.
 - Not changed: git without a username still uses the only account that can be read, with a warning about the other, since nobody named that one.
+
+## 2026-12-18: An IAM user's key belongs to the account it was synced for
+
+`fob login` on an `aws-iam` integration replaces the stored key, and nothing tied the new key to the account the session profile was synced for. A key of another account served `<integration>/<account>/session` with that other account's credentials, and with the profile still naming the first account, until the next sync.
+
+- The stored key carries the account `GetCallerIdentity` named at `fob login`, which the login already asked for, so the check costs no call.
+- The **session profile** is refused before any STS call when the two differ, with a hint to run `fob sync`, as an `aws-login` integration already is when its sign-in changed account.
+- **Roles** are not checked: their ARN names their account, and STS decides whether the key's user may assume them, so a key of another account that may is no mistake.
+- A key stored without its account (before 0.30) reads as stored by an older release, which asks for `fob login` again. Keeping it and asking STS once would have been a second code path for a short time, against signing in once.

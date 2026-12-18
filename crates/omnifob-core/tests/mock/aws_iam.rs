@@ -350,6 +350,78 @@ async fn credentials_carry_the_account_id() {
     assert_eq!(creds.env["AWS_ACCOUNT_ID"], "222222222222");
 }
 
+/// A key replaced by one of another account does not serve the session
+/// profile synced for the first, and asks STS for nothing; a sync finds the
+/// new account's.
+#[tokio::test]
+async fn a_key_of_another_account_does_not_serve_the_synced_session() {
+    let (_guard, server) = setup().await;
+    let (config, session, _) = whole_config("swapped");
+    let iam = integration(&config, "swapped");
+    login(&server, "swapped", &iam).await;
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetCallerIdentity"))
+        .respond_with(sts(
+            "GetCallerIdentity",
+            "<Arn>arn:aws:iam::999999999999:user/other</Arn><UserId>AIDAOTHER</UserId><Account>999999999999</Account>",
+        ))
+        .mount(&server)
+        .await;
+    aws::iam::login("swapped", &iam, "AKIAOTHER", "other-secret")
+        .await
+        .unwrap();
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetSessionToken"))
+        .respond_with(sts("GetSessionToken", &temporary("ASIAOTHER")))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let err = providers::credentials(&config, &session, true, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("another account"), "{err}");
+    assert!(err.contains("fob sync"), "{err}");
+
+    let profiles = aws::iam::discover("swapped", &iam).await.unwrap();
+    assert_eq!(profiles[0].id, "swapped/999999999999/session");
+    let creds = providers::credentials(&config, &profiles[0], true, None)
+        .await
+        .unwrap();
+    assert_eq!(creds.env["AWS_ACCOUNT_ID"], "999999999999");
+}
+
+/// A key stored before its account was recorded reads as from an older
+/// release, which asks for `fob login` again.
+#[tokio::test]
+async fn a_key_stored_without_its_account_asks_to_sign_in_again() {
+    let (_guard, _server) = setup().await;
+    let (config, session, _) = whole_config("older");
+    omnifob_core::store::set(
+        "aws-iam/older/key",
+        &serde_json::json!({ "access_key_id": "AKIAOLD", "secret_access_key": "s" }),
+    )
+    .unwrap();
+    let snapshot = providers::snapshot("older", config.integration("older").unwrap()).unwrap();
+    assert!(
+        matches!(
+            snapshot.sign_in,
+            providers::SignIn::SignedOut(providers::SignedOutReason::OlderRelease)
+        ),
+        "{:?}",
+        snapshot.sign_in
+    );
+    let err = providers::credentials(&config, &session, true, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("fob login older"), "{err}");
+}
+
 #[tokio::test]
 async fn a_ttl_request_leaves_the_cache_alone() {
     let (_guard, server) = setup().await;
