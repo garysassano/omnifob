@@ -74,7 +74,13 @@ impl App {
         // Only once the URL reached the user: a browser that did not start
         // or a clipboard that refused handed nothing out.
         record_use(&profile.id);
-        self.audit(&profile, via, creds.expires_at, None);
+        self.audit(
+            &profile,
+            omnifob_core::audit::Event::Handed,
+            via,
+            creds.expires_at,
+            None,
+        );
         Ok(())
     }
 }

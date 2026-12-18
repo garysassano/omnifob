@@ -408,21 +408,17 @@ pub(crate) async fn handle_request(
         .map_err(|e| ErrResponse::from_anyhow(&anyhow::Error::from(e)))?;
     let token = extract_token(&profile.id, &creds, request.registry_name.as_deref())?;
     crate::record_use(&profile.id);
-    if config.audit.enabled {
-        let entry = omnifob_core::audit::Entry {
-            timestamp: Timestamp::now(),
+    crate::exec::audit(
+        &config,
+        crate::exec::Audited {
             command: "cargo-credential",
-            profile: &profile.id,
-            integration: &profile.integration,
-            agent: crate::agent::marker(),
+            profile: &profile,
+            event: omnifob_core::audit::Event::Handed,
             via: "cargo-credential",
             expires_at: creds.expires_at,
             token_id: creds.token_id.as_deref(),
-        };
-        if let Err(e) = omnifob_core::audit::record(&entry) {
-            tracing::warn!("could not write the audit log: {e:#}");
-        }
-    }
+        },
+    );
     let cache = match creds.expires_at {
         Some(at) => CacheControl::Expires {
             expiration: at.as_second(),

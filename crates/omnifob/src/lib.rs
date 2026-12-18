@@ -700,8 +700,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             if agent::active() {
                 return Err(agent::refuse_to_print(&profile.id));
             }
-            let creds = app.credentials(&profile, !no_cache, ttl, "shell").await?;
-            print!("{}", shell::export(shell, &profile.id, &creds, &previous)?);
+            let creds = app.credentials(&profile, !no_cache, ttl).await?;
+            let exports = shell::export(shell, &profile.id, &creds, &previous)?;
+            let token_id = creds.token_id.as_deref();
+            let handed = omnifob_core::audit::Event::Handed;
+            app.audit(&profile, handed, "shell", creds.expires_at, token_id);
+            print!("{exports}");
             eprintln!("fob: using {}{}", profile.id, expiry_note(&creds));
         }
         Command::Exec {
@@ -758,16 +762,15 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                     handed.push("env");
                 }
                 handed.extend(via.iter().copied());
-                app.audit(
-                    &profile,
-                    &handed.join(", "),
-                    creds.expires_at,
-                    creds.token_id.as_deref(),
-                );
+                let handed = handed.join(", ");
+                let audit = |event| {
+                    let token_id = creds.token_id.as_deref();
+                    app.audit(&profile, event, &handed, creds.expires_at, token_id);
+                };
                 if via.is_empty() {
-                    return exec(&profile, &creds, &command);
+                    return exec(&profile, &creds, &command, audit);
                 }
-                exec::run_to_end(&profile, &creds, &command, provision).await
+                exec::run_to_end(&profile, &creds, &command, provision, audit).await
             }
             .await;
             // As `env` does: 125 when fob fails, so it is not mistaken for the
@@ -860,8 +863,23 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 CredsFormat::Fnox => "fnox",
                 _ => "credential-process",
             };
-            let creds = app.credentials(&profile, !no_cache, ttl, via).await?;
-            println!("{}", creds_output(&profile, &creds, format)?);
+            // Refused before anything is fetched where no credentials of the
+            // profile's could fit; a command integration's are checked as
+            // they come, since its program may print AWS variables.
+            if matches!(format, CredsFormat::CredentialProcess)
+                && !profile.target.is_aws()
+                && !matches!(profile.target, omnifob_core::Target::Command { .. })
+            {
+                bail!("{} is not an AWS profile", profile.id);
+            }
+            let creds = app.credentials(&profile, !no_cache, ttl).await?;
+            // Recorded once the output is ready: a failed conversion hands
+            // nothing over.
+            let output = creds_output(&profile, &creds, format)?;
+            let token_id = creds.token_id.as_deref();
+            let handed = omnifob_core::audit::Event::Handed;
+            app.audit(&profile, handed, via, creds.expires_at, token_id);
+            println!("{output}");
         }
         Command::Revoke { all: true, .. } => app.revoke_all().await?,
         Command::Revoke { profile, by, .. } => {

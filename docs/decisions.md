@@ -1037,3 +1037,14 @@ The audit log, lock files and the vault's lock are opened in place rather than r
 - Windows opens it with `FILE_FLAG_OPEN_REPARSE_POINT`, which opens a link or junction itself rather than its target, and refuses one from the open handle, so a link that appears after a look is refused too.
 - Only the file's own name is checked: `O_NOFOLLOW` covers the last part of a path alone. The directories above it are trusted, as the private state directory is. The state directory is the user's and private, so this guards against mistakes (a dotfiles manager's link, a leftover FIFO) more than against another user.
 - Each audit line is one append, and a test checks that eight threads recording at once leave whole lines.
+
+## 2026-12-18: An audit entry names its event
+
+Every audit line read as a handout, but `fob exec` wrote it before starting the command, so a command that was not found left the same line as one that ran; a token for one command left no trace of its deletion; and Cargo built its entry apart from the rest.
+
+- Each line has an **`event`**: `handed` as the credentials reach whoever asked, `launch` before a command starts with them, `launch-failed` after a launch that did not start, and `revoked` or `revoke-failed` after a command that had a token for it alone. git's entry is written once git has the answer, as the console's is once the clipboard or browser took the URL.
+- `handed` is written once what is handed over is ready, with that output's expiry: a conversion that fails (credentials a format cannot take) records nothing, and an EKS token is recorded with its own end, not that of the session that signed it. `fob creds --format credential-process` refuses a profile that can never be AWS before fetching anything; a command integration's output is checked as it comes, since its program may print AWS variables.
+- `launch` is written just before the start, once the setup before it (Ctrl-C handling, endpoints) has worked, so a setup error leaves no `launch` without its outcome. On Windows the start and the wait are separate, so failing to wait for a command that started is an error, not `launch-failed`.
+- On Unix, `fob exec` without endpoints becomes the command, which keeps signals and exit codes exactly the command's. Recording its exit would mean waiting for it instead, so only a start that fails adds a line.
+- Endpoint renewals during a command are not recorded: they hand the same command fresh credentials of the same profile, and counting them would add a write per renewal for little.
+- Every entry goes through one constructor, Cargo's included. Logging stays opt-in and a failed write never stops a command. fob does not rotate the log: nothing has needed it, and a rotation would need its own story for concurrent appends.

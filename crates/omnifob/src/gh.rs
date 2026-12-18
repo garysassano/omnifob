@@ -1304,7 +1304,7 @@ impl App {
             }
             cmd.env_remove(omnifob_core::context::VAULT_PASSPHRASE_VAR);
             cmd.env(SHIM_DEPTH_VAR, &next_depth);
-            return crate::exec::run_replacing(cmd, &gh.display().to_string());
+            return crate::exec::run_replacing(cmd, &gh.display().to_string(), |_| {});
         }
         let target = resolve_target(
             &checked,
@@ -1318,7 +1318,7 @@ impl App {
                 cmd.args(args);
                 cmd.env_remove(omnifob_core::context::VAULT_PASSPHRASE_VAR);
                 cmd.env(SHIM_DEPTH_VAR, &next_depth);
-                return crate::exec::run_replacing(cmd, &gh.display().to_string());
+                return crate::exec::run_replacing(cmd, &gh.display().to_string(), |_| {});
             }
             TargetHost::GitHubOwners(owners) => owners,
             TargetHost::GitHub => Vec::new(),
@@ -1383,7 +1383,7 @@ impl App {
         };
         let creds = github::credentials(&profile.integration, c).await?;
         crate::record_use(&profile.id);
-        self.audit(&profile, "env", creds.expires_at, None);
+        let audit = |event| self.audit(&profile, event, "env", creds.expires_at, None);
         tracing::debug!("gh runs as {id}");
         let token = creds.env["GH_TOKEN"].clone();
         let mut cmd = Command::new(&gh);
@@ -1400,7 +1400,7 @@ impl App {
         cmd.env("GH_TOKEN", token);
         cmd.env(SHIM_DEPTH_VAR, &next_depth);
         cmd.env("OMNIFOB_PROFILE", id);
-        crate::exec::run_replacing(cmd, &gh.display().to_string())
+        crate::exec::run_replacing(cmd, &gh.display().to_string(), audit)
     }
 
     /// The synced profile with id `id`.
