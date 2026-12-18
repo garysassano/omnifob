@@ -702,11 +702,9 @@ mod wsl {
                 ),
                 e => anyhow!("Windows DPAPI: powershell.exe {e}"),
             })?;
+        // Not what it printed: an error from DPAPI can quote its input.
         if !done.status.success() {
-            bail!(
-                "Windows DPAPI failed: {}",
-                String::from_utf8_lossy(&done.stderr).trim()
-            );
+            bail!("Windows DPAPI failed: powershell.exe {}", done.status);
         }
         Ok(String::from_utf8(done.stdout)?.trim().to_string())
     }
@@ -779,9 +777,10 @@ mod wsl {
             assert_eq!(out.unwrap(), "Zm9v");
 
             let mut failing = Command::new("sh");
-            failing.args(["-c", "echo nope >&2; exit 3"]);
-            let e = super::run(failing, "", Duration::from_secs(10)).unwrap_err();
-            assert!(e.to_string().contains("nope"), "{e}");
+            failing.args(["-c", "cat; echo SYNTHETIC_SECRET >&2; exit 3"]);
+            let e = super::run(failing, "SYNTHETIC_SECRET", Duration::from_secs(10)).unwrap_err();
+            assert!(e.to_string().contains("exit status: 3"), "{e}");
+            assert!(!format!("{e:#?}").contains("SYNTHETIC_SECRET"), "{e:#?}");
 
             let mut hung = Command::new("sleep");
             hung.arg("30");
