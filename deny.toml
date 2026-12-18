@@ -16,8 +16,9 @@ ignore = [
   # zbus 6 absorbed zbus_names, zvariant and zvariant_derive, so their zbus 5
   # releases are marked unmaintained. They come only from the Linux Secret
   # Service keyring store (zbus-secret-service-keyring-store -> secret-service
-  # -> zbus 5), and no stable release of those moves to zbus 6 yet. Drop these
-  # entries once one does.
+  # -> zbus 5). secret-service 6.0.0 moved to zbus 6, but the keyring store's
+  # latest release (1.0.1) still requires secret-service 5. Drop these entries
+  # once a store release takes secret-service 6.
   { id = "RUSTSEC-2026-0370", reason = "zvariant: merged into zbus 6; only reachable through secret-service on zbus 5" },
   { id = "RUSTSEC-2026-0371", reason = "zbus_names: merged into zbus 6; only reachable through secret-service on zbus 5" },
   { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: merged into zbus 6; only reachable through secret-service on zbus 5" },
