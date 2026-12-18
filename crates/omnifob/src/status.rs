@@ -301,15 +301,16 @@ impl From<omnifob_core::Error> for Failure {
     }
 }
 
-/// A check's result as JSON: `ok`, `detail`, and a failure's `code`.
 /// A row of `fob check --json`: what was checked, by its `profile` or
-/// `integration` key, which no value of a failure replaces.
+/// `integration` key, which no value of a failure replaces. A failed
+/// profile's row may carry `integration` too: the integration it uses.
 fn check_row(what: &str, is_profile: bool, result: &Result<String, Failure>) -> serde_json::Value {
     let mut row = check_json(result);
     row[if is_profile { "profile" } else { "integration" }] = what.into();
     row
 }
 
+/// A check's result as JSON: `ok`, `detail`, and a failure's `code`.
 fn check_json(result: &Result<String, Failure>) -> serde_json::Value {
     match result {
         Ok(detail) => json!({ "ok": true, "detail": detail }),
