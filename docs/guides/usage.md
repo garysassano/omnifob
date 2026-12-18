@@ -83,7 +83,7 @@ It hands the command no stale variables:
 
 `fob use` clears the same variables from the shell.
 
-`fob exec` exits with the command's status, or with 125 when fob itself fails (a config that does not load included), 127 when the command is not found and 126 when it cannot run, as `env` does. Leaving the profile list or a sign-in with `Esc` or `Ctrl+C` gives 130. A Windows exit code too large for the 0 to 255 range is reported as 1 when its low byte would read as success in the runs fob waits for: `--revoke`, `--server`, `--token-file`, and Azure and Google profiles unless `--no-server`. Other `fob exec` runs pass it on whole.
+`fob exec` exits with the command's status, or with 125 when fob itself fails (a config that does not load included), 127 when the command is not found and 126 when it cannot run, as `env` does. Leaving the profile list or a sign-in with `Esc` or `Ctrl+C` gives 130. On Windows, whose exit codes are 32-bit, the command's code is passed on whole, also in the runs fob waits for to clean up afterwards (`--revoke`, `--server`, `--token-file`, and Azure and Google profiles unless `--no-server`).
 
 For SDKs that read no token from the environment (Azure's `DefaultAzureCredential`, Google's Application Default Credentials, long-running AWS processes), `fob exec` also serves credentials from a local endpoint; see [Other tools](other-tools.md#sdks-that-read-no-token-from-the-environment).
 

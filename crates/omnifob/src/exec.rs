@@ -614,8 +614,9 @@ fn command_env(profile: &Profile, creds: &Credentials) -> (Vec<String>, Vec<(Str
 }
 
 /// The exit code that reports a command's `status`: its own code where it
-/// fits in a byte. A larger code (Windows has 32-bit ones) whose low byte is
-/// 0 would read as success, so it becomes 1.
+/// fits in a byte. A larger one whose low byte is 0 would read as success,
+/// so it becomes 1; on Windows, whose codes are 32-bit, fob exits with the
+/// whole code instead (see [`WHOLE_EXIT_CODE`] and [`run_replacing`]).
 fn exit_code(status: std::process::ExitStatus) -> ExitCode {
     #[cfg(unix)]
     if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
