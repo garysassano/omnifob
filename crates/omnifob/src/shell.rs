@@ -197,7 +197,9 @@ fn script(shell: Shell) -> &'static str {
   esac
 }
 if [ -n "${ZSH_VERSION:-}" ]; then
-  eval "$(COMPLETE=zsh command fob)"
+  if (( ${+functions[compdef]} )); then
+    eval "$(COMPLETE=zsh command fob)"
+  fi
 elif [ -n "${BASH_VERSION:-}" ]; then
   eval "$(COMPLETE=bash command fob)"
 fi
