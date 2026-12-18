@@ -3738,6 +3738,81 @@ fn credentials_fetched_across_a_revoke_are_not_reused() {
     assert_eq!(count(), 4);
 }
 
+/// The same across two state directories sharing a keychain: a command in
+/// one that was fetching when everything was revoked from the other caches
+/// its result late, and neither directory hands it out again.
+#[cfg(unix)]
+#[test]
+fn a_late_result_across_state_directories_is_not_reused() {
+    let fob = Fob::new("revoke-late-roots");
+    let (runs, go) = (fob.root.join("runs"), fob.root.join("go"));
+    let helper = fob.root.join("helper");
+    // The first run waits for `go`; each result names its run.
+    std::fs::write(
+        &helper,
+        format!(
+            r#"echo run >> '{runs}'
+n=$(($(wc -l < '{runs}')))
+if [ "$n" -eq 1 ]; then while [ ! -e '{go}' ]; do sleep 0.05; done; fi
+echo "{{\"env\":{{\"T\":\"run-$n\"}},\"expires_at\":\"2100-01-01T00:00:00Z\"}}"
+"#,
+            runs = runs.display(),
+            go = go.display()
+        ),
+    )
+    .unwrap();
+    fob.write_config(&format!(
+        "[integrations.c]\ntype = \"command\"\nname = \"h\"\ncommand = ['/bin/sh', '{}']\n",
+        helper.display()
+    ));
+    let in_root = |state: &str, args: &[&str]| {
+        let mut command = fob.command(args);
+        command.env("XDG_STATE_HOME", fob.root.join(state));
+        command
+    };
+    let handed = |state: &str| {
+        let output = in_root(state, &["creds", "c/default/h"]).output().unwrap();
+        assert!(output.status.success(), "{:?}", texts(&output));
+        let stdout = texts(&output).0;
+        let run = stdout.split("run-").nth(1).expect("a run");
+        run.chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+    };
+    let count = || std::fs::read_to_string(&runs).map_or(0, |s| s.lines().count());
+    for state in ["state", "state-2"] {
+        assert!(in_root(state, &["sync"]).status().unwrap().success());
+    }
+
+    let slow = in_root("state", &["creds", "c/default/h"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while count() == 0 {
+        assert!(std::time::Instant::now() < deadline, "the helper never ran");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(
+        in_root("state-2", &["revoke", "--all"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(handed("state-2"), "2");
+    std::fs::write(&go, "").unwrap();
+    let late = slow.wait_with_output().unwrap();
+    assert!(late.status.success());
+    assert!(texts(&late).0.contains("run-1"), "{:?}", texts(&late));
+    // The late result took the new one's place under the same key, so the
+    // next command fetches once more; neither hands out run 1.
+    let next = handed("state");
+    assert_ne!(next, "1");
+    assert_eq!(handed("state-2"), next);
+    assert_eq!(handed("state"), next);
+    assert_eq!(count(), 3);
+}
+
 #[test]
 fn import_brings_in_console_sign_ins_and_skips_what_the_config_would_refuse() {
     let fob = Fob::new("import-aws");
