@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use keyring_core::api::{CredentialApi, CredentialStoreApi};
 use keyring_core::{Credential, CredentialStore, Entry, Error, Result};
 
-use super::wsl::tests::FAKE_DPAPI;
+use super::wsl::tests::{FAKE_DPAPI, SEALING_OFF};
 use super::{Keychain, SERVICE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,11 +206,37 @@ impl Setup {
     fn vault_dir(&self) -> PathBuf {
         self.dir.join("state/vault")
     }
+
+    /// Makes each unsealing note `started`, then wait for `resume`.
+    fn pause_unsealing(&self) {
+        let fake = self.dir.join("powershell.sh");
+        let script = std::fs::read_to_string(&fake).unwrap().replace(
+            "cat\n",
+            &format!(
+                "if [ $op = unprotect ]; then touch '{0}/started'; \
+                 while [ ! -e '{0}/resume' ]; do sleep 0.01; done; fi\ncat\n",
+                self.dir.display()
+            ),
+        );
+        std::fs::write(fake, script).unwrap();
+    }
+
+    fn wait_for(&self, file: &str) {
+        let started = std::time::Instant::now();
+        while !self.dir.join(file).exists() {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "no {file}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
 }
 
 impl Drop for Setup {
     fn drop(&mut self) {
         FAKE_DPAPI.set(None);
+        SEALING_OFF.set(false);
         set_mode(&self.vault_dir(), 0o700);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
@@ -305,13 +331,13 @@ fn a_sealed_copy_that_cannot_be_removed_stops_the_write() {
 fn a_failed_delete_keeps_the_value_readable() {
     let t = Setup::new("delete");
     set("v1").unwrap();
-    // The keychain refuses: the sealed copy stays too.
+    // The keychain refuses: the value stays readable, but its copy went
+    // first, so a restart cannot bring back a value being deleted.
     t.fail(Op::Delete, || Error::PlatformFailure("refused".into()));
     assert!(super::delete(KEY).is_err());
-    assert_eq!(
-        (t.in_keychain(), t.sealed()),
-        (Some("v1".into()), Some("v1".into()))
-    );
+    assert_eq!((t.in_keychain(), t.sealed()), (Some("v1".into()), None));
+    assert_eq!(get().unwrap().as_deref(), Some("v1"));
+    set("v1").unwrap();
     if permissions_apply() {
         // The sealed copy cannot go: the value is still there, after a
         // restart too, and the error said so.
@@ -397,4 +423,86 @@ fn a_full_keyring_and_a_failed_seal_say_the_value_is_lost() {
     assert!(format!("{e:#}").contains("could not keep"), "{e:#}");
     assert_eq!((t.in_keychain(), t.sealed()), (None, None));
     assert_eq!(get().unwrap(), None);
+}
+
+/// Turned off, or with Windows out of reach, sealing writes no copy, but
+/// the copy of a value a later write replaced or removed still goes: once
+/// sealing is back, a restart cannot bring it back.
+#[test]
+fn a_copy_goes_even_while_sealing_is_off() {
+    let t = Setup::new("sealing-off");
+    for later in ["set", "delete"] {
+        set("first").unwrap();
+        assert_eq!(t.sealed().as_deref(), Some("first"));
+        SEALING_OFF.set(true);
+        if later == "set" {
+            set("second").unwrap();
+        } else {
+            assert!(super::delete(KEY).unwrap());
+        }
+        assert_eq!(t.sealed(), None, "{later}");
+        t.restart();
+        SEALING_OFF.set(false);
+        assert_eq!(get().unwrap(), None, "{later}");
+    }
+}
+
+/// A restore slow to unseal holds the key, so a `set` or `delete` meanwhile
+/// waits for it, and what it wrote is what stays: the older copy never
+/// replaces it.
+#[test]
+fn a_slow_restore_cannot_undo_a_later_write() {
+    for later in ["set", "delete"] {
+        let t = Setup::new(&format!("slow-restore-{later}"));
+        set("first").unwrap();
+        t.restart();
+        t.pause_unsealing();
+        let cx = crate::Context::current();
+        let fake = FAKE_DPAPI.with_borrow(Clone::clone);
+        std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let _cx = cx.enter();
+                FAKE_DPAPI.set(fake.clone());
+                get().unwrap()
+            });
+            t.wait_for("started");
+            let writer = s.spawn(|| {
+                let _cx = cx.enter();
+                FAKE_DPAPI.set(fake.clone());
+                if later == "set" {
+                    set("second").unwrap();
+                } else {
+                    super::delete(KEY).unwrap();
+                }
+            });
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(
+                !writer.is_finished(),
+                "the {later} did not wait for the restore"
+            );
+            std::fs::write(t.dir.join("resume"), "").unwrap();
+            assert_eq!(reader.join().unwrap().as_deref(), Some("first"));
+            writer.join().unwrap();
+        });
+        let expected = (later == "set").then_some("second");
+        assert_eq!(get().unwrap().as_deref(), expected, "{later}");
+        t.restart();
+        assert_eq!(get().unwrap().as_deref(), expected, "{later}");
+    }
+}
+
+/// A DPAPI failure says it failed, not what `powershell.exe` printed.
+#[test]
+fn a_dpapi_failure_keeps_what_it_printed_out() {
+    let t = Setup::new("dpapi-error");
+    std::fs::write(
+        t.dir.join("powershell.sh"),
+        "echo SYNTHETIC_PRIVATE_TEXT; echo SYNTHETIC_PRIVATE_TEXT >&2; exit 1\n",
+    )
+    .unwrap();
+    let error = set("first").unwrap_err();
+    assert!(
+        !format!("{error:#?}").contains("SYNTHETIC_PRIVATE_TEXT"),
+        "{error:#?}"
+    );
 }
