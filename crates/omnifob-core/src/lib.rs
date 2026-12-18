@@ -23,6 +23,7 @@ mod listing;
 pub mod oauth;
 pub mod paths;
 pub mod platform;
+pub mod process;
 pub mod profile;
 pub mod prompt;
 pub mod providers;

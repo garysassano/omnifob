@@ -7,6 +7,7 @@ use anyhow::Context;
 use serde::Deserialize;
 
 use crate::Profile;
+use crate::process::{self, Limits};
 
 mod system;
 
@@ -945,24 +946,19 @@ fn automount_root(conf: &str) -> Option<String> {
 /// The folder a Windows environment variable such as `LOCALAPPDATA` names,
 /// as WSL sees it.
 fn wsl_windows_folder(var: &str) -> Option<PathBuf> {
-    use std::process::Stdio;
     if !crate::platform::wsl_interop() {
         return None;
     }
     // cmd.exe warns about a Linux working directory, so start it in C:.
     // `/u` writes UTF-16LE stdout, preserving non-ASCII Windows usernames
     // regardless of the OEM code page.
-    let output = crate::platform::command("cmd.exe")
-        .args(["/d", "/u", "/c", &format!("echo %{var}%")])
-        .current_dir(wsl_c_drive())
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let windows = decode_utf16le(&output.stdout)?.trim().to_string();
+    let mut cmd = crate::platform::command("cmd.exe");
+    cmd.args(["/d", "/u", "/c", &format!("echo %{var}%")])
+        .current_dir(wsl_c_drive());
+    let stdout = process::run(&mut cmd, None, Limits::PROBE)
+        .ok()?
+        .success()?;
+    let windows = decode_utf16le(&stdout)?.trim().to_string();
     if windows.is_empty() || windows.starts_with('%') {
         return None;
     }
@@ -984,17 +980,12 @@ fn decode_utf16le(bytes: &[u8]) -> Option<String> {
 
 /// A Windows path such as `C:\Users\me`, as WSL sees it.
 pub(super) fn wsl_linux_path(windows: &str) -> Option<PathBuf> {
-    use std::process::Stdio;
-    let output = crate::platform::command("wslpath")
-        .args(["-u", windows])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let linux = String::from_utf8(output.stdout).ok()?.trim().to_string();
+    let mut wslpath = crate::platform::command("wslpath");
+    wslpath.args(["-u", windows]);
+    let stdout = process::run(&mut wslpath, None, Limits::PROBE)
+        .ok()?
+        .success()?;
+    let linux = String::from_utf8(stdout).ok()?.trim().to_string();
     (!linux.is_empty()).then(|| PathBuf::from(linux))
 }
 

@@ -13,7 +13,7 @@
 //! integration exports `CARGO_REGISTRY_TOKEN`, and returns `url-not-supported`
 //! for other registries so Cargo tries its next provider.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -436,6 +436,50 @@ pub(crate) async fn handle_request(
     })
 }
 
+/// The longest request read, without its newline. Cargo's requests are a
+/// few hundred bytes.
+const MAX_REQUEST: usize = 1 << 20;
+
+/// One line of Cargo's protocol.
+enum Frame {
+    Line(Vec<u8>),
+    /// Longer than [`MAX_REQUEST`]; it was skipped up to its newline without
+    /// being kept, so the next request is read as Cargo sent it.
+    TooLong,
+    End,
+}
+
+fn next_request(input: &mut impl BufRead) -> std::io::Result<Frame> {
+    let mut line = Vec::new();
+    if (&mut *input)
+        .take(MAX_REQUEST as u64 + 1)
+        .read_until(b'\n', &mut line)?
+        == 0
+    {
+        return Ok(Frame::End);
+    }
+    if line.last() == Some(&b'\n') || line.len() <= MAX_REQUEST {
+        return Ok(Frame::Line(line));
+    }
+    loop {
+        let buffer = input.fill_buf()?;
+        if buffer.is_empty() {
+            break;
+        }
+        match buffer.iter().position(|&b| b == b'\n') {
+            Some(at) => {
+                input.consume(at + 1);
+                break;
+            }
+            None => {
+                let len = buffer.len();
+                input.consume(len);
+            }
+        }
+    }
+    Ok(Frame::TooLong)
+}
+
 /// Runs the Cargo credential provider protocol v1 loop on `input` and `output`.
 pub(crate) async fn serve(
     mut input: impl BufRead,
@@ -447,17 +491,24 @@ pub(crate) async fn serve(
     writeln!(output)?;
     output.flush()?;
 
-    let mut line = String::new();
     loop {
-        line.clear();
-        if input.read_line(&mut line)? == 0 {
-            return Ok(());
-        }
-        let response: Result<OkResponse, ErrResponse> = match Request::parse(&line) {
-            Ok(request) => handle_request(&request, default_config, agent).await,
-            Err(e) => Err(ErrResponse::other(format!(
-                "invalid Cargo credential request: {e}"
+        let response: Result<OkResponse, ErrResponse> = match next_request(&mut input)? {
+            Frame::End => return Ok(()),
+            Frame::TooLong => Err(ErrResponse::other(format!(
+                "invalid Cargo credential request: longer than {} KiB",
+                MAX_REQUEST >> 10
             ))),
+            Frame::Line(bytes) => match std::str::from_utf8(&bytes) {
+                Err(_) => Err(ErrResponse::other(
+                    "invalid Cargo credential request: not UTF-8".to_string(),
+                )),
+                Ok(line) => match Request::parse(line) {
+                    Ok(request) => handle_request(&request, default_config, agent).await,
+                    Err(e) => Err(ErrResponse::other(format!(
+                        "invalid Cargo credential request: {e}"
+                    ))),
+                },
+            },
         };
         serde_json::to_writer(&mut output, &response_json(&response))?;
         writeln!(output)?;
@@ -478,6 +529,47 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    /// Each line gets one answer, however long or malformed, and the one
+    /// after it is read as sent.
+    #[tokio::test]
+    async fn every_request_gets_one_answer_within_the_limit() {
+        let mut input = Vec::new();
+        // Just over the limit, then exactly at it: both are refused as
+        // requests, but only the first for its length.
+        input.extend(vec![b'x'; MAX_REQUEST + 1]);
+        input.push(b'\n');
+        input.extend(vec![b' '; MAX_REQUEST]);
+        input.push(b'\n');
+        input.extend(b"{\"v\":1,\"secret\xff\":0}\n");
+        // The last line has no newline.
+        input.extend(b"{}");
+        let mut output = Vec::new();
+        serve(input.as_slice(), &mut output, None, false)
+            .await
+            .unwrap();
+        let output = String::from_utf8(output).unwrap();
+        let answers: Vec<Value> = output
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let messages: Vec<&str> = answers[1..]
+            .iter()
+            .map(|a| a["Err"]["message"].as_str().unwrap())
+            .collect();
+        assert_eq!(answers.len(), 5, "{output}");
+        assert!(messages[0].contains("longer than 1024 KiB"), "{messages:?}");
+        assert!(!messages[1].contains("longer"), "{messages:?}");
+        assert!(messages[2].contains("not UTF-8"), "{messages:?}");
+        assert!(
+            messages[3].contains("missing protocol version"),
+            "{messages:?}"
+        );
+        assert!(
+            !output.contains("xxx") && !output.contains("secret"),
+            "{output}"
+        );
+    }
 
     #[test]
     fn recognises_crates_io_index_urls() {

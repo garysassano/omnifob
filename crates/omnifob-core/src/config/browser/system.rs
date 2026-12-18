@@ -2,7 +2,7 @@
 //! name no browser are kept apart too.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use super::{Browser, BrowserType, Engine};
 use crate::platform::command;
@@ -158,14 +158,10 @@ fn reg_query(mut reg: Command) -> Command {
 
 /// The standard output of `command`, when it ran and succeeded.
 fn output(command: &mut Command) -> Option<String> {
-    let out = command
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    let stdout = crate::process::run(command, None, crate::process::Limits::PROBE)
+        .ok()?
+        .success()?;
+    Some(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 /// The `ProgId` of the `https` handler in `reg query ... /s` output:

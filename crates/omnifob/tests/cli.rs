@@ -7118,6 +7118,99 @@ async fn warnings_format_as_fob_warning_and_appear_in_json_output() {
     );
 }
 
+/// A command integration's program that reads a line from stdin, as a
+/// prompt would, and says in its token whether it got one.
+#[cfg(unix)]
+fn reading_helper(fob: &Fob) -> std::path::PathBuf {
+    let (helper, runs) = (fob.root.join("helper"), fob.root.join("runs"));
+    std::fs::write(
+        &helper,
+        format!(
+            "echo run >> '{}'\nif read -r line; then got=swallowed; else got=clean; fi\necho \"{{\\\"env\\\":{{\\\"CARGO_REGISTRY_TOKEN\\\":\\\"$got\\\"}}}}\"\n",
+            runs.display()
+        ),
+    )
+    .unwrap();
+    fob.write_config(&format!(
+        "[integrations.c]\ntype = \"command\"\nname = \"h\"\ncommand = ['/bin/sh', '{}']\n",
+        helper.display()
+    ));
+    fob.ok(&["sync"]);
+    runs
+}
+
+/// Under the Cargo plugin, stdin carries Cargo's requests: a command
+/// integration's program must not take the next one.
+#[cfg(unix)]
+#[test]
+fn a_command_helper_cannot_take_cargos_next_request() {
+    use std::io::Write;
+    let fob = Fob::new("cargo-helper-stdin");
+    let runs = reading_helper(&fob);
+    let request = serde_json::to_string(&json!({
+        "v": 1,
+        "kind": "get",
+        "operation": "read",
+        "registry": { "index-url": "sparse+https://private.example.com/index/", "name": "corp" },
+        "args": ["c/default/h"]
+    }))
+    .unwrap()
+        + "\n";
+    let mut child = fob
+        .command(&["--cargo-plugin"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(request.as_bytes()).unwrap();
+    stdin.flush().unwrap();
+    // The second request goes out once the program runs, as Cargo's would
+    // after an answer, so a program reading the pipe would get it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !runs.exists() {
+        assert!(std::time::Instant::now() < deadline, "the helper never ran");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    let _ = stdin.write_all(request.as_bytes());
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    let (stdout, stderr) = texts(&out);
+    assert!(out.status.success(), "{stderr}");
+    let answers: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 3, "{stdout}");
+    for answer in &answers[1..] {
+        assert_eq!(answer["Ok"]["token"], "clean", "{stdout}");
+    }
+}
+
+/// Input piped to `fob exec` is the command's, not the helper's.
+#[cfg(unix)]
+#[test]
+fn piped_input_reaches_the_command_not_the_helper() {
+    let fob = Fob::new("exec-helper-stdin");
+    reading_helper(&fob);
+    let out = fob.run_with_stdin(
+        &[
+            "exec",
+            "c/default/h",
+            "--",
+            "/bin/sh",
+            "-c",
+            "cat; echo \"$CARGO_REGISTRY_TOKEN\"",
+        ],
+        "for the command\n",
+    );
+    let (stdout, stderr) = texts(&out);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(stdout, "for the command\nclean\n");
+}
+
 #[test]
 fn cargo_credential_provider_serves_crates_io_and_custom_registries() {
     let fob = Fob::new("cargo-plugin");

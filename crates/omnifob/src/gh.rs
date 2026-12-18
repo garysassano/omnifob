@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, bail};
+use omnifob_core::process::{self, Limits};
 use omnifob_core::providers::github::{self, GitChoice, UnreadableSignIn};
 use omnifob_core::{Code, Coded, Integration, Profile, Target};
 
@@ -944,15 +945,20 @@ fn git() -> Command {
             git.env_remove(name);
         }
     }
-    git.stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
     git
 }
 
 fn git_output(args: &[&str]) -> Option<String> {
-    let out = git().args(args).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !text.is_empty()).then_some(text)
+    let out = probe(git().args(args))?;
+    let text = String::from_utf8_lossy(&out).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+/// What `command` printed, when it succeeded within [`Limits::PROBE`].
+fn probe(command: &mut Command) -> Option<Vec<u8>> {
+    process::run(command, None, Limits::PROBE)
+        .ok()
+        .and_then(process::Finished::success)
 }
 
 /// Executable file names `gh` can have on this platform.
@@ -1136,13 +1142,8 @@ fn alias_expansion(gh: &Path, name: &str) -> Option<String> {
     if !mentioned {
         return None;
     }
-    let out = Command::new(gh)
-        .args(["alias", "list"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    let list = String::from_utf8_lossy(&out.stdout);
+    let out = probe(Command::new(gh).args(["alias", "list"]))?;
+    let list = String::from_utf8_lossy(&out);
     parse_alias_list(&list, name)
 }
 

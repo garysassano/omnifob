@@ -103,3 +103,4 @@ global-credential-providers = ["fob", "cargo:token"]
   ```
 
 - `cargo login` and `cargo logout` return `operation-not-supported`: tokens come only from `fob login`. Under a coding agent, `[agent]` profile rules and `[audit]` logging apply, and explicit profile arguments must be full profile ids.
+- Each request gets exactly one answer. A request longer than 1 MiB or not in UTF-8 gets an error that does not quote it, and the next one is read as Cargo sent it.

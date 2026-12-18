@@ -684,9 +684,7 @@ impl App {
             }
             Integration::Cloudflare(config) => {
                 let token = if token_stdin {
-                    let mut token = String::new();
-                    std::io::stdin().read_to_string(&mut token)?;
-                    token
+                    read_stdin()?
                 } else if from_clipboard {
                     clipboard::read_token()?
                 } else {
@@ -745,8 +743,7 @@ impl App {
                 }
                 let (key_id, secret) = if token_stdin {
                     // Two words: the access key ID, then the secret.
-                    let mut text = String::new();
-                    std::io::stdin().read_to_string(&mut text)?;
+                    let text = read_stdin()?;
                     let mut words = text.split_whitespace();
                     match (words.next(), words.next(), words.next()) {
                         (Some(id), Some(secret), None) => (id.to_string(), secret.to_string()),
@@ -857,9 +854,7 @@ impl App {
             }
             Integration::GitHub(config) => {
                 let token = if token_stdin {
-                    let mut token = String::new();
-                    std::io::stdin().read_to_string(&mut token)?;
-                    token
+                    read_stdin()?
                 } else if from_clipboard {
                     clipboard::read_token()?
                 } else {
@@ -945,9 +940,7 @@ impl App {
                         );
                     };
                     let value = if token_stdin {
-                        let mut value = String::new();
-                        std::io::stdin().read_to_string(&mut value)?;
-                        value
+                        read_stdin()?
                     } else {
                         clipboard::read_secret()?
                     };
@@ -1384,6 +1377,24 @@ fn cloudflare_consent_screen(
 
 /// Why `--start` and `--wait` do not apply to integration `name`, and how
 /// it signs in instead.
+/// The most `--token-stdin` reads: far more than any token, key or secret.
+const MAX_STDIN: usize = 1 << 20;
+
+/// What `--token-stdin` got, up to [`MAX_STDIN`]; never quoted in an error.
+fn read_stdin() -> anyhow::Result<String> {
+    read_secret_input(std::io::stdin().lock())
+}
+
+fn read_secret_input(input: impl Read) -> anyhow::Result<String> {
+    let mut bytes = Vec::new();
+    input.take(MAX_STDIN as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_STDIN {
+        bail!("--token-stdin reads at most {} MiB", MAX_STDIN >> 20);
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| anyhow::anyhow!("--token-stdin got bytes that are not UTF-8 text"))
+}
+
 fn two_step_only(name: &str, integration: &Integration) -> String {
     let instead = match integration {
         Integration::AwsIam(_) => format!(
@@ -1470,6 +1481,23 @@ fob: omnifob needs one token that can create other tokens. The page that opens i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_stdin_is_bounded_and_never_quoted() {
+        for len in [0, MAX_STDIN - 1, MAX_STDIN] {
+            let text = "t".repeat(len);
+            assert_eq!(read_secret_input(text.as_bytes()).unwrap().len(), len);
+        }
+        let e = read_secret_input("t".repeat(MAX_STDIN + 1).as_bytes()).unwrap_err();
+        assert!(
+            e.to_string().contains("1 MiB") && !e.to_string().contains("tt"),
+            "{e}"
+        );
+        let e = read_secret_input(&b"secret\xff\xfe"[..])
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not UTF-8") && !e.contains("secret"), "{e}");
+    }
 
     #[test]
     fn oauth_client_id_rejects_tokens_and_long_secrets() {

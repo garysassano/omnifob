@@ -8,6 +8,7 @@
 //! error message, since it holds the credentials.
 
 use std::collections::BTreeMap;
+use std::io::IsTerminal;
 use std::process::Stdio;
 
 use anyhow::{Context, anyhow, bail};
@@ -114,9 +115,17 @@ async fn run(
         None => arg.clone(),
     });
     let mut command = tokio::process::Command::new(program_path(config)?);
+    // The terminal, so the program can prompt. A pipe is not for it: under
+    // `fob --cargo-plugin` it carries Cargo's next request, and under
+    // `fob exec` the input meant for the command.
+    let stdin = if std::io::stdin().is_terminal() {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    };
     command
         .args(args)
-        .stdin(Stdio::inherit())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
