@@ -717,6 +717,93 @@ async fn a_creation_that_may_have_worked_says_so() {
     }
 }
 
+/// A proxy in front of `server` that passes every request on and answers
+/// with the server's reply, except that after passing on the request `lose`
+/// (method, path) it closes the connection unanswered: the provider did
+/// what it was asked, and its reply was lost on the way.
+async fn losing_replies(server: &MockServer, lose: (&'static str, &'static str)) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let uri = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = server.uri();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            tokio::spawn(relay(socket, upstream.clone(), lose));
+        }
+    });
+    uri
+}
+
+/// Passes the requests on one connection to `upstream`, one at a time.
+async fn relay(socket: tokio::net::TcpStream, upstream: String, lose: (&str, &str)) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+    let (read, mut write) = socket.into_split();
+    let mut reader = tokio::io::BufReader::new(read);
+    let http = reqwest::Client::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+            return;
+        }
+        let mut words = line.split_whitespace();
+        let (verb, target) = (words.next().unwrap(), words.next().unwrap());
+        let mut request = http.request(verb.parse().unwrap(), format!("{upstream}{target}"));
+        let mut length = 0;
+        loop {
+            let mut header = String::new();
+            reader.read_line(&mut header).await.unwrap();
+            let Some((name, value)) = header.trim_end().split_once(':') else {
+                break;
+            };
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.parse().unwrap();
+            } else if !name.eq_ignore_ascii_case("host") {
+                request = request.header(name, value);
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).await.unwrap();
+        let response = request.body(body).send().await.unwrap();
+        if (verb, target) == lose {
+            return;
+        }
+        let status = response.status();
+        let kind = response.headers().get("content-type").cloned();
+        let body = response.bytes().await.unwrap();
+        let mut head = format!("HTTP/1.1 {}\r\ncontent-length: {}\r\n", status, body.len());
+        if let Some(kind) = kind {
+            head.push_str(&format!("content-type: {}\r\n", kind.to_str().unwrap()));
+        }
+        head.push_str("\r\n");
+        write.write_all(head.as_bytes()).await.unwrap();
+        write.write_all(&body).await.unwrap();
+    }
+}
+
+/// A creation the provider carried out but whose reply never came is not
+/// sent again: one token exists, the message says it may have been
+/// created, without waiting out retries, and the sign-in stays.
+#[tokio::test]
+async fn a_creation_whose_reply_was_lost_is_not_sent_again() {
+    let cf = SignedIn::losing("lost-reply", ("POST", "/accounts/acct/tokens")).await;
+    // Expected once: the one token the provider made.
+    cf.creates(ok(json!({ "id": "new", "value": "minted-secret" })))
+        .await;
+    let started = std::time::Instant::now();
+    let err = format!("{:#}", cf.credentials("cf").await.unwrap_err());
+    assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    assert!(err.contains("'omnifob t' may have been created"), "{err}");
+    assert!(
+        err.contains("https://dash.cloudflare.com/acct/api-tokens"),
+        "{err}"
+    );
+    assert!(!err.contains("minted-secret"), "{err}");
+    cf.server.verify().await;
+    assert_eq!(ids(&SignedIn::load_catalog().unwrap()), [""; 0]);
+    let kept: Option<serde_json::Value> = store::get("cloudflare/cf/oauth").unwrap();
+    assert!(kept.is_some(), "the sign-in went");
+}
+
 /// Looking things up recovers from a bad gateway, and a creation turned
 /// away with 429 is sent again.
 #[tokio::test]
@@ -1109,9 +1196,23 @@ struct SignedIn {
 
 impl SignedIn {
     async fn new(test: &str) -> Self {
+        Self::start(test, None).await
+    }
+
+    /// Like [`SignedIn::new`], with the reply to the request `lose`
+    /// (method, path) lost after the server got it.
+    async fn losing(test: &str, lose: (&'static str, &'static str)) -> Self {
+        Self::start(test, Some(lose)).await
+    }
+
+    async fn start(test: &str, lose: Option<(&'static str, &'static str)>) -> Self {
         let server = MockServer::start().await;
+        let api = match lose {
+            Some(lose) => losing_replies(&server, lose).await,
+            None => server.uri(),
+        };
         let endpoints = Endpoints {
-            cloudflare_api: Some(server.uri()),
+            cloudflare_api: Some(api),
             ..Default::default()
         };
         let scratch = Scratch::new(&format!("omnifob-cf-{test}"), endpoints);
