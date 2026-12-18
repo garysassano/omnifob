@@ -5802,11 +5802,12 @@ async fn env_and_activate_speak_each_shell() {
 }
 
 /// `fob activate` in clean Bash, Zsh, Fish and PowerShell shells, each that
-/// is installed (Bash always, and Zsh on macOS): completion, `fob use` and
-/// `fob unuse` replacing a prior profile, a config path with spaces and
-/// shell metacharacters, a value that must not run as code, and a broken
-/// config at startup. The fixtures in `tests/shells` print `ok` or `FAIL`
-/// per check, never a value, and exit with success once all have run.
+/// is installed (Bash always, Zsh on macOS, and those CI requires):
+/// completion, `fob use` and `fob unuse` replacing a prior profile, a config
+/// path with spaces and shell metacharacters, a value that must not run as
+/// code, and a broken config at startup. The fixtures in `tests/shells`
+/// print `ok` or `FAIL` per check, never a value, and exit with success once
+/// all have run.
 #[cfg(unix)]
 #[test]
 fn activation_works_in_each_shell() {
@@ -5885,15 +5886,21 @@ fn activation_works_in_each_shell() {
         assert!(!fob.root.join("PWNED").exists(), "{shell}");
         ran.push(shell);
     }
-    // Each runner has Bash, and macOS also Zsh, its login shell: those must
+    // Each machine has Bash, and macOS also Zsh, its login shell; CI names
+    // the others its runners install in `OMNIFOB_TEST_SHELLS`. Those must
     // have run, so a missing one fails rather than skips.
-    let required: &[&str] = if cfg!(target_os = "macos") {
-        &["bash", "zsh"]
-    } else {
-        &["bash"]
-    };
-    for shell in required {
-        assert!(ran.contains(shell), "{shell} did not run: {ran:?}");
+    let mut required = vec!["bash".to_string()];
+    if cfg!(target_os = "macos") {
+        required.push("zsh".into());
+    }
+    if let Ok(more) = std::env::var("OMNIFOB_TEST_SHELLS") {
+        required.extend(more.split_whitespace().map(String::from));
+    }
+    for shell in &required {
+        assert!(
+            ran.contains(&shell.as_str()),
+            "{shell} did not run: {ran:?}"
+        );
     }
 }
 
