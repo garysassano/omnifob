@@ -174,10 +174,11 @@ fn report(e: &anyhow::Error) {
 /// A failure as JSON: `code`, `message`, and the code's values.
 fn error_json(e: &anyhow::Error) -> serde_json::Value {
     let (code, details) = classify(e);
-    let mut object = serde_json::Map::new();
+    // The values first, so `code` and `message` are always the error's own,
+    // whatever an error names its values.
+    let mut object = details;
     object.insert("code".into(), code.as_str().into());
     object.insert("message".into(), format!("{e:#}").into());
-    object.extend(details);
     object.into()
 }
 
