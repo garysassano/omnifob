@@ -2962,6 +2962,41 @@ async fn status_does_not_call_a_lapsed_portal_session_signed_in() {
     assert_eq!(list["profiles"][0]["sign_in"], "needs_check", "{list}");
 }
 
+/// `fob status` names the account a GitHub token belongs to, as GitHub
+/// spells it, and never the configured one when they differ: fob refuses
+/// that token, so the integration is not signed in. An expired token says
+/// it expired rather than that none is stored.
+#[test]
+fn status_names_the_github_account_of_the_token() {
+    let fob = Fob::new("status-github-account");
+    fob.write_config(
+        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"token\"\n",
+    );
+    let status = |token: Value| {
+        fob.put_secret("github/gh/token", &token);
+        let (stdout, _) = fob.ok(&["status", "--json"]);
+        let value: Value = serde_json::from_str(&stdout).unwrap();
+        value["integrations"][0].clone()
+    };
+    let row = status(json!({ "token": "dummy", "login": "OctoCat", "sign_in": "token" }));
+    assert_eq!(row["signed_in"], json!(true), "{row}");
+    assert_eq!(row["account"], json!("OctoCat"), "{row}");
+
+    let row = status(json!({ "token": "dummy", "login": "someone-else", "sign_in": "token" }));
+    assert_eq!(row["signed_in"], json!(false), "{row}");
+    assert_eq!(row["account"], Value::Null, "{row}");
+    assert_eq!(row["run"], json!("fob login gh"), "{row}");
+
+    let row = status(json!({
+        "token": "dummy",
+        "login": "octocat",
+        "sign_in": "token",
+        "expires_at": "2020-01-01T00:00:00Z",
+    }));
+    assert_eq!(row["signed_in"], json!(false), "{row}");
+    assert_eq!(row["reason"], json!("session_expired"), "{row}");
+}
+
 /// A copy of the agent skill from another release is pointed out, once
 /// however many skill folders link to it: by `fob status`, and to agents
 /// by `fob list`, the first command the skill has them run.

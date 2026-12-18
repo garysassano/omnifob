@@ -300,8 +300,7 @@ impl SignIn {
 pub struct Snapshot {
     pub sign_in: SignIn,
     /// Who it signed in as, where that is known without asking the
-    /// provider: the Google or Microsoft account stored with it, or the
-    /// configured GitHub user.
+    /// provider: the Google, Microsoft or GitHub account stored with it.
     pub account: Option<String>,
 }
 
@@ -320,11 +319,7 @@ pub fn snapshot(name: &str, integration: &Integration) -> anyhow::Result<Snapsho
         // Nothing to sign in to: the program is run when needed.
         Integration::Command(_) => (SignIn::Token, None),
         Integration::Token(_) => (token::sign_in_state(name)?, None),
-        Integration::GitHub(c) => {
-            let sign_in = github::sign_in_state(name)?;
-            let signed_in = !matches!(sign_in, SignIn::SignedOut(_));
-            (sign_in, signed_in.then(|| c.username.clone()))
-        }
+        Integration::GitHub(c) => github::sign_in_state(name, c)?,
         Integration::Cloudflare(c) if c.uses_oauth() => {
             (cloudflare::oauth::sign_in_state(name)?, None)
         }
