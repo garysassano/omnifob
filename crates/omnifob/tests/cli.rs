@@ -2305,6 +2305,66 @@ async fn creds_write_an_eks_exec_credential() {
     assert!(stderr.contains("Google Cloud profiles"), "{stderr}");
 }
 
+/// A handout's entry has the expiry of what was handed over: an EKS token
+/// ends long before the session that signed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_audit_log_has_the_expiry_of_what_was_handed_over() {
+    let (fob, _server) = synced_portal("audit-eks").await;
+    let config = std::fs::read_to_string(fob.config_file()).unwrap();
+    fob.write_config(&format!("[audit]\nenabled = true\n\n{config}"));
+    let args = [
+        "creds",
+        "acme/dev/Admin",
+        "--format",
+        "k8s-exec",
+        "--cluster",
+        "dev",
+    ];
+    let (stdout, _) = fob.ok(&args);
+    let response: Value = serde_json::from_str(&stdout).unwrap();
+    let log = std::fs::read_to_string(fob.root.join("state/omnifob/audit.jsonl")).unwrap();
+    let entry: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    assert_eq!(entry["event"], "handed", "{entry}");
+    assert_eq!(entry["via"], "k8s-exec", "{entry}");
+    let (logged, delivered) = (
+        entry["expires_at"].as_str().unwrap(),
+        response["status"]["expirationTimestamp"].as_str().unwrap(),
+    );
+    // kubectl's format has whole seconds.
+    let apart =
+        logged.parse::<jiff::Timestamp>().unwrap() - delivered.parse::<jiff::Timestamp>().unwrap();
+    assert!(apart.as_secs().abs() < 1, "{logged} vs {delivered}");
+}
+
+/// Credentials that cannot be put in the format asked for are not handed
+/// over, so nothing is recorded; a profile that can never be AWS is refused
+/// before anything is fetched.
+#[cfg(unix)]
+#[test]
+fn a_failed_conversion_records_no_handout() {
+    let fob = Fob::new("audit-conversion");
+    fob.write_config(
+        r#"[audit]
+enabled = true
+
+[integrations.a]
+type = "command"
+command = ["printf", "%s", '{"env":{"A_SYNTHETIC":"dummy"}}']
+"#,
+    );
+    let output = fob.run(&[
+        "creds",
+        "a/default/printf",
+        "--format",
+        "credential-process",
+    ]);
+    let (stdout, stderr) = texts(&output);
+    assert!(!output.status.success() && stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("is not an AWS profile"), "{stderr}");
+    let log = std::fs::read_to_string(fob.root.join("state/omnifob/audit.jsonl"));
+    assert!(log.unwrap_or_default().is_empty());
+}
+
 /// The audit log records what was handed out, under an agent too, and
 /// never a secret.
 #[tokio::test(flavor = "multi_thread")]

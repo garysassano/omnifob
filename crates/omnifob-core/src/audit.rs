@@ -13,11 +13,14 @@ use serde::Serialize;
 #[serde(rename_all = "kebab-case")]
 pub enum Event {
     /// Handed to whoever asked: printed, answered to git or Cargo, copied,
-    /// or opened in the browser. Written once that has happened.
+    /// or opened in the browser. Written once what is handed over is ready,
+    /// with its own expiry: just before it is printed or sent to Cargo, and
+    /// once git has it, the clipboard took it or the browser opened. Output
+    /// that could not be made records nothing.
     Handed,
-    /// Put in the environment of a command that is about to start. On
-    /// Unix fob becomes the command, so a start that works leaves nothing
-    /// more.
+    /// Put in the environment of a command about to start, once everything
+    /// before the start has worked. On Unix fob becomes the command, so a
+    /// start that works leaves nothing more.
     Launch,
     /// The command after a [`Launch`](Self::Launch) did not start: not
     /// found, or not permitted.

@@ -183,31 +183,21 @@ impl App {
         Ok(policies)
     }
 
-    /// Gets a profile's credentials for a command, which hands them over
-    /// `via` (for the audit log).
+    /// Gets a profile's credentials for a command. Not recorded: the caller
+    /// records the handout with [`App::audit`] once what it hands over is
+    /// ready, with the expiry of that, which can be sooner.
     pub(crate) async fn credentials(
         &self,
         profile: &Profile,
         use_cache: bool,
         ttl: Option<jiff::SignedDuration>,
-        via: &str,
     ) -> anyhow::Result<Credentials> {
         let terms = self.terms(profile, ttl, None)?;
-        let creds = self
-            .unaudited_credentials(profile, use_cache, &terms)
-            .await?;
-        self.audit(
-            profile,
-            Event::Handed,
-            via,
-            creds.expires_at,
-            creds.token_id.as_deref(),
-        );
-        Ok(creds)
+        self.unaudited_credentials(profile, use_cache, &terms).await
     }
 
-    /// [`App::credentials`] for a caller that writes the audit entry itself,
-    /// once it knows every way they are handed over.
+    /// [`App::credentials`] within `terms`, for a caller that also sets up
+    /// what the command gets besides.
     pub(crate) async fn unaudited_credentials(
         &self,
         profile: &Profile,
@@ -329,7 +319,9 @@ impl App {
     }
 
     /// Output for a tool that runs `fob creds` itself: Google's
-    /// executable-sourced credentials and kubectl's exec plugins.
+    /// executable-sourced credentials and kubectl's exec plugins. The
+    /// handout is recorded once the output is ready, with its expiry: an EKS
+    /// token ends sooner than the credentials that signed it.
     pub(crate) async fn tool_creds(
         &self,
         profile: &Profile,
@@ -338,7 +330,8 @@ impl App {
         region: Option<&str>,
         use_cache: bool,
     ) -> anyhow::Result<String> {
-        let value = match (format, &profile.target) {
+        let mut token_id = None;
+        let (value, via, expires_at) = match (format, &profile.target) {
             (CredsFormat::GcpExecutable, Target::Gcp { .. } | Target::GcpServiceAccount { .. }) => {
                 let Integration::Gcp(config) = self.config.integration(&profile.integration)?
                 else {
@@ -351,14 +344,8 @@ impl App {
                     .with_login(|| providers::gcp::id_token(&profile.integration, config))
                     .await?;
                 record_use(&profile.id);
-                self.audit(
-                    profile,
-                    Event::Handed,
-                    "gcp-executable",
-                    Some(expires_at),
-                    None,
-                );
-                provision::gcp_executable_response(&token, expires_at)
+                let value = provision::gcp_executable_response(&token, expires_at);
+                (value, "gcp-executable", Some(expires_at))
             }
             (CredsFormat::GcpExecutable, _) => {
                 bail!(
@@ -382,26 +369,23 @@ impl App {
                             })
                             .await?;
                         record_use(&profile.id);
-                        self.audit(profile, Event::Handed, "k8s-exec", Some(at), None);
                         (token, Some(at))
                     }
                     Target::Gcp { .. } | Target::GcpServiceAccount { .. } => {
-                        let creds = self
-                            .credentials(profile, use_cache, None, "k8s-exec")
-                            .await?;
+                        let creds = self.credentials(profile, use_cache, None).await?;
                         let token = creds
                             .env
                             .get("CLOUDSDK_AUTH_ACCESS_TOKEN")
                             .context("no Google access token in the credentials")?
                             .clone();
+                        token_id = creds.token_id;
                         (token, creds.expires_at)
                     }
                     target if target.is_aws() => {
                         let cluster = cluster
                             .context("an EKS token is for one cluster: add --cluster <name>")?;
-                        let creds = self
-                            .credentials(profile, use_cache, None, "k8s-exec")
-                            .await?;
+                        let creds = self.credentials(profile, use_cache, None).await?;
+                        token_id = creds.token_id.clone();
                         let region = region
                             .or_else(|| provision::aws_region(&creds))
                             .unwrap_or("us-east-1");
@@ -416,11 +400,14 @@ impl App {
                         profile.id
                     ),
                 };
-                provision::exec_credential(&api_version, &token, expires_at)
+                let value = provision::exec_credential(&api_version, &token, expires_at);
+                (value, "k8s-exec", expires_at)
             }
             _ => unreachable!("other formats print the credentials themselves"),
         };
-        Ok(serde_json::to_string(&value)?)
+        let output = serde_json::to_string(&value)?;
+        self.audit(profile, Event::Handed, via, expires_at, token_id.as_deref());
+        Ok(output)
     }
 
     /// Runs a command with a token minted for it alone, and revokes the token
@@ -442,11 +429,7 @@ impl App {
         record_use(&profile.id);
         const VIA: &str = "env, for one command";
         let audit = |event| self.audit(profile, event, VIA, creds.expires_at, Some(&token_id));
-        audit(Event::Launch);
-        let status = run_to_end(profile, &creds, command, Provision::default(), || {
-            audit(Event::LaunchFailed);
-        })
-        .await;
+        let status = run_to_end(profile, &creds, command, Provision::default(), audit).await;
         match providers::revoke_token(&self.config, profile, &token_id).await {
             Ok(gone) => {
                 audit(Event::Revoked);
@@ -687,13 +670,15 @@ fn code_byte(code: i32) -> u8 {
 /// command, not omnifob, so omnifob can clean up after it; `SIGINT`,
 /// `SIGHUP` and `SIGTERM` sent to omnifob alone are passed on to it.
 /// Runs `command` with `creds` and the endpoints of `provision` until it
-/// ends; `failed` is called when it does not start.
+/// ends. `record` is given [`Event::Launch`] once everything before the
+/// start has worked, and [`Event::LaunchFailed`] when the command does not
+/// start.
 pub(crate) async fn run_to_end(
     profile: &Profile,
     creds: &Credentials,
     command: &[String],
     provision: Provision,
-    failed: impl FnOnce(),
+    record: impl Fn(Event),
 ) -> anyhow::Result<ExitCode> {
     let (remove, set) = with_provision(command_env(profile, creds), &provision);
     let mut cmd = tokio::process::Command::new(&command[0]);
@@ -724,10 +709,11 @@ pub(crate) async fn run_to_end(
         tokio::signal::windows::ctrl_c()?,
         tokio::signal::windows::ctrl_break()?,
     );
+    record(Event::Launch);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(e) => {
-            failed();
+            record(Event::LaunchFailed);
             return Ok(could_not_start(&command[0], &e));
         }
     };
@@ -817,13 +803,13 @@ fn with_provision(
     (remove, set)
 }
 
-/// Runs `command` with `creds` in fob's place; `failed` is called when it
-/// does not start.
+/// Runs `command` with `creds` in fob's place, giving `record` its events
+/// as [`run_replacing`] does.
 pub(crate) fn exec(
     profile: &Profile,
     creds: &Credentials,
     command: &[String],
-    failed: impl FnOnce(),
+    record: impl Fn(Event),
 ) -> anyhow::Result<ExitCode> {
     let (remove, set) = command_env(profile, creds);
     let mut cmd = std::process::Command::new(&command[0]);
@@ -832,22 +818,25 @@ pub(crate) fn exec(
         cmd.env_remove(name);
     }
     cmd.envs(set);
-    run_replacing(cmd, &command[0], failed)
+    run_replacing(cmd, &command[0], record)
 }
 
 /// Runs `cmd` in fob's place and returns its status: on Unix fob becomes
-/// the command; elsewhere fob waits for it. `program` names it in errors,
-/// and `failed` is called when it does not start.
+/// the command; elsewhere fob waits for it. `program` names it in errors.
+/// `record` is given [`Event::Launch`] just before the start, and
+/// [`Event::LaunchFailed`] when the command does not start; failing to wait
+/// for one that started is an error instead.
 pub(crate) fn run_replacing(
     mut cmd: std::process::Command,
     program: &str,
-    failed: impl FnOnce(),
+    record: impl Fn(Event),
 ) -> anyhow::Result<ExitCode> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        record(Event::Launch);
         let err = cmd.exec();
-        failed();
+        record(Event::LaunchFailed);
         Ok(could_not_start(program, &err))
     }
     #[cfg(not(unix))]
@@ -860,13 +849,17 @@ pub(crate) fn run_replacing(
             tokio::signal::windows::ctrl_c()?,
             tokio::signal::windows::ctrl_break()?,
         );
-        let status = match cmd.status() {
-            Ok(status) => status,
+        record(Event::Launch);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
             Err(e) => {
-                failed();
+                record(Event::LaunchFailed);
                 return Ok(could_not_start(program, &e));
             }
         };
+        let status = child
+            .wait()
+            .with_context(|| format!("waiting for {program}"))?;
         // Windows exit codes are 32-bit; nothing is left to clean up, so
         // pass the command's code on whole.
         #[cfg(windows)]

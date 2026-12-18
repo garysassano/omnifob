@@ -24,7 +24,7 @@ fob is built to be used by coding agents as much as by people. Agents run each c
    # policy_file = "~/.config/omnifob/agent-readonly.json"
 
    [audit]
-   enabled = true                              # one JSON line per credential handed out
+   enabled = true                              # one JSON line per handout, launch and revocation
    ```
 
 3. Let the agent run `fob exec <profile id> -- <command>` per command, rather than starting the agent itself inside `fob exec`, which would put the credentials in the environment of every command it runs.
@@ -132,13 +132,13 @@ enabled = true
 
 appends one JSON line to `~/.local/state/omnifob/audit.jsonl` for each event in a credential's handout, to people and agents alike: the time, the event, command, profile, integration, the agent's marker variable when an agent ran it, how it was handed over (`env`, `credential-process`, `aws-container`, `azure-identity`, `gcp-adc`, `k8s-exec`, `console`, ...), when it expires and a minted Cloudflare token's ID. Never a secret, a URL, a policy or the command's arguments.
 
-| `event`         | Written                                                                                                                                                                                        |
-| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `handed`        | As the credentials reach whoever asked: just before `fob creds` or `fob env` prints them or Cargo gets its answer, and once git has its answer, the clipboard took them or the browser opened. |
-| `launch`        | Before the command of `fob exec` or `fob gh` starts with them. On Unix fob becomes a command without endpoints, so nothing follows when it starts; its exit is not recorded.                   |
-| `launch-failed` | After a `launch` whose command did not start: not found, or not permitted.                                                                                                                     |
-| `revoked`       | After a command that had a token for it alone (`fob exec --revoke`, or `auto_revoke`), once the token is gone.                                                                                 |
-| `revoke-failed` | Instead of `revoked` when the token could not be deleted; it stays tracked, and `fob revoke` tries again.                                                                                      |
+| `event`         | Written                                                                                                                                                                                                                                                                                                                                                    |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `handed`        | As the credentials reach whoever asked, once what is handed over is ready: just before `fob creds` or `fob env` prints them or Cargo gets its answer, and once git has its answer, the clipboard took them or the browser opened. Output that could not be made records nothing, and `expires_at` is that of what was handed over, such as an EKS token's. |
+| `launch`        | Just before the command of `fob exec` or `fob gh` starts with them, once everything before has worked. On Unix fob becomes a command without endpoints, so nothing follows when it starts; its exit is not recorded.                                                                                                                                       |
+| `launch-failed` | After a `launch` whose command did not start: not found, or not permitted.                                                                                                                                                                                                                                                                                 |
+| `revoked`       | After a command that had a token for it alone (`fob exec --revoke`, or `auto_revoke`), once the token is gone.                                                                                                                                                                                                                                             |
+| `revoke-failed` | Instead of `revoked` when the token could not be deleted; it stays tracked, and `fob revoke` tries again.                                                                                                                                                                                                                                                  |
 
 - A command's endpoints renew credentials as it runs; renewals are not recorded, and `expires_at` is that of the first.
 - A failure to write the log is reported and does not stop the command. Without `enabled`, nothing is written.
