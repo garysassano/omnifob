@@ -145,6 +145,19 @@ pub(crate) fn card_width(cols: usize) -> usize {
     cols.saturating_sub(4).min(108)
 }
 
+/// Columns `text` takes in a terminal: wide characters count two, combining
+/// marks and escape sequences none.
+pub(crate) fn width(text: &str) -> usize {
+    measure_text_width(text)
+}
+
+/// `text` followed by the spaces that make it `cols` columns wide, by
+/// [`width`]; unchanged when it is that wide already. `format!("{text:cols$}")`
+/// counts characters, which puts the next column off after a wide one.
+pub(crate) fn pad(text: &str, cols: usize) -> String {
+    format!("{text}{}", " ".repeat(cols.saturating_sub(width(text))))
+}
+
 /// Cuts a styled line to `cols` columns and one row, keeping its escape
 /// sequences. Live screens move the cursor up by a fixed number of rows to
 /// redraw, so a line that wraps would leave a copy behind on every frame.
@@ -243,6 +256,18 @@ pub(crate) fn cancelled(message: &str) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn padding_counts_columns_not_characters() {
+        // Wide (two columns each), combining (none) and styled text.
+        assert_eq!(width("日本"), 4);
+        assert_eq!(width("e\u{301}"), 1);
+        assert_eq!(width("\x1b[1mab\x1b[0m"), 2);
+        assert_eq!(pad("日本", 6), "日本  ");
+        assert_eq!(pad("e\u{301}", 3), "e\u{301}  ");
+        assert_eq!(pad("\x1b[1mab\x1b[0m", 3), "\x1b[1mab\x1b[0m ");
+        assert_eq!(pad("longer", 3), "longer");
+    }
 
     #[test]
     fn fit_keeps_one_row_and_closes_styles() {

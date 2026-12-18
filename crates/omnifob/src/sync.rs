@@ -665,7 +665,12 @@ impl App {
             })
             .collect();
         let widths: Vec<usize> = (0..4)
-            .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
+            .map(|i| {
+                rows.iter()
+                    .map(|r| crate::ui::width(&r[i]))
+                    .max()
+                    .unwrap_or(0)
+            })
             .collect();
         for row in &rows {
             let mut line = String::new();
@@ -674,7 +679,7 @@ impl App {
                 if widths[i] == 0 {
                     continue;
                 }
-                let padded = format!("{cell:width$}  ", width = widths[i]);
+                let padded = format!("{}  ", crate::ui::pad(cell, widths[i]));
                 let styled = match i {
                     1 if is_production(cell) => style(padded).red().bold().to_string(),
                     3 => style(padded).dim().to_string(),
@@ -1195,7 +1200,7 @@ fn aligned(rows: Vec<Vec<String>>) -> Vec<String> {
         .map(|i| {
             rows.iter()
                 .filter_map(|row| row.get(i))
-                .map(|cell| cell.chars().count())
+                .map(|cell| crate::ui::width(cell))
                 .max()
                 .unwrap_or(0)
         })
@@ -1204,7 +1209,8 @@ fn aligned(rows: Vec<Vec<String>>) -> Vec<String> {
         .map(|row| {
             let mut line = String::new();
             for (cell, &width) in row.iter().zip(&widths).filter(|(_, width)| **width > 0) {
-                line.push_str(&format!("{cell:width$}  "));
+                line.push_str(&crate::ui::pad(cell, width));
+                line.push_str("  ");
             }
             line.trim_end().to_string()
         })
@@ -1266,6 +1272,20 @@ mod tests {
             ["111111111111  admin", "              read"]
         );
         assert!(aligned(Vec::new()).is_empty());
+        // Columns line up by what a terminal shows: wide account names and
+        // combining marks, and an id longer than the others.
+        assert_eq!(
+            rows(&[
+                &["日本-prod", "admin"],
+                &["cafe\u{301}", "read"],
+                &["a-very-long-integration/account/RoleName", "x"],
+            ]),
+            [
+                "日本-prod                                 admin",
+                "cafe\u{301}                                      read",
+                "a-very-long-integration/account/RoleName  x",
+            ]
+        );
     }
 
     fn failures(errors: Vec<(&str, anyhow::Error)>) -> Report {

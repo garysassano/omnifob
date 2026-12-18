@@ -254,12 +254,7 @@ pub(crate) fn shorten_url(url: &str, max_chars: usize) -> (String, bool) {
 }
 
 fn pad_to(text: &str, width: usize) -> String {
-    let len = text.chars().count();
-    if len >= width {
-        String::new()
-    } else {
-        " ".repeat(width - len)
-    }
+    " ".repeat(width.saturating_sub(measure_text_width(text)))
 }
 
 /// The line above a sign-in screen: `◆ fob · Sign in to acme (GitHub)`.

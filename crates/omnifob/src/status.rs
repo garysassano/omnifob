@@ -242,7 +242,7 @@ impl App {
         }
         let name_width = rows
             .iter()
-            .map(|r| r.name.chars().count())
+            .map(|r| crate::ui::width(r.name))
             .max()
             .unwrap_or(0);
         let kind_width = rows.iter().map(|r| r.kind.len()).max().unwrap_or(0);
@@ -252,9 +252,9 @@ impl App {
                 None => "not synced".to_string(),
             };
             println!(
-                "{:<name_width$}  {:<kind_width$}  {}, {}, {synced}",
-                row.name,
-                row.kind,
+                "{}  {}  {}, {}, {synced}",
+                crate::ui::pad(row.name, name_width),
+                crate::ui::pad(row.kind, kind_width),
                 row.state,
                 crate::profiles_count(row.profiles)
             );
