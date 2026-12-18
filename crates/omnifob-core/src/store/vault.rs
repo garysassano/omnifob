@@ -221,21 +221,23 @@ impl Vault {
             collect_staged(&dir, &mut staged)?;
         }
         let recovered = if staged_header.exists() {
-            for path in staged {
-                remove_if_there(&path)?;
+            for path in &staged {
+                remove_if_there(path)?;
             }
             remove_if_there(&staged_header)?;
+            sync_parents(staged.iter().chain([&staged_header]))?;
             tracing::warn!(
                 "undid an interrupted re-key of the encrypted vault in {}: it still takes the old passphrase",
                 self.dir.display()
             );
             Recovered::RolledBack
         } else {
-            for path in staged {
+            for path in &staged {
                 let target = path.with_extension("");
-                std::fs::rename(&path, &target)
+                std::fs::rename(path, &target)
                     .with_context(|| format!("renaming {} into place", path.display()))?;
             }
+            sync_parents(&staged)?;
             tracing::warn!(
                 "finished an interrupted re-key of the encrypted vault in {}: it takes the new passphrase",
                 self.dir.display()
@@ -243,6 +245,7 @@ impl Vault {
             Recovered::RolledForward
         };
         remove_if_there(&marker)?;
+        crate::files::sync_dir(&self.dir)?;
         Ok(Some(recovered))
     }
 
@@ -387,6 +390,9 @@ impl Vault {
         let _ = std::fs::remove_file(&staged);
         match linked {
             Ok(()) => {
+                // A secret sealed with this key next must not outlast the
+                // header that opens it.
+                crate::files::sync_dir(&self.dir)?;
                 if self.unlock.cache_key {
                     key_cache::set(&BASE64.encode(salt), &bytes);
                 }
@@ -770,6 +776,24 @@ fn stage(dir: &Path, header: &Header, resealed: &[(PathBuf, Vec<u8>)]) -> anyhow
     for (path, sealed) in resealed {
         crate::files::write_private(&staged(path), sealed)?;
     }
+    // The marker and every staged file are on disk before the header is
+    // replaced, or a power loss could leave the new header with nothing to
+    // finish the re-key from.
+    sync_parents(
+        resealed
+            .iter()
+            .map(|(path, _)| path)
+            .chain([&dir.join(HEADER)]),
+    )
+}
+
+/// Syncs the directories `paths` are in, each once.
+fn sync_parents<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> anyhow::Result<()> {
+    let dirs: std::collections::BTreeSet<&Path> =
+        paths.into_iter().filter_map(|path| path.parent()).collect();
+    for dir in dirs {
+        crate::files::sync_dir(dir)?;
+    }
     Ok(())
 }
 
@@ -779,11 +803,16 @@ fn commit(dir: &Path, resealed: &[(PathBuf, Vec<u8>)]) -> anyhow::Result<()> {
     let header = dir.join(HEADER);
     std::fs::rename(dir.join(format!("{HEADER}{STAGED}")), &header)
         .with_context(|| format!("replacing {}", header.display()))?;
+    crate::files::sync_dir(dir)?;
     for (path, _) in resealed {
         std::fs::rename(staged(path), path)
             .with_context(|| format!("replacing {}", path.display()))?;
     }
-    remove_if_there(&dir.join(REKEY_MARKER))
+    // Every file is in place before the marker goes, which would otherwise
+    // leave nothing to say that some still need renaming.
+    sync_parents(resealed.iter().map(|(path, _)| path))?;
+    remove_if_there(&dir.join(REKEY_MARKER))?;
+    crate::files::sync_dir(dir)
 }
 
 fn staged(path: &Path) -> PathBuf {
@@ -894,7 +923,7 @@ impl CredentialApi for Sealed {
         if let Some(parent) = path.parent() {
             crate::files::create_private_dir(parent).map_err(platform)?;
         }
-        crate::files::write_private(&path, sealed).map_err(platform)
+        crate::files::write_durable(&path, sealed).map_err(platform)
     }
 
     fn get_secret(&self) -> Result<Vec<u8>> {
@@ -910,9 +939,9 @@ impl CredentialApi for Sealed {
     fn delete_credential(&self) -> Result<()> {
         let _lock = self.vault.lock(false).map_err(platform)?;
         let path = self.vault.file_for(&self.service, &self.user);
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(Error::NoEntry),
+        match crate::files::remove_durable(&path) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::NoEntry),
             Err(e) => Err(Error::PlatformFailure(Box::new(e))),
         }
     }

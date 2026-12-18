@@ -289,8 +289,9 @@ fn read_file(file: &Path) -> anyhow::Result<Option<Catalog>> {
 
 pub(super) fn save_catalog(integration: &str, catalog: &Catalog) -> anyhow::Result<()> {
     let text = serde_json::to_string(catalog)?;
-    // The writer tries a refused replace again on Windows.
-    crate::files::write_private(&catalog_file(integration)?, text)?;
+    // The writer tries a refused replace again on Windows. Durably: a token
+    // whose ID a power loss took is one nothing can delete.
+    crate::files::write_durable(&catalog_file(integration)?, text)?;
     leave_earlier_file(integration)
 }
 

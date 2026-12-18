@@ -1015,3 +1015,11 @@ On WSL, long-lived values are kept in the kernel keyring and sealed with Windows
 - **A read** that cannot unseal is an error, not a missing value, which would ask to sign in again and overwrite a sign-in that is there.
 - Evicting expired cached credentials to make room happens only in a store named `keyutils`: another store's quota error says nothing about the kernel keyring.
 - Tests use a scripted keychain that fails chosen calls and a shell script in place of `powershell.exe`, on Unix; nothing was run against real DPAPI.
+
+## 2026-12-18: What must outlast a power loss
+
+Atomic writes go through a synced temporary file and a rename, so a stopped process never leaves half a file. A power loss is different: the rename itself, or a new file's name, can be lost unless the directory is synced too.
+
+- **Synced**: sealed secrets in the encrypted vault and their removal, the vault's header when it is created, every step of a re-key (staged files and the marker before the header is replaced, the header before the files, the files before the marker goes), the Windows DPAPI copies on WSL and their removal, and Cloudflare catalogs. None of these can be fetched again: a lost catalog entry is a token nothing deletes, and a re-key whose header landed without its files would leave secrets no key opens.
+- **Not synced**: the profile cache, history, notes about ended sign-ins, gcloud's token file and other state a command recreates. On this machine's ext4 an atomic write took about 4 ms and syncing the directory about 4 ms more, which every `fob exec` would pay for its history alone.
+- Windows is left as it is: the standard library cannot open a directory to sync it, and NTFS journals renames. A file system that cannot sync a directory (some network ones) is taken at its word.
