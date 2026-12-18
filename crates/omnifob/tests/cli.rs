@@ -3749,7 +3749,9 @@ fn bad_input_leaves_no_sentinel_anywhere() {
                 "exec".to_string(),
                 name.to_string(),
                 "--".into(),
-                "/bin/true".into(),
+                "/bin/sh".into(),
+                "-c".into(),
+                "true".into(),
             ],
             vec!["creds".into(), name.into()],
             vec![
