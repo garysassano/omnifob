@@ -28,7 +28,7 @@ use crossterm::event::{
     KeyModifiers,
 };
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use dialoguer::console::measure_text_width;
+use dialoguer::console::{measure_text_width, truncate_str};
 use omnifob_core::Config;
 use tokio::sync::oneshot;
 
@@ -218,24 +218,20 @@ fn copied_badge(p: Palette) -> String {
     format!("{}{}✓ Copied{}", p.bold(), p.ok(), p.reset())
 }
 
-/// Truncates `text` to at most `max_chars` characters with a trailing `…`.
-fn truncate_chars(text: &str, max_chars: usize) -> (String, bool) {
-    let count = text.chars().count();
-    if count <= max_chars {
+/// Truncates `text` to at most `width` terminal columns, the trailing `…`
+/// included, so a wide character counts for the two columns it takes.
+fn truncate_width(text: &str, width: usize) -> (String, bool) {
+    if measure_text_width(text) <= width {
         return (text.to_string(), false);
     }
-    if max_chars <= 1 {
-        return ("…".to_string(), true);
-    }
-    let prefix: String = text.chars().take(max_chars - 1).collect();
-    (format!("{prefix}…"), true)
+    (truncate_str(text, width, "…").into_owned(), true)
 }
 
 /// Formats `url` compactly for the card's Link row, hiding long OAuth query
 /// strings while keeping short clean URLs (such as `https://github.com/login/device`)
 /// intact. Returns `(display_text, was_shortened)`.
 pub(crate) fn shorten_url(url: &str, max_chars: usize) -> (String, bool) {
-    if !url.contains('?') && url.chars().count() <= max_chars {
+    if !url.contains('?') && measure_text_width(url) <= max_chars {
         return (url.to_string(), false);
     }
     let stripped = url
@@ -244,22 +240,17 @@ pub(crate) fn shorten_url(url: &str, max_chars: usize) -> (String, bool) {
         .unwrap_or(url);
     if let Some((base, _query)) = stripped.split_once('?') {
         let base = base.trim_end_matches('/');
-        if base.chars().count() < max_chars {
+        if measure_text_width(base) < max_chars {
             return (format!("{base}…"), true);
         }
-        return truncate_chars(base, max_chars);
+        return truncate_width(base, max_chars);
     }
-    let (short, _) = truncate_chars(stripped, max_chars);
+    let (short, _) = truncate_width(stripped, max_chars);
     (short, true)
 }
 
 fn pad_to(text: &str, width: usize) -> String {
-    let len = text.chars().count();
-    if len >= width {
-        String::new()
-    } else {
-        " ".repeat(width - len)
-    }
+    " ".repeat(width.saturating_sub(measure_text_width(text)))
 }
 
 /// The line above a sign-in screen: `◆ fob · Sign in to acme (GitHub)`.
@@ -396,7 +387,7 @@ fn render_card_lines(p: Palette, state: &CardState<'_>, cols: usize) -> Vec<Stri
 
     // 3. Browser row (when opening locally is available)
     if let Some(target) = state.target {
-        let (browser_text, _) = truncate_chars(&target.label, value_col);
+        let (browser_text, _) = truncate_width(&target.label, value_col);
         let browser_pad = pad_to(&browser_text, value_col);
         lines.push(format!(
             "  {}Browser {}  {}{browser_text}{}{browser_pad}  {browser_actions}",
@@ -1606,9 +1597,16 @@ mod tests {
 
     #[test]
     fn card_shows_every_action_at_80_columns() {
+        // A wide label is cut by the columns it takes, not its characters.
+        for label in ["Google Chrome (default browser)", &"日本".repeat(25)] {
+            card_shows_every_action(label);
+        }
+    }
+
+    fn card_shows_every_action(label: &str) {
         let target = browser::Target {
             key: None,
-            label: "Google Chrome (default browser)".to_string(),
+            label: label.to_string(),
             custom: false,
         };
         let p = Palette {
