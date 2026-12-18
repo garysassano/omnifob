@@ -12,6 +12,13 @@
 //! profile named in `args`, omnifob serves crates.io's index URLs when one
 //! integration exports `CARGO_REGISTRY_TOKEN`, and returns `url-not-supported`
 //! for other registries so Cargo tries its next provider.
+//!
+//! A registry only ever gets the token exported for it, under the name Cargo
+//! itself reads: `CARGO_REGISTRY_TOKEN` for crates.io and
+//! `CARGO_REGISTRIES_<NAME>_TOKEN` for another. A provider in
+//! `global-credential-providers` is asked for every registry, with the same
+//! arguments, so a profile named there is no sign that its token is meant for
+//! the registry that asks.
 
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
@@ -19,7 +26,7 @@ use std::process::ExitCode;
 
 use jiff::Timestamp;
 use omnifob_core::profile::ProfileCache;
-use omnifob_core::{Config, Credentials, Integration, Profile, paths, providers};
+use omnifob_core::{Config, Integration, Profile, paths, providers};
 use serde_json::{Value, json};
 
 use crate::profiles_file;
@@ -235,7 +242,7 @@ fn crates_io_profiles(config: &Config) -> Vec<Profile> {
             .is_some_and(|secrets| {
                 secrets
                     .iter()
-                    .any(|(_, vars)| vars.iter().any(|v| v == "CARGO_REGISTRY_TOKEN"))
+                    .any(|(_, vars)| vars.iter().any(|v| v == CRATES_IO_VAR))
             });
         if sets_crates_io {
             profiles.extend(providers::token::discover(name, token_cfg));
@@ -300,45 +307,64 @@ fn select_profile(
     }
 }
 
-/// Extracts the registry token from `creds`: `CARGO_REGISTRIES_<NAME>_TOKEN`
-/// for a named alternative registry, else `CARGO_REGISTRY_TOKEN`, else the
-/// sole exported variable for single-secret custom integrations.
-pub(crate) fn extract_token(
+/// The variable among those a profile exports (`exported`) that holds the
+/// token of the registry asking: its own by name, or crates.io's for
+/// crates.io. A profile with a token for another registry only is not for
+/// this one, so Cargo's next provider is asked; the reason goes to stderr.
+fn token_var<'a>(
     profile_id: &str,
-    creds: &Credentials,
-    registry_name: Option<&str>,
+    exported: impl Iterator<Item = &'a str> + Clone,
+    request: &Request,
 ) -> Result<String, ErrResponse> {
-    if let Some(name) = registry_name
+    let mut wanted = Vec::new();
+    if let Some(name) = request.registry_name.as_deref()
         && name != "crates-io"
     {
-        let var = registry_token_var(name);
-        if let Some(token) = creds.env.get(&var) {
-            return Ok(token.clone());
-        }
+        wanted.push(registry_token_var(name));
     }
-    if let Some(token) = creds.env.get("CARGO_REGISTRY_TOKEN") {
-        return Ok(token.clone());
+    if is_crates_io(&request.index_url) {
+        wanted.push(CRATES_IO_VAR.to_string());
     }
-    if creds.env.len() == 1
-        && let Some(token) = creds.env.values().next()
+    if let Some(var) = wanted
+        .iter()
+        .find(|var| exported.clone().any(|e| e == *var))
     {
-        return Ok(token.clone());
+        return Ok(var.clone());
     }
-    let expected = match registry_name {
-        Some(name) if name != "crates-io" => {
-            format!("{} or CARGO_REGISTRY_TOKEN", registry_token_var(name))
-        }
-        _ => "CARGO_REGISTRY_TOKEN".to_string(),
-    };
+    if wanted.is_empty() {
+        return Err(ErrResponse::other(format!(
+            "Cargo did not name this registry, so fob cannot tell which token of '{profile_id}' is for it; give it a name in [registries] and use that"
+        )));
+    }
+    let wanted = wanted.join(" or ");
+    let for_another = exported
+        .clone()
+        .any(|var| var == CRATES_IO_VAR || is_registry_token_var(var));
+    if for_another {
+        eprintln!(
+            "fob: '{profile_id}' has a token for another registry, not for this one ({wanted})"
+        );
+        return Err(ErrResponse::UrlNotSupported);
+    }
     Err(ErrResponse::other(format!(
-        "profile '{profile_id}' does not export {expected}"
+        "profile '{profile_id}' does not export {wanted}; have its integration set that variable"
     )))
 }
 
-/// Answers one Cargo credential provider request.
+/// crates.io's token.
+const CRATES_IO_VAR: &str = "CARGO_REGISTRY_TOKEN";
+
+fn is_registry_token_var(var: &str) -> bool {
+    var.starts_with("CARGO_REGISTRIES_") && var.ends_with("_TOKEN")
+}
+
+/// Answers one Cargo credential provider request. `active` is the profile
+/// `fob exec` or `fob use` named, which settles which of several crates.io
+/// profiles to use.
 pub(crate) async fn handle_request(
     request: &Request,
     default_config: Option<&Path>,
+    active: Option<&str>,
     agent: bool,
 ) -> Result<OkResponse, ErrResponse> {
     if request.v != PROTOCOL_VERSION_1 {
@@ -374,15 +400,20 @@ pub(crate) async fn handle_request(
             let cache = profiles_file()
                 .and_then(|file| ProfileCache::load(&file))
                 .map(|stored| providers::active_profiles(&config, &stored))
-                .unwrap_or_default();
+                .unwrap_or_else(|e| {
+                    tracing::warn!("could not read the synced profiles: {e:#}");
+                    ProfileCache::default()
+                });
             select_profile(&config, &cache, &query, agent)?
         }
         None => {
             let profiles = crates_io_profiles(&config);
-            match profiles.as_slice() {
-                [] => return Err(ErrResponse::NotFound),
-                [only] => only.clone(),
-                several => {
+            let active = profiles.iter().find(|p| active == Some(p.id.as_str()));
+            match (active, profiles.as_slice()) {
+                (Some(active), _) => active.clone(),
+                (None, []) => return Err(ErrResponse::NotFound),
+                (None, [only]) => only.clone(),
+                (None, several) => {
                     let ids: Vec<&str> = several.iter().map(|p| p.id.as_str()).collect();
                     return Err(ErrResponse::other(format!(
                         "several crates.io profiles are configured ({}); name one in ~/.cargo/config.toml: credential-provider = [\"fob\", \"<profile>\"]",
@@ -398,6 +429,16 @@ pub(crate) async fn handle_request(
             profile.id
         )));
     }
+    // What a token integration exports is in the config: one without this
+    // registry's token is told before its secret is read.
+    if let Ok(Integration::Token(c)) = config.integration(&profile.integration) {
+        let secrets = providers::token::secrets(c).map_err(|e| ErrResponse::from_anyhow(&e))?;
+        let exported = secrets
+            .iter()
+            .flat_map(|(_, vars)| vars)
+            .map(String::as_str);
+        token_var(&profile.id, exported, request)?;
+    }
     let ttl = config
         .agent
         .max_ttl
@@ -406,7 +447,8 @@ pub(crate) async fn handle_request(
     let creds = providers::credentials(&config, &profile, true, ttl)
         .await
         .map_err(|e| ErrResponse::from_anyhow(&anyhow::Error::from(e)))?;
-    let token = extract_token(&profile.id, &creds, request.registry_name.as_deref())?;
+    let var = token_var(&profile.id, creds.env.keys().map(String::as_str), request)?;
+    let token = creds.env[&var].clone();
     crate::record_use(&profile.id);
     crate::exec::audit(
         &config,
@@ -481,6 +523,7 @@ pub(crate) async fn serve(
     mut input: impl BufRead,
     mut output: impl Write,
     default_config: Option<&Path>,
+    active: Option<&str>,
     agent: bool,
 ) -> anyhow::Result<()> {
     serde_json::to_writer(&mut output, &json!({ "v": [PROTOCOL_VERSION_1] }))?;
@@ -499,7 +542,7 @@ pub(crate) async fn serve(
                     "invalid Cargo credential request: not UTF-8".to_string(),
                 )),
                 Ok(line) => match Request::parse(line) {
-                    Ok(request) => handle_request(&request, default_config, agent).await,
+                    Ok(request) => handle_request(&request, default_config, active, agent).await,
                     Err(e) => Err(ErrResponse::other(format!(
                         "invalid Cargo credential request: {e}"
                     ))),
@@ -516,14 +559,20 @@ pub(crate) async fn serve(
 pub(crate) async fn run(default_config: Option<&Path>) -> anyhow::Result<ExitCode> {
     let stdin = std::io::stdin().lock();
     let stdout = std::io::stdout().lock();
-    serve(stdin, stdout, default_config, crate::agent::active()).await?;
+    let active = std::env::var("OMNIFOB_PROFILE").ok();
+    serve(
+        stdin,
+        stdout,
+        default_config,
+        active.as_deref(),
+        crate::agent::active(),
+    )
+    .await?;
     Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use super::*;
 
     /// Each line gets one answer, however long or malformed, and the one
@@ -541,7 +590,7 @@ mod tests {
         // The last line has no newline.
         input.extend(b"{}");
         let mut output = Vec::new();
-        serve(input.as_slice(), &mut output, None, false)
+        serve(input.as_slice(), &mut output, None, None, false)
             .await
             .unwrap();
         let output = String::from_utf8(output).unwrap();
@@ -611,45 +660,79 @@ mod tests {
         assert!(parse_args(&s(&["--config"])).is_err());
     }
 
+    /// What a registry gets from a profile, by the variables it exports.
     #[test]
-    fn extracts_registry_token_in_precedence_order() {
-        let creds = |pairs: &[(&str, &str)]| Credentials {
-            env: pairs
-                .iter()
-                .map(|(k, v)| ((*k).into(), (*v).into()))
-                .collect::<BTreeMap<_, _>>(),
-            ..Default::default()
-        };
-        assert_eq!(
-            extract_token(
-                "p",
-                &creds(&[("CARGO_REGISTRY_TOKEN", "cio_1")]),
-                Some("crates-io")
+    fn a_registry_gets_only_the_token_exported_for_it() {
+        const CRATES_IO: &str = "sparse+https://index.crates.io/";
+        const PRIVATE: &str = "sparse+https://registry.example.com/index/";
+        let both = ["CARGO_REGISTRY_TOKEN", "CARGO_REGISTRIES_MY_REG_TOKEN"];
+        let not_this = Err("");
+        /// The index URL, the registry's name, what is exported, and the
+        /// variable chosen or what the error says.
+        type Case<'a> = (
+            &'a str,
+            Option<&'a str>,
+            &'a [&'a str],
+            Result<&'a str, &'a str>,
+        );
+        let cases: &[Case] = &[
+            (CRATES_IO, None, &both, Ok("CARGO_REGISTRY_TOKEN")),
+            (
+                CRATES_IO,
+                Some("crates-io"),
+                &both,
+                Ok("CARGO_REGISTRY_TOKEN"),
             ),
-            Ok("cio_1".into())
-        );
-        assert_eq!(
-            extract_token(
-                "p",
-                &creds(&[
-                    ("CARGO_REGISTRY_TOKEN", "cio_1"),
-                    ("CARGO_REGISTRIES_MY_REG_TOKEN", "reg_1"),
-                ]),
-                Some("my-reg")
+            (
+                PRIVATE,
+                Some("my-reg"),
+                &both,
+                Ok("CARGO_REGISTRIES_MY_REG_TOKEN"),
             ),
-            Ok("reg_1".into())
-        );
-        // Single-secret custom integration works for any registry.
-        assert_eq!(
-            extract_token("p", &creds(&[("REGISTRY_TOKEN", "tok")]), Some("my-reg")),
-            Ok("tok".into())
-        );
-        // Multi-variable profile without a Cargo token variable is refused.
-        let err =
-            extract_token("p", &creds(&[("A", "1"), ("B", "2")]), Some("my-reg")).unwrap_err();
-        assert!(
-            matches!(err, ErrResponse::Other { ref message, .. } if message.contains("CARGO_REGISTRIES_MY_REG_TOKEN"))
-        );
+            // Cargo reads one variable for both names, and so does fob.
+            (
+                PRIVATE,
+                Some("my_reg"),
+                &both,
+                Ok("CARGO_REGISTRIES_MY_REG_TOKEN"),
+            ),
+            // crates.io's token is not another registry's, nor the reverse,
+            // nor one private registry's another's.
+            (PRIVATE, Some("my-reg"), &both[..1], not_this),
+            (PRIVATE, Some("other"), &both, not_this),
+            (CRATES_IO, None, &both[1..], not_this),
+            // A registry that only takes crates.io's name is not crates.io.
+            (PRIVATE, Some("crates-io"), &both, Err("did not name")),
+            (PRIVATE, None, &both, Err("did not name")),
+            // One value alone says nothing about what it is for.
+            (
+                PRIVATE,
+                Some("my-reg"),
+                &["NPM_TOKEN"],
+                Err("CARGO_REGISTRIES_MY_REG_TOKEN"),
+            ),
+            (CRATES_IO, None, &["NPM_TOKEN"], Err("CARGO_REGISTRY_TOKEN")),
+            (CRATES_IO, None, &[], Err("CARGO_REGISTRY_TOKEN")),
+        ];
+        for (index_url, name, exported, expected) in cases {
+            let request = Request {
+                v: 1,
+                index_url: index_url.to_string(),
+                registry_name: name.map(str::to_string),
+                kind: "get".into(),
+                args: Vec::new(),
+            };
+            let got = token_var("p", exported.iter().copied(), &request);
+            let case = format!("{index_url} {name:?} {exported:?}: {got:?}");
+            match (&got, expected) {
+                (Ok(var), Ok(expected)) => assert_eq!(var, expected, "{case}"),
+                (Err(ErrResponse::UrlNotSupported), Err("")) => {}
+                (Err(ErrResponse::Other { message, .. }), Err(says)) => {
+                    assert!(!says.is_empty() && message.contains(says), "{case}");
+                }
+                _ => panic!("{case}, not {expected:?}"),
+            }
+        }
     }
 
     #[test]

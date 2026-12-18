@@ -94,7 +94,7 @@ global-credential-providers = ["fob", "cargo:token"]
 
 - Later entries in `global-credential-providers` have higher precedence, so `cargo:token` still checks `CARGO_REGISTRY_TOKEN` first (keeping `fob exec <other> -- cargo publish` working) and falls back to `fob` when no token is in the environment or credentials file.
 - With no profile argument, `fob` serves crates.io's index URLs when a single integration exports `CARGO_REGISTRY_TOKEN`, and returns `url-not-supported` for other registries so private registries keep using their own provider (such as an AWS CodeArtifact helper).
-- When several crates.io integrations are configured, or for an alternative registry backed by a `token` or `command` integration in fob, name the profile explicitly (and optionally `--config <path>`):
+- When several crates.io integrations are configured, the one `fob exec` or `fob use` named is used; otherwise, or for an alternative registry backed by a `token` or `command` integration in fob, name the profile explicitly (and optionally `--config <path>`):
 
   ```toml
   [registries.my-registry]
@@ -102,5 +102,6 @@ global-credential-providers = ["fob", "cargo:token"]
   credential-provider = ["fob", "my-registry/default/token"]
   ```
 
+- A registry gets only the token exported for it: `CARGO_REGISTRY_TOKEN` for crates.io, and `CARGO_REGISTRIES_<NAME>_TOKEN` for another, the variable Cargo itself reads (`CARGO_REGISTRIES_MY_REGISTRY_TOKEN` above; a `token` integration sets it under `secrets`, a `command` one in its output). Cargo asks a provider in `global-credential-providers` for every registry, so a profile with a token for another one answers `url-not-supported` and Cargo goes on to its next provider; a profile with no registry token at all is an error. A registry given with `--index` has no name, and gets none.
 - `cargo login` and `cargo logout` return `operation-not-supported`: tokens come only from `fob login`. Under a coding agent, `[agent]` profile rules and `[audit]` logging apply, and explicit profile arguments must be full profile ids.
 - Each request gets exactly one answer. A request longer than 1 MiB or not in UTF-8 gets an error that does not quote it, and the next one is read as Cargo sent it.
