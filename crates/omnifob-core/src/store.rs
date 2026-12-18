@@ -27,6 +27,8 @@ use serde::de::DeserializeOwned;
 
 use crate::Context;
 
+#[cfg(all(test, unix))]
+mod mirror_tests;
 #[cfg(any(test, feature = "test-plaintext-store"))]
 pub mod test_files;
 pub mod vault;
@@ -250,30 +252,15 @@ pub fn read<T: DeserializeOwned>(key: &str) -> anyhow::Result<Read<T>> {
     let cx = Context::current();
     let store = cx.store()?;
     let json = match entry(store, key)?.get_password() {
-        Ok(json) => json,
-        Err(KeyringError::NoEntry) => match wsl::read(&cx, key)? {
-            // Restore what survived a reboot into the fast store. The value
-            // is in hand either way, so a failed restore (the keyring's
-            // quota, `EDQUOT`) only costs the next command another DPAPI
-            // call.
-            Some(json) => {
-                match put(store, key, &json) {
-                    Ok(()) => {}
-                    // `set` warned when it kept the value in DPAPI only.
-                    Err(e) if keyutils::is_full(&e) => tracing::debug!(
-                        "could not restore '{key}' from Windows DPAPI: {}",
-                        keyutils::full_message()
-                    ),
-                    Err(e) => tracing::warn!(
-                        "could not restore '{key}' from Windows DPAPI into {}: {e}",
-                        store.name
-                    ),
-                }
-                json
-            }
-            None => return Ok(Read::Absent),
-        },
+        Ok(json) => Some(json),
+        Err(KeyringError::NoEntry) if wsl::persisted(key) && wsl::enabled(&cx) => {
+            restore(&cx, store, key)?
+        }
+        Err(KeyringError::NoEntry) => return Ok(Read::Absent),
         Err(e) => return Err(e).with_context(|| format!("reading keychain entry '{key}'")),
+    };
+    let Some(json) = json else {
+        return Ok(Read::Absent);
     };
     match crate::redact::from_json(&json) {
         Ok(value) => Ok(Read::Present(value)),
@@ -299,6 +286,37 @@ pub fn read<T: DeserializeOwned>(key: &str) -> anyhow::Result<Read<T>> {
             Ok(Read::Unreadable)
         }
     }
+}
+
+/// What the DPAPI copy of `key` holds, restored into the keychain, which a
+/// restart emptied. Under [`wsl::lock`], and looking at the keychain again
+/// once it has it: a `set` that finished while this waited wrote the value
+/// to keep, which a slow restore of the older copy must not replace.
+fn restore(cx: &Context, store: &Selected, key: &str) -> anyhow::Result<Option<String>> {
+    let _lock = wsl::lock(cx, key)?;
+    match entry(store, key)?.get_password() {
+        Ok(json) => return Ok(Some(json)),
+        Err(KeyringError::NoEntry) => {}
+        Err(e) => return Err(e).with_context(|| format!("reading keychain entry '{key}'")),
+    }
+    let Some(json) = wsl::read(cx, key)? else {
+        return Ok(None);
+    };
+    // The value is in hand either way, so a failed restore (the keyring's
+    // quota, `EDQUOT`) only costs the next command another DPAPI call.
+    match put(store, key, &json) {
+        Ok(()) => {}
+        // `set` warned when it kept the value in DPAPI only.
+        Err(e) if keyutils::is_full(&e) => tracing::debug!(
+            "could not restore '{key}' from Windows DPAPI: {}",
+            keyutils::full_message()
+        ),
+        Err(e) => tracing::warn!(
+            "could not restore '{key}' from Windows DPAPI into {}: {e}",
+            store.name
+        ),
+    }
+    Ok(Some(json))
 }
 
 /// Reads a value; `None` when nothing is stored under `key`, or when what is
@@ -337,10 +355,23 @@ fn sign_in_integration(key: &str) -> Option<&str> {
     is_sign_in.then_some(integration)
 }
 
+/// Writes a value. On WSL, where long-lived values are also sealed with
+/// Windows DPAPI, the sealed copy is never older than the keychain's: it is
+/// removed before the keychain is written and sealed again after, so a
+/// restart that empties the kernel keyring cannot bring back a value this
+/// one replaced, whether sealing fails or the process is stopped in between.
+/// It then asks to sign in again instead. The copy is removed even while
+/// sealing is off, which needs no Windows, so it cannot come back when
+/// sealing is on again.
 pub fn set<T: Serialize>(key: &str, value: &T) -> anyhow::Result<()> {
     let cx = Context::current();
     let json = serde_json::to_string(value)?;
     let store = cx.store()?;
+    let _lock = wsl::lock(&cx, key)?;
+    wsl::delete(&cx, key).with_context(|| {
+        format!("removing the Windows DPAPI copy of '{key}' before replacing it")
+    })?;
+    let mut in_keychain = true;
     if let Err(e) = put(store, key, &json) {
         let full = keyutils::is_full(&e);
         if !(full && wsl::enabled(&cx) && wsl::persisted(key)) {
@@ -351,15 +382,33 @@ pub fn set<T: Serialize>(key: &str, value: &T) -> anyhow::Result<()> {
                 e
             });
         }
-        // On WSL the value is also sealed with DPAPI, which `read` falls
-        // back to; an older value left in keyutils would shadow it.
-        let _ = entry(store, key)?.delete_credential();
+        // The value goes to DPAPI alone, which `read` falls back to only
+        // when the keychain has nothing: an older value left there would
+        // shadow it.
+        match entry(store, key)?.delete_credential() {
+            Ok(()) | Err(KeyringError::NoEntry) => {}
+            Err(e) => {
+                return Err(anyhow::Error::from(e).context(format!(
+                    "{}, and the older '{key}' could not be removed to keep the new one in Windows DPAPI",
+                    keyutils::full_message()
+                )));
+            }
+        }
+        in_keychain = false;
         tracing::warn!(
             "{}; '{key}' is kept only in Windows DPAPI, which is slower to read",
             keyutils::full_message()
         );
     }
-    wsl::write(&cx, key, &json)
+    wsl::write(&cx, key, &json).with_context(|| {
+        if in_keychain {
+            format!(
+                "could not seal '{key}' with Windows DPAPI, so it lasts only until WSL restarts"
+            )
+        } else {
+            format!("could not keep '{key}': the kernel keyring is full and Windows DPAPI failed")
+        }
+    })
 }
 
 /// Writes a value to the store. When keyutils is full (its per-user quota
@@ -368,7 +417,13 @@ pub fn set<T: Serialize>(key: &str, value: &T) -> anyhow::Result<()> {
 fn put(store: &Selected, key: &str, json: &str) -> keyring_core::Result<()> {
     let entry = store.store.build(SERVICE, key, None)?;
     match entry.set_password(json) {
-        Err(e) if keyutils::is_full(&e) && keyutils::evict_cached_credentials(key) > 0 => {
+        // Only the kernel's keyring is worth evicting from: it is the one
+        // with a small quota, and another store's error says nothing of it.
+        Err(e)
+            if keyutils::is_full(&e)
+                && store.name == "keyutils"
+                && keyutils::evict_cached_credentials(key) > 0 =>
+        {
             // The kernel's key garbage collector returns the quota of
             // invalidated keys a moment later, not at once.
             let mut result = entry.set_password(json);
@@ -387,15 +442,20 @@ fn put(store: &Selected, key: &str, json: &str) -> keyring_core::Result<()> {
     }
 }
 
-/// Deletes a value; returns whether anything was stored.
+/// Deletes a value; returns whether anything was stored. The DPAPI copy
+/// goes first, so a process stopped in between cannot leave it for a
+/// restart to bring back.
 pub fn delete(key: &str) -> anyhow::Result<bool> {
     let cx = Context::current();
-    let in_keychain = match entry(cx.store()?, key)?.delete_credential() {
+    let store = cx.store()?;
+    let _lock = wsl::lock(&cx, key)?;
+    let sealed = wsl::delete(&cx, key)?;
+    let in_keychain = match entry(store, key)?.delete_credential() {
         Ok(()) => true,
         Err(KeyringError::NoEntry) => false,
         Err(e) => return Err(e).with_context(|| format!("deleting keychain entry '{key}'")),
     };
-    Ok(wsl::delete(&cx, key)? || in_keychain)
+    Ok(sealed || in_keychain)
 }
 
 /// Deletes a value that was copied to another key. Where keys that differ
@@ -635,6 +695,10 @@ mod wsl {
     const UNPROTECT: &str = "$b=[Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()); Add-Type -AssemblyName System.Security; [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser'))";
 
     pub fn enabled(cx: &Context) -> bool {
+        #[cfg(test)]
+        if tests::FAKE_DPAPI.with_borrow(Option::is_some) {
+            return !tests::SEALING_OFF.get();
+        }
         let Ok(store) = cx.store() else {
             return false;
         };
@@ -646,6 +710,39 @@ mod wsl {
                 && crate::platform::wsl_interop()
                 && crate::platform::on_path("powershell.exe")
         })
+    }
+
+    /// Whether copies can be here, sealed now or while sealing was on: on
+    /// Linux, which WSL is, with a state directory to keep them in and a
+    /// store that outlives the process.
+    fn may_have_copies(cx: &Context) -> bool {
+        #[cfg(test)]
+        if tests::FAKE_DPAPI.with_borrow(Option::is_some) {
+            return true;
+        }
+        cfg!(target_os = "linux")
+            && cx.state_dir().is_ok()
+            && cx.store().is_ok_and(|store| !store.in_memory())
+    }
+
+    /// How long to wait for another process's turn with a key: about two
+    /// DPAPI calls.
+    const LOCK_TIMEOUT: Duration = Duration::from_secs(70);
+
+    /// The lock that keeps the keychain and the copy of `key` in step across
+    /// processes: `set` and `delete` hold it, and a read while it restores.
+    /// `None` where no copy can be.
+    pub fn lock(cx: &Context, key: &str) -> anyhow::Result<Option<crate::store::Lock>> {
+        if !persisted(key) || !may_have_copies(cx) {
+            return Ok(None);
+        }
+        match crate::store::try_lock_blocking(&format!("dpapi/{key}"), LOCK_TIMEOUT)? {
+            Some(lock) => Ok(Some(lock)),
+            None => bail!(
+                "another fob process kept '{key}' locked for {} s while sealing it with Windows DPAPI",
+                LOCK_TIMEOUT.as_secs()
+            ),
+        }
     }
 
     pub fn dir(cx: &Context) -> anyhow::Result<PathBuf> {
@@ -672,6 +769,17 @@ mod wsl {
 
     /// Runs a DPAPI script with base64 on stdin; returns base64 from stdout.
     fn dpapi(script: &str, input_b64: &str) -> anyhow::Result<String> {
+        #[cfg(test)]
+        if let Some(fake) = tests::FAKE_DPAPI.with_borrow(Clone::clone) {
+            let mut command = Command::new("/bin/sh");
+            command.args([
+                fake.as_os_str(),
+                "-NoProfile".as_ref(),
+                "-NonInteractive".as_ref(),
+            ]);
+            command.args(["-Command", script]);
+            return run(command, input_b64, TIMEOUT);
+        }
         let mut command = crate::platform::command("powershell.exe");
         command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
         run(command, input_b64, TIMEOUT)
@@ -738,8 +846,11 @@ mod wsl {
         Ok(Some(String::from_utf8(plain)?))
     }
 
+    /// Removes the copy of `key`, whether or not sealing is on now: that
+    /// takes no Windows, and a copy left while it was off would come back
+    /// when it is on again.
     pub fn delete(cx: &Context, key: &str) -> anyhow::Result<bool> {
-        if !persisted(key) || !enabled(cx) {
+        if !persisted(key) || !may_have_copies(cx) {
             return Ok(false);
         }
         match std::fs::remove_file(file(cx, key)?) {
@@ -750,8 +861,20 @@ mod wsl {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(super) mod tests {
         use base64::Engine;
+
+        thread_local! {
+            /// A shell script standing in for `powershell.exe` on this
+            /// thread, which also turns the DPAPI copy on whatever the
+            /// store and platform.
+            pub(crate) static FAKE_DPAPI: std::cell::RefCell<Option<std::path::PathBuf>> =
+                const { std::cell::RefCell::new(None) };
+            /// With [`FAKE_DPAPI`], sealing turned off or Windows out of
+            /// reach: copies sealed before stay.
+            pub(crate) static SEALING_OFF: std::cell::Cell<bool> =
+                const { std::cell::Cell::new(false) };
+        }
 
         // Encoded by the hand-rolled base64 this replaced, and by
         // PowerShell's [Convert]::ToBase64String, which writes the sealed
