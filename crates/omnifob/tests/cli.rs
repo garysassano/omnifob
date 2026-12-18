@@ -3677,6 +3677,113 @@ async fn revoking_everything_needs_no_profiles() {
     assert!(!stderr.contains("cleared every"), "{stderr}");
 }
 
+/// Two state directories sharing one keychain see each other's sign-ins,
+/// sign-outs and refreshed credentials, since what they share is the
+/// keychain, not the profiles or locks.
+#[cfg(unix)]
+#[test]
+fn state_directories_sharing_a_keychain_see_each_others_changes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fob = Fob::new("shared-keychain");
+    let (runs, helper) = (fob.root.join("runs"), fob.root.join("helper"));
+    std::fs::write(
+        &helper,
+        format!(
+            "#!/bin/sh\necho run >> '{}'\nn=$(wc -l < '{}' | tr -d ' ')\n\
+             echo \"{{\\\"env\\\":{{\\\"VALUE\\\":\\\"run-$n\\\"}},\\\"expires_at\\\":\\\"2100-01-01T00:00:00Z\\\"}}\"\n",
+            runs.display(),
+            runs.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fob.write_config(&format!(
+        "[integrations.t]\ntype = \"token\"\n[integrations.t.secrets]\ntoken = [\"TOKEN\"]\n\n\
+         [integrations.c]\ntype = \"command\"\ncommand = ['{}']\n",
+        helper.display()
+    ));
+    let other = fob.root.join("state-2");
+    // `fob <args>` in the first or the second state directory.
+    let run = |second: bool, args: &[&str], stdin: Option<&str>| {
+        let mut command = fob.command(args);
+        if second {
+            command.env("XDG_STATE_HOME", &other);
+        }
+        if let Some(stdin) = stdin {
+            let file = fob.root.join("stdin");
+            std::fs::write(&file, stdin).unwrap();
+            command.stdin(std::fs::File::open(&file).unwrap());
+        }
+        let output = command.output().unwrap();
+        let (stdout, stderr) = texts(&output);
+        (
+            output.status.success(),
+            stdout.to_string(),
+            stderr.to_string(),
+        )
+    };
+    let value = |second: bool, profile: &str, var: &str| {
+        let shown = format!("printf %s \"${var}\"");
+        let (ok, stdout, stderr) = run(
+            second,
+            &["exec", profile, "--", "/bin/sh", "-c", &shown],
+            None,
+        );
+        assert!(ok, "{stderr}");
+        stdout
+    };
+    let runs_so_far = || {
+        std::fs::read_to_string(&runs)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    assert!(run(false, &["login", "t", "--token-stdin"], Some("one\n")).0);
+    for second in [false, true] {
+        let (ok, _, stderr) = run(second, &["sync"], None);
+        assert!(ok, "{stderr}");
+    }
+    let (_, list, _) = run(false, &["list", "--json"], None);
+    let list: Value = serde_json::from_str(&list).unwrap();
+    let id = |name: &str| {
+        list["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .find(|id| id.starts_with(&format!("{name}/")))
+            .unwrap()
+            .to_string()
+    };
+    let (token, command) = (id("t"), id("c"));
+
+    // A sign-in replaced in one is the one the other uses.
+    assert_eq!(value(true, &token, "TOKEN"), "one");
+    assert!(run(false, &["login", "t", "--token-stdin"], Some("two\n")).0);
+    assert_eq!(value(true, &token, "TOKEN"), "two");
+
+    // Credentials cached by one are used by the other; a refresh forced in
+    // one replaces them for both.
+    assert_eq!(value(false, &command, "VALUE"), "run-1");
+    assert_eq!(value(true, &command, "VALUE"), "run-1");
+    let (ok, _, stderr) = run(
+        true,
+        &["exec", &command, "--no-cache", "--", "/bin/true"],
+        None,
+    );
+    assert!(ok, "{stderr}");
+    assert_eq!(runs_so_far(), 2);
+    assert_eq!(value(false, &command, "VALUE"), "run-2");
+    assert_eq!(runs_so_far(), 2);
+
+    // Signed out in one is signed out in the other.
+    assert!(run(true, &["logout", "t"], None).0);
+    let (ok, _, stderr) = run(false, &["exec", &token, "--", "/bin/true"], None);
+    assert!(!ok);
+    assert!(stderr.contains("fob login t"), "{stderr}");
+}
+
 /// A command that was getting credentials when everything was revoked may
 /// use them, but they are not handed out again.
 #[cfg(unix)]

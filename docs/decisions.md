@@ -1071,3 +1071,9 @@ Each of the three worked out on its own whose credentials to use, and where a ru
 - The **session profile** is refused before any STS call when the two differ, with a hint to run `fob sync`, as an `aws-login` integration already is when its sign-in changed account.
 - **Roles** are not checked: their ARN names their account, and STS decides whether the key's user may assume them, so a key of another account that may is no mistake.
 - A key stored without its account (before 0.30) reads as stored by an older release, which asks for `fob login` again. Keeping it and asking STS once would have been a second code path for a short time, against signing in once.
+
+## 2026-12-18: Sign-in locks stay in the state directory
+
+Two state directories can share one keychain: what is cached, signed in or revoked through one is seen by the other, since the generations live in the keychain (a test now covers a replaced sign-in, a forced refresh and a sign-out across two). The locks that serialize renewals and sign-in changes are files under the state directory, so they do not reach across.
+
+Moving them next to the keychain has no place to go: an OS keychain has no directory, and a fixed per-user path would ignore `XDG_STATE_HOME`, which is what tests, containers and sandboxes set to keep fob apart. The cost of two directories renewing at once is a refresh token spent twice, which ends in `fob login`, not in a wrong credential: the generation still invalidates what either cached. The secrets guide says to keep one state directory per keychain, as it says to keep one version.
