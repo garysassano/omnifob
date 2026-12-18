@@ -96,15 +96,7 @@ impl App {
             Output::Json => {
                 let rows: Vec<serde_json::Value> = results
                     .iter()
-                    .map(|(what, is_profile, result)| {
-                        let mut row = check_json(result);
-                        row[if *is_profile {
-                            "profile"
-                        } else {
-                            "integration"
-                        }] = what.as_str().into();
-                        row
-                    })
+                    .map(|(what, is_profile, result)| check_row(what, *is_profile, result))
                     .collect();
                 let value = json!({
                     "results": rows,
@@ -309,6 +301,15 @@ impl From<omnifob_core::Error> for Failure {
     }
 }
 
+/// A row of `fob check --json`: what was checked, by its `profile` or
+/// `integration` key, which no value of a failure replaces. A failed
+/// profile's row may carry `integration` too: the integration it uses.
+fn check_row(what: &str, is_profile: bool, result: &Result<String, Failure>) -> serde_json::Value {
+    let mut row = check_json(result);
+    row[if is_profile { "profile" } else { "integration" }] = what.into();
+    row
+}
+
 /// A check's result as JSON: `ok`, `detail`, and a failure's `code`.
 fn check_json(result: &Result<String, Failure>) -> serde_json::Value {
     match result {
@@ -456,6 +457,27 @@ fn age(d: jiff::SignedDuration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_check_keeps_its_fixed_keys() {
+        let mut details = serde_json::Map::new();
+        for key in ["ok", "detail", "code", "profile", "integration", "run"] {
+            details.insert(key.into(), "clash".into());
+        }
+        let failure = Err(Failure {
+            message: "ended".into(),
+            code: omnifob_core::Code::LoginRequired,
+            details,
+        });
+        let row = check_row("a/b/c", true, &failure);
+        assert_eq!(row["ok"], false);
+        assert_eq!(row["detail"], "ended");
+        assert_eq!(row["code"], "login_required");
+        assert_eq!(row["profile"], "a/b/c");
+        assert_eq!(row["run"], "clash");
+        assert_eq!(check_row("a", false, &failure)["integration"], "a");
+        assert_eq!(check_row("a", false, &Ok("fine".into()))["ok"], true);
+    }
 
     #[test]
     fn ages_use_their_largest_unit() {

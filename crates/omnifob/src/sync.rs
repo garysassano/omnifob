@@ -138,11 +138,12 @@ fn aggregate(failures: &[Failure], total: usize) -> anyhow::Error {
     }
     let message = format!("{} of {total} integrations did not sync", failures.len());
     let rows: Vec<_> = failures.iter().map(Failure::to_json).collect();
-    let mut error = Coded::new(code, message).with("failures", rows);
+    let mut error = Coded::new(code, message);
     for (key, value) in common {
         error = error.with(&key, value);
     }
-    error.into()
+    // Last, so no value the failures share can stand in for their rows.
+    error.with("failures", rows).into()
 }
 
 impl App {
@@ -1274,6 +1275,35 @@ mod tests {
             report.fails(name, error);
         }
         report
+    }
+
+    /// Values named like the fixed keys never replace them.
+    #[test]
+    fn reserved_keys_keep_their_meaning() {
+        let clash = || -> anyhow::Error {
+            let mut error = Coded::new(Code::VaultLocked, "locked");
+            for key in ["code", "message", "ok", "detail", "failures", "stage"] {
+                error = error.with(key, "clash");
+            }
+            error.with("integration", "clash").into()
+        };
+        let row = Failure {
+            integration: "a".into(),
+            found: true,
+            error: clash(),
+        }
+        .to_json();
+        assert_eq!(row["code"], "vault_locked");
+        assert_eq!(row["message"], "locked");
+        assert_eq!(row["integration"], "a");
+        assert_eq!(row["stage"], "save");
+
+        let report = failures(vec![("a", clash()), ("b", clash())]);
+        let error = crate::error_json(&report.result().unwrap_err());
+        assert_eq!(error["code"], "vault_locked");
+        assert_eq!(error["message"], "2 of 2 integrations did not sync");
+        assert_eq!(error["failures"].as_array().unwrap().len(), 2);
+        assert_eq!(error["failures"][1]["integration"], "b");
     }
 
     #[test]
