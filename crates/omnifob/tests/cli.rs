@@ -5545,7 +5545,21 @@ async fn a_cloudflare_sign_in_is_finished_from_another_device() {
         let state = terminal.link_value("state");
         terminal.type_in("d");
         terminal.wait_for("Paste the whole address", 1);
-        std::net::TcpListener::bind(("127.0.0.1", 8977)).unwrap();
+        // Dropping the callback future signals the blocking listener.
+        // The paste prompt can render before its next cancellation poll.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let _port = loop {
+            match std::net::TcpListener::bind(("127.0.0.1", 8977)) {
+                Ok(listener) => break listener,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AddrInUse
+                        && std::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                Err(e) => panic!("the callback port was not released: {e}"),
+            }
+        };
         terminal.paste(&redirect(&state, "error=access_denied"));
         assert!(!terminal.child.wait().unwrap().success());
         terminal.wait_for("declined at Cloudflare", 1);

@@ -44,13 +44,15 @@ impl History {
     /// Notes a use in the file at `path`, keeping those that other commands
     /// note at the same time.
     pub fn record(path: &Path, profile_id: &str, now: Timestamp) -> anyhow::Result<()> {
-        Self::update(path, |history| history.note(profile_id, now))
+        Self::update(path, UPDATE_TIMEOUT, |history| {
+            history.note(profile_id, now)
+        })
     }
 
     /// Files the uses of an integration's profiles under its new name.
     pub fn rename(path: &Path, old: &str, new: &str) -> anyhow::Result<()> {
         let prefix = format!("{old}/");
-        Self::update(path, |history| {
+        Self::update(path, UPDATE_TIMEOUT, |history| {
             for (id, at) in std::mem::take(&mut history.used) {
                 let id = match id.strip_prefix(&prefix) {
                     Some(rest) => format!("{new}/{rest}"),
@@ -61,8 +63,12 @@ impl History {
         })
     }
 
-    fn update(path: &Path, change: impl FnOnce(&mut Self)) -> anyhow::Result<()> {
-        let Some(_lock) = crate::store::try_lock_blocking("history", UPDATE_TIMEOUT)? else {
+    fn update(
+        path: &Path,
+        wait: std::time::Duration,
+        change: impl FnOnce(&mut Self),
+    ) -> anyhow::Result<()> {
+        let Some(_lock) = crate::store::try_lock_blocking("history", wait)? else {
             anyhow::bail!("another command is writing it");
         };
         let mut history = Self::read(path)?;
@@ -119,15 +125,25 @@ mod tests {
             .keychain(crate::store::Keychain::Memory)
             .build();
         let t0: Timestamp = "2026-01-01T00:00:00Z".parse().unwrap();
+        // Exercise the merge independently of the short deadline on
+        // interactive commands. Each write includes a filesystem sync.
+        let record = |id: &str, at: Timestamp| {
+            History::update(&file, std::time::Duration::from_secs(30), |h| {
+                h.note(id, at)
+            })
+            .unwrap();
+        };
+        let start = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
             for thread in 0..4 {
-                let (file, context) = (&file, context.clone());
+                let (start, context) = (&start, context.clone());
                 scope.spawn(move || {
                     let _cx = context.enter();
+                    start.wait();
                     for i in 0..5 {
-                        History::record(file, &format!("p{thread}-{i}"), t0).unwrap();
+                        record(&format!("p{thread}-{i}"), t0);
                         let at = t0 + SignedDuration::from_secs(thread);
-                        History::record(file, "shared", at).unwrap();
+                        record("shared", at);
                     }
                 });
             }
@@ -136,6 +152,29 @@ mod tests {
         assert_eq!(history.used.len(), 21);
         assert_eq!(history.used["shared"], t0 + SignedDuration::from_secs(3));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_busy_history_is_left_alone() {
+        let _cx = crate::Context::builder()
+            .keychain(crate::store::Keychain::Memory)
+            .build()
+            .enter();
+        let file = std::env::temp_dir().join(format!(
+            "omnifob-busy-history-{}/history.json",
+            std::process::id()
+        ));
+        History::record(&file, "first", Timestamp::now()).unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let _lock = crate::store::try_lock_blocking("history", std::time::Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        let result = History::update(&file, std::time::Duration::ZERO, |_| {
+            panic!("lock was bypassed")
+        });
+        assert!(result.unwrap_err().to_string().contains("another command"));
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
     }
 
     #[test]
