@@ -5806,6 +5806,91 @@ async fn a_cloudflare_sign_in_is_finished_from_another_device() {
     }
 }
 
+/// A new sign-in from another device that is declined, cancelled or
+/// refused at the exchange leaves the earlier sign-in as it was.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_cross_device_sign_in_keeps_the_earlier_one() {
+    let server = MockServer::start().await;
+    // The code is refused; the earlier sign-in's renewal is not asked for.
+    Mock::given(method("POST"))
+        .and(path("/oauth2/token"))
+        .and(body_string_contains("grant_type=authorization_code"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": "invalid_grant",
+            "error_description": "The code is not valid.",
+        })))
+        .expect(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    mount_cloudflare(&server).await;
+    let fob = Fob::new("cf-paste-keeps")
+        .with_var("OMNIFOB_CLOUDFLARE_API", &server.uri())
+        .with_var("OMNIFOB_CLOUDFLARE_DASH", &server.uri());
+    fob.write_config(
+        "[integrations.cf]\ntype = \"cloudflare\"\nclient_id = \"client-1\"\n\
+         [integrations.cf.templates.dev]\npermissions = [\"Workers Scripts Write\"]\n",
+    );
+    fob.put_secret(
+        "cloudflare/cf/oauth",
+        &json!({
+            "access_token": "oauth-access-1",
+            "expires_at": "2100-01-01T00:00:00Z",
+            "refresh_token": "oauth-refresh-1",
+            "scopes": ["account-api-tokens.write", "workers-scripts.write"],
+            "client_id": "client-1",
+        }),
+    );
+    let earlier = std::fs::read(fob.secret("cloudflare/cf/oauth")).unwrap();
+    let forced = || {
+        let mut command = fob.command(&["login", "cf", "--force"]);
+        command.env("SSH_CONNECTION", "192.0.2.1 1 192.0.2.2 22");
+        Terminal::run(command, 80)
+    };
+    let redirect =
+        |state: &str, rest: &str| format!("http://localhost:8977/callback?state={state}&{rest}");
+
+    let mut terminal = forced();
+    terminal.wait_for("Ctrl+C", 1);
+    let state = terminal.link_value("state");
+    terminal.paste(&redirect(&state, "error=access_denied"));
+    assert!(!terminal.child.wait().unwrap().success());
+    terminal.wait_for("declined at Cloudflare", 1);
+    assert_eq!(
+        std::fs::read(fob.secret("cloudflare/cf/oauth")).unwrap(),
+        earlier
+    );
+
+    let mut terminal = forced();
+    terminal.wait_for("Ctrl+C", 1);
+    terminal.type_in("\x03");
+    assert!(!terminal.child.wait().unwrap().success());
+    assert!(terminal.is_restored());
+    assert_eq!(
+        std::fs::read(fob.secret("cloudflare/cf/oauth")).unwrap(),
+        earlier
+    );
+
+    let mut terminal = forced();
+    terminal.wait_for("Ctrl+C", 1);
+    let state = terminal.link_value("state");
+    terminal.paste(&redirect(&state, "code=sentinel-c"));
+    assert!(!terminal.child.wait().unwrap().success());
+    assert!(terminal.is_restored());
+    // The provider's own explanation is shown; the pasted code is not.
+    terminal.wait_for("The code is not valid.", 1);
+    assert!(!terminal.text().contains("sentinel"), "{}", terminal.text());
+    assert_eq!(
+        std::fs::read(fob.secret("cloudflare/cf/oauth")).unwrap(),
+        earlier
+    );
+    server.verify().await;
+    // Still signed in with it.
+    let printed = exec_child(&fob, "cf/acme/dev", &[], &["CLOUDFLARE_API_TOKEN"]);
+    assert_eq!(printed.len(), 1, "{printed:?}");
+}
+
 /// A token integration checked at a mock of its provider.
 fn token_fob(name: &str, server: &MockServer) -> Fob {
     let fob = Fob::new(name);
