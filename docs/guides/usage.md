@@ -99,7 +99,7 @@ fob activate powershell | Out-String | Invoke-Expression   # PowerShell
 
 Then `fob use prod admin` exports the credentials into the current shell, and `fob unuse` removes them. Switching profiles removes variables the previous one set and the new one does not. `OMNIFOB_PROFILE` names the active profile and `OMNIFOB_EXPIRES_AT` (RFC 3339) says when its credentials expire, for a shell prompt; `fob status` shows both.
 
-`fob activate` and `fob unuse` work even when the config or `profiles.json` is broken, so a typo does not break every new shell. The wrapper also recognises `use` and `unuse` after `--config <path>`. In PowerShell the wrapper finds the `fob` binary on `PATH`, so it works with `pwsh` on Linux and macOS too.
+`fob activate` and `fob unuse` work even when the config or `profiles.json` is broken, so a typo does not break every new shell. In zsh, put the line after `compinit` for completion; before it, or without it, you get the wrapper alone. The wrapper also recognises `use` and `unuse` after `--config <path>`. In PowerShell the wrapper finds the `fob` binary on `PATH`, so it works with `pwsh` on Linux and macOS too.
 
 The same line enables tab completion of commands, integration names and profile ids (`fob exec cf<TAB>`), read live from your discovered profiles. Only completion, without the `fob use` wrapper: `eval "$(COMPLETE=bash fob)"`, `eval "$(COMPLETE=zsh fob)"` or `COMPLETE=fish fob | source`. Candidates follow the command: `fob discover aws` offers AWS integrations, `fob cf` Cloudflare ones, `fob export gcp-adc` Google profiles and `fob list --account` account IDs, and `fob --config other.toml exec <TAB>` completes from `other.toml`.
 

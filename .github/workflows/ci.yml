@@ -48,6 +48,9 @@ jobs:
             [tools]
             rust = { version = "stable", profile = "minimal", components = "clippy,rustfmt" }
             mbx = "latest"
+            # Fish for `fob activate`'s test; the runners bring Bash and
+            # PowerShell, and macOS Zsh.
+            "aqua:fish-shell/fish-shell" = { version = "latest", os = ["linux"] }
       - name: Cache Cargo with mbx
         uses: jdx/mr-boxington-action@v1
       - parallel:
@@ -56,6 +59,10 @@ jobs:
           - name: Clippy
             run: mbx clippy --locked --all-targets
       - name: Test
+        env:
+          # Shells `fob activate`'s test must find; Bash, and Zsh on macOS, it
+          # always requires.
+          OMNIFOB_TEST_SHELLS: ${{ runner.os == 'Linux' && 'fish pwsh' || runner.os == 'macOS' && 'pwsh' || '' }}
         run: mbx test --locked
 
   # The library's documentation, and both crates as crates.io would get them.

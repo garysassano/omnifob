@@ -5856,6 +5856,124 @@ async fn env_and_activate_speak_each_shell() {
     }
 }
 
+/// `fob activate` in clean Bash, Zsh, Fish and PowerShell shells, each that
+/// is installed (Bash always, Zsh on macOS, and those CI requires):
+/// completion, `fob use` and `fob unuse` replacing a prior profile, a config
+/// path with spaces and shell metacharacters, a value that must not run as
+/// code, and a broken config at startup. The fixtures in `tests/shells`
+/// print `ok` or `FAIL` per check, never a value, and exit with success once
+/// all have run.
+#[cfg(unix)]
+#[test]
+fn activation_works_in_each_shell() {
+    let fob = Fob::new("shells-live");
+    let bin = fob.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(FOB, bin.join("fob")).unwrap();
+    std::fs::create_dir_all(fob.home()).unwrap();
+    let dir = fob.root.join("conf dir $(touch PWNED);'q");
+    std::fs::create_dir_all(&dir).unwrap();
+    let conf = dir.join("c&f.toml");
+    let expected = r#"it's $(touch PWNED) `x` "q" \ end"#;
+    let a = json!({ "env": { "A_TOKEN": expected } }).to_string();
+    let b = json!({ "env": { "B_TOKEN": "b-value" } }).to_string();
+    std::fs::write(
+        &conf,
+        format!(
+            "[integrations.a]\ntype = \"command\"\ncommand = [\"printf\", \"%s\", {}]\n\n\
+             [integrations.b]\ntype = \"command\"\ncommand = [\"printf\", \"%s\", {}]\n",
+            toml_string(&a),
+            toml_string(&b)
+        ),
+    )
+    .unwrap();
+    let broken = fob.root.join("broken.toml");
+    std::fs::write(&broken, "not = [valid").unwrap();
+
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/shells");
+    let shells: [(&str, &[&str], &str, usize); 4] = [
+        ("bash", &["--norc", "--noprofile"], "activate.bash", 12),
+        ("zsh", &["-f"], "activate.zsh", 14),
+        ("fish", &["--no-config"], "activate.fish", 12),
+        (
+            "pwsh",
+            &["-NoProfile", "-NonInteractive", "-File"],
+            "activate.ps1",
+            10,
+        ),
+    ];
+    let mut ran = Vec::new();
+    for (shell, flags, fixture, checks) in shells {
+        let Some(program) = on_path(shell) else {
+            eprintln!("{shell} is not installed; skipped");
+            continue;
+        };
+        // Only the variables the other tests give fob: nothing such as
+        // `BASH_ENV` from the machine's setup.
+        let template = fob.command(&[]);
+        let mut cmd = Command::new(program);
+        cmd.env_clear();
+        for (name, value) in template.get_envs() {
+            if let Some(value) = value {
+                cmd.env(name, value);
+            }
+        }
+        let output = cmd
+            .args(flags)
+            .arg(fixtures.join(fixture))
+            .current_dir(&fob.root)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("OMNIFOB_CONFIG", fob.root.join("missing.toml"))
+            .env("CONF", &conf)
+            .env("EXPECTED", expected)
+            .env("BROKEN", &broken)
+            .output()
+            .unwrap();
+        let (stdout, stderr) = texts(&output);
+        assert!(output.status.success(), "{shell}: {stdout}\n{stderr}");
+        let results: Vec<&str> = stdout
+            .lines()
+            .filter(|l| l.starts_with("ok ") || l.starts_with("FAIL "))
+            .collect();
+        let failed: Vec<&&str> = results.iter().filter(|l| l.starts_with("FAIL")).collect();
+        assert!(failed.is_empty(), "{shell}: {failed:?}\n{stdout}\n{stderr}");
+        assert_eq!(results.len(), checks, "{shell}: {stdout}\n{stderr}");
+        assert!(!fob.root.join("PWNED").exists(), "{shell}");
+        ran.push(shell);
+    }
+    // Each machine has Bash, and macOS also Zsh, its login shell; CI names
+    // the others its runners install in `OMNIFOB_TEST_SHELLS`. Those must
+    // have run, so a missing one fails rather than skips.
+    let mut required = vec!["bash".to_string()];
+    if cfg!(target_os = "macos") {
+        required.push("zsh".into());
+    }
+    if let Ok(more) = std::env::var("OMNIFOB_TEST_SHELLS") {
+        required.extend(more.split_whitespace().map(String::from));
+    }
+    for shell in &required {
+        assert!(
+            ran.contains(&shell.as_str()),
+            "{shell} did not run: {ran:?}"
+        );
+    }
+}
+
+/// The first `name` on `PATH`.
+#[cfg(unix)]
+fn on_path(name: &str) -> Option<PathBuf> {
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .find(|path| path.is_file())
+}
+
+/// `text` as a TOML basic string.
+#[cfg(unix)]
+fn toml_string(text: &str) -> String {
+    // JSON's escapes are TOML's for these characters.
+    serde_json::to_string(text).unwrap()
+}
+
 /// Only credentials reused near their end start a renewal in the background:
 /// new ones, however short, do not, nor do those asked for without the cache.
 #[cfg(unix)]
