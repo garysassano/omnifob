@@ -1463,4 +1463,125 @@ mod tests {
         assert!(!dir.join(REKEY_MARKER).exists());
         assert!(!staged(&resealed[0].0).exists());
     }
+
+    #[test]
+    fn a_recovery_that_cannot_finish_is_tried_again() {
+        let scratch = scratch("rekey-retry");
+        let dir = scratch.0.join("vault");
+        let resealed = staged_rekey(&dir, "old-passphrase-1234", "new-passphrase-5678");
+        std::fs::rename(dir.join(format!("{HEADER}{STAGED}")), dir.join(HEADER)).unwrap();
+        // Something in the way of the staged file's rename.
+        let target = &resealed[0].0;
+        std::fs::remove_file(target).unwrap();
+        std::fs::create_dir(target).unwrap();
+        std::fs::write(target.join("in-the-way"), "").unwrap();
+        let entry = entry(&dir, Some("new-passphrase-5678"), STAGED_KEY);
+        assert!(entry.get_password().is_err());
+        // Nothing is lost: the marker still says the re-key needs finishing.
+        assert!(dir.join(REKEY_MARKER).exists());
+        assert!(staged(target).exists());
+        std::fs::remove_dir_all(target).unwrap();
+        assert_eq!(entry.get_password().unwrap(), "secret");
+        assert!(!dir.join(REKEY_MARKER).exists());
+    }
+
+    /// Two processes writing the first secret at once make one vault: with
+    /// the same passphrase both secrets are in it, with different ones the
+    /// second is refused rather than starting a vault of its own.
+    #[test]
+    fn two_first_writers_make_one_vault() {
+        let scratch = scratch("first-writers");
+        let dir = scratch.0.join("vault");
+        for (first, second) in [
+            ("same-passphrase-1234", "same-passphrase-1234"),
+            ("first-passphrase-1234", "other-passphrase-5678"),
+        ] {
+            let _ = std::fs::remove_dir_all(&dir);
+            let start = std::sync::Barrier::new(2);
+            let results: Vec<std::result::Result<(), String>> = std::thread::scope(|scope| {
+                let writers = [(first, "key/one"), (second, "key/two")].map(|(pass, key)| {
+                    let (start, dir) = (&start, &dir);
+                    scope.spawn(move || {
+                        let entry = entry(dir, Some(pass), key);
+                        start.wait();
+                        entry.set_password(key).map_err(|e| e.to_string())
+                    })
+                });
+                writers.map(|w| w.join().unwrap()).into()
+            });
+            let names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|n| n.starts_with(HEADER))
+                .collect();
+            assert_eq!(names, [HEADER], "no second header, nothing staged left");
+            if first == second {
+                assert!(results.iter().all(std::result::Result::is_ok), "{results:?}");
+                for key in ["key/one", "key/two"] {
+                    assert_eq!(entry(&dir, Some(first), key).get_password().unwrap(), key);
+                }
+            } else {
+                let won: Vec<usize> = (0..2).filter(|&i| results[i].is_ok()).collect();
+                let [winner] = won[..] else {
+                    panic!("{results:?}");
+                };
+                let loser = 1 - winner;
+                let message = results[loser].as_ref().unwrap_err();
+                assert!(message.contains("wrong passphrase"), "{message}");
+                let (pass, key) = [(first, "key/one"), (second, "key/two")][winner];
+                assert_eq!(entry(&dir, Some(pass), key).get_password().unwrap(), key);
+            }
+        }
+    }
+
+    /// A reader running through a re-key sees the secret under the old
+    /// passphrase, then the refusal of it, and never a file half replaced.
+    #[test]
+    fn a_reader_during_a_rekey_sees_one_vault_or_the_other() {
+        let scratch = scratch("rekey-reader");
+        let dir = scratch.0.join("vault");
+        let (old_pass, new_pass) = ("old-passphrase-1234", "new-passphrase-5678");
+        for i in 0..8 {
+            entry(&dir, Some(old_pass), &format!("key/{i}"))
+                .set_password("secret")
+                .unwrap();
+        }
+        let _guard = crate::Context::builder()
+            .state_dir(scratch.0.join("state"))
+            .vault_passphrase(Some(old_pass.into()))
+            .vault_key_cache(false)
+            .build()
+            .enter();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (read, refused) = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                let (mut read, mut refused) = (0, 0);
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    for i in 0..8 {
+                        match entry(&dir, Some(old_pass), &format!("key/{i}")).get_password() {
+                            Ok(secret) => {
+                                assert_eq!(secret, "secret");
+                                read += 1;
+                            }
+                            Err(e) => {
+                                assert!(e.to_string().contains("wrong passphrase"), "{e}");
+                                refused += 1;
+                            }
+                        }
+                    }
+                }
+                (read, refused)
+            });
+            rekey(&dir, || Ok(new_pass.into())).unwrap();
+            // One more round after the re-key, which must be refused.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            reader.join().unwrap()
+        });
+        assert!(refused > 0, "read {read}, refused {refused}");
+        for i in 0..8 {
+            let secret = entry(&dir, Some(new_pass), &format!("key/{i}")).get_password();
+            assert_eq!(secret.unwrap(), "secret");
+        }
+    }
 }
