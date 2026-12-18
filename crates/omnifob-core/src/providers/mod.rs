@@ -814,7 +814,21 @@ async fn fetch(
             aws::cross_partition::cross_partition_credentials(&profile.integration, c, label, ttl)
                 .await?
         }
-        (Integration::AwsIam(c), Target::AwsIamSession { .. }) => {
+        (Integration::AwsIam(c), Target::AwsIamSession { account_id }) => {
+            // A key replaced by one of another account must not serve the
+            // profile synced for the first. Roles need no such check: STS
+            // decides whether the key may assume them.
+            match aws::iam::account_id(&profile.integration)? {
+                Some(stored) if stored != *account_id => {
+                    return Err(anyhow::anyhow!(
+                        "'{}' is signed in with a key of another account than when {} was synced; run `fob sync`",
+                        profile.integration,
+                        profile.id
+                    )
+                    .into());
+                }
+                _ => {}
+            }
             aws::iam::session_credentials(&profile.integration, c, &profile.id, ttl, renew).await?
         }
         (Integration::AwsIam(c), Target::AwsIamRole { label, .. }) => {

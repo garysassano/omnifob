@@ -35,6 +35,9 @@ const DEFAULT_ROLE_SESSION: SignedDuration = SignedDuration::from_hours(1);
 struct AccessKey {
     access_key_id: String,
     secret_access_key: String,
+    /// The account the key belongs to, from STS when it was stored. A key
+    /// stored without it (before 0.30) reads as from an older release.
+    account_id: String,
 }
 
 fn key_key(integration: &str) -> String {
@@ -78,19 +81,23 @@ pub async fn login(
     access_key_id: &str,
     secret_access_key: &str,
 ) -> anyhow::Result<String> {
-    let key = AccessKey {
+    let mut key = AccessKey {
         access_key_id: access_key_id.trim().to_string(),
         secret_access_key: secret_access_key.trim().to_string(),
+        account_id: String::new(),
     };
     if !key.access_key_id.starts_with("AKIA") {
         anyhow::bail!(
             "an IAM user's access key ID starts with AKIA; temporary keys (ASIA) cannot be stored"
         );
     }
-    let arn = sts::caller_identity(&key_credentials(&key), sts_region(config))
+    let identity = sts::caller_identity(&key_credentials(&key), sts_region(config))
         .await
-        .context("checking the access key")?
-        .arn;
+        .context("checking the access key")?;
+    key.account_id = identity
+        .account
+        .with_context(|| format!("STS named no account for {}", identity.arn))?;
+    let arn = identity.arn;
     // Under the session's lock, so a session being started with the
     // earlier key is not stored after this one is gone.
     let _lock = sign_in::lock(integration, sign_in::FOR_A_PERSON).await?;
@@ -105,6 +112,11 @@ pub async fn login(
 pub fn logout(integration: &str) -> anyhow::Result<bool> {
     let session = store::delete(&session_key(integration))?;
     Ok(store::delete(&key_key(integration))? || session)
+}
+
+/// The account the stored key belongs to; `None` when no key is stored.
+pub(crate) fn account_id(integration: &str) -> anyhow::Result<Option<String>> {
+    Ok(store::get::<AccessKey>(&key_key(integration))?.map(|key| key.account_id))
 }
 
 pub fn has_key(integration: &str) -> anyhow::Result<bool> {
