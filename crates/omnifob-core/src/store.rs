@@ -924,6 +924,28 @@ mod wsl {
 /// An exclusive lock shared by every omnifob process on this machine,
 /// released when dropped. It guards read-modify-write of a stored value, such
 /// as renewing a session with a refresh token that only works once.
+///
+/// One that holds several takes them in this order, so two never wait for
+/// each other:
+///
+/// 1. `renew-<profile>`: a background renewal, never waited for.
+/// 2. `credentials-<profile>`: a fetch or a revocation of the profile's
+///    credentials.
+/// 3. `sign-in-<integration>`: a sign-in renewed, replaced, renamed or
+///    removed. A rename takes both integrations' in name order.
+/// 4. `generation`, `generation/<integration>`,
+///    `cloudflare-catalog-<integration>`, `profiles`, `history`: held only
+///    while one value or file is read and written back, so they may come
+///    at any point above. No provider is called and no person waited for
+///    under them.
+/// 5. The keychain's own: `dpapi/<key>` on WSL, which keeps a secret and
+///    its sealed copy in step, and the encrypted vault's file lock, each
+///    held within one keychain read or write.
+///
+/// `edit`, held while fob changes the config file, comes before all of
+/// them. The locks are files in the state directory, or, with an in-memory
+/// keychain, names in this process; they do not reach another state
+/// directory that shares the keychain.
 pub struct Lock(#[allow(dead_code)] Held);
 
 enum Held {
