@@ -27,6 +27,8 @@ use serde::de::DeserializeOwned;
 
 use crate::Context;
 
+#[cfg(all(test, unix))]
+mod mirror_tests;
 #[cfg(any(test, feature = "test-plaintext-store"))]
 pub mod test_files;
 pub mod vault;
@@ -337,10 +339,20 @@ fn sign_in_integration(key: &str) -> Option<&str> {
     is_sign_in.then_some(integration)
 }
 
+/// Writes a value. On WSL, where long-lived values are also sealed with
+/// Windows DPAPI, the sealed copy is never older than the keychain's: it is
+/// removed before the keychain is written and sealed again after, so a
+/// restart that empties the kernel keyring cannot bring back a value this
+/// one replaced, whether sealing fails or the process is stopped in between.
+/// It then asks to sign in again instead.
 pub fn set<T: Serialize>(key: &str, value: &T) -> anyhow::Result<()> {
     let cx = Context::current();
     let json = serde_json::to_string(value)?;
     let store = cx.store()?;
+    wsl::delete(&cx, key).with_context(|| {
+        format!("removing the Windows DPAPI copy of '{key}' before replacing it")
+    })?;
+    let mut in_keychain = true;
     if let Err(e) = put(store, key, &json) {
         let full = keyutils::is_full(&e);
         if !(full && wsl::enabled(&cx) && wsl::persisted(key)) {
@@ -351,15 +363,33 @@ pub fn set<T: Serialize>(key: &str, value: &T) -> anyhow::Result<()> {
                 e
             });
         }
-        // On WSL the value is also sealed with DPAPI, which `read` falls
-        // back to; an older value left in keyutils would shadow it.
-        let _ = entry(store, key)?.delete_credential();
+        // The value goes to DPAPI alone, which `read` falls back to only
+        // when the keychain has nothing: an older value left there would
+        // shadow it.
+        match entry(store, key)?.delete_credential() {
+            Ok(()) | Err(KeyringError::NoEntry) => {}
+            Err(e) => {
+                return Err(anyhow::Error::from(e).context(format!(
+                    "{}, and the older '{key}' could not be removed to keep the new one in Windows DPAPI",
+                    keyutils::full_message()
+                )));
+            }
+        }
+        in_keychain = false;
         tracing::warn!(
             "{}; '{key}' is kept only in Windows DPAPI, which is slower to read",
             keyutils::full_message()
         );
     }
-    wsl::write(&cx, key, &json)
+    wsl::write(&cx, key, &json).with_context(|| {
+        if in_keychain {
+            format!(
+                "could not seal '{key}' with Windows DPAPI, so it lasts only until WSL restarts"
+            )
+        } else {
+            format!("could not keep '{key}': the kernel keyring is full and Windows DPAPI failed")
+        }
+    })
 }
 
 /// Writes a value to the store. When keyutils is full (its per-user quota
@@ -368,7 +398,13 @@ pub fn set<T: Serialize>(key: &str, value: &T) -> anyhow::Result<()> {
 fn put(store: &Selected, key: &str, json: &str) -> keyring_core::Result<()> {
     let entry = store.store.build(SERVICE, key, None)?;
     match entry.set_password(json) {
-        Err(e) if keyutils::is_full(&e) && keyutils::evict_cached_credentials(key) > 0 => {
+        // Only the kernel's keyring is worth evicting from: it is the one
+        // with a small quota, and another store's error says nothing of it.
+        Err(e)
+            if keyutils::is_full(&e)
+                && store.name == "keyutils"
+                && keyutils::evict_cached_credentials(key) > 0 =>
+        {
             // The kernel's key garbage collector returns the quota of
             // invalidated keys a moment later, not at once.
             let mut result = entry.set_password(json);
@@ -635,6 +671,10 @@ mod wsl {
     const UNPROTECT: &str = "$b=[Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()); Add-Type -AssemblyName System.Security; [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser'))";
 
     pub fn enabled(cx: &Context) -> bool {
+        #[cfg(test)]
+        if tests::FAKE_DPAPI.with_borrow(Option::is_some) {
+            return true;
+        }
         let Ok(store) = cx.store() else {
             return false;
         };
@@ -672,6 +712,17 @@ mod wsl {
 
     /// Runs a DPAPI script with base64 on stdin; returns base64 from stdout.
     fn dpapi(script: &str, input_b64: &str) -> anyhow::Result<String> {
+        #[cfg(test)]
+        if let Some(fake) = tests::FAKE_DPAPI.with_borrow(Clone::clone) {
+            let mut command = Command::new("/bin/sh");
+            command.args([
+                fake.as_os_str(),
+                "-NoProfile".as_ref(),
+                "-NonInteractive".as_ref(),
+            ]);
+            command.args(["-Command", script]);
+            return run(command, input_b64, TIMEOUT);
+        }
         let mut command = crate::platform::command("powershell.exe");
         command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
         run(command, input_b64, TIMEOUT)
@@ -750,8 +801,16 @@ mod wsl {
     }
 
     #[cfg(test)]
-    mod tests {
+    pub(super) mod tests {
         use base64::Engine;
+
+        thread_local! {
+            /// A shell script standing in for `powershell.exe` on this
+            /// thread, which also turns the DPAPI copy on whatever the
+            /// store and platform.
+            pub(crate) static FAKE_DPAPI: std::cell::RefCell<Option<std::path::PathBuf>> =
+                const { std::cell::RefCell::new(None) };
+        }
 
         // Encoded by the hand-rolled base64 this replaced, and by
         // PowerShell's [Convert]::ToBase64String, which writes the sealed

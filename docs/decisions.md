@@ -1002,3 +1002,14 @@ fob reads from git, Cargo, stdin and the programs it starts, and some of those r
 - **`--token-stdin`** reads at most 1 MiB.
 - **A command integration's program** keeps fob's stdin only when it is a terminal, which is what it was for: prompting. A pipe carried Cargo's next request under `fob --cargo-plugin`, so the program could take it, and the input meant for the command under `fob exec`.
 - Browsers are not run through the new function: they outlive fob on purpose.
+
+## 2026-12-18: The DPAPI copy on WSL is never older than the keychain's
+
+On WSL, long-lived values are kept in the kernel keyring and sealed with Windows DPAPI in files, which `read` falls back to after a restart empties the keyring. A failure between the two copies could leave the sealed one older, and a restart would then bring back a value a later write had replaced: a refresh token already used, or a Cloudflare catalog missing tokens minted since.
+
+- **A write removes the sealed copy first**, writes the keychain, then seals again. Sealing that fails, or a process stopped in between, leaves no copy for a restart to restore, so the next command asks to sign in instead of using a superseded sign-in. A sealed copy that cannot be removed stops the write before anything changes.
+- **A full keyring** keeps the value in DPAPI alone only once the older value has left the keychain; one that cannot be removed would shadow the new value, so the write fails instead. When sealing fails as well, the error says the value was not kept.
+- **A delete** still removes the keychain's copy first. Either failure is reported and leaves the value readable, before and after a restart.
+- **A read** that cannot unseal is an error, not a missing value, which would ask to sign in again and overwrite a sign-in that is there.
+- Evicting expired cached credentials to make room happens only in a store named `keyutils`: another store's quota error says nothing about the kernel keyring.
+- Tests use a scripted keychain that fails chosen calls and a shell script in place of `powershell.exe`, on Linux; nothing was run against real DPAPI.
