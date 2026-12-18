@@ -163,16 +163,17 @@ jobs:
           mise_toml: |
             [tools]
             # The version whose schema biome.json names.
-            biome = "2.6.9"
+            biome = "2.6.11"
             shellcheck = "latest"
             shfmt = "latest"
-            # Maintained fork: rhysd/actionlint stalled at 1.7.12, without parallel steps.
-            "github:kjanat/actionlint" = "1.17.1"
+            # What `mise run lint:workflows` runs: rhysd/actionlint stalled at
+            # 1.7.12, without parallel steps.
+            jactionlint = "2.7.2"
       - parallel:
           - name: Biome
             run: biome check .
-          - name: actionlint
-            run: actionlint
+          - name: jactionlint
+            run: jactionlint
           - name: ShellCheck
             run: shellcheck docs/tools/refresh.sh
           - name: shfmt
