@@ -165,6 +165,7 @@ jobs:
             # The version whose schema biome.json names.
             biome = "2.6.9"
             shellcheck = "latest"
+            shfmt = "latest"
             # Maintained fork: rhysd/actionlint stalled at 1.7.12, without parallel steps.
             "github:kjanat/actionlint" = "1.17.1"
       - parallel:
@@ -174,6 +175,8 @@ jobs:
             run: actionlint
           - name: ShellCheck
             run: shellcheck docs/tools/refresh.sh
+          - name: shfmt
+            run: shfmt -d docs/tools/refresh.sh crates/omnifob/tests/shells
       - name: Read the inbox pin
         id: inbox
         run: |

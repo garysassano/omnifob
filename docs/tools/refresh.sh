@@ -20,13 +20,13 @@ awk -F'|' '
     repo = link; sub(/^.*\(https:\/\/github\.com\//, "", repo); sub(/\).*$/, "", repo)
     printf "%s\t%s\t%s\n", name, repo, trim($5)
   }' "$dir/README.md" |
-  while IFS=$'\t' read -r name repo status; do
-    status="$(tr -d '*_' <<<"$status" | tr ' ' '-')"
-    [[ -z "$filter" || "$status" == "$filter" ]] || continue
-    if info="$("$gh" api "repos/$repo" --jq '[.stargazers_count, .pushed_at[:10], .archived] | @tsv' 2>/dev/null)"; then
-      IFS=$'\t' read -r stars pushed archived <<<"$info"
-    else
-      stars="-" pushed="missing" archived="-"
-    fi
-    printf '%-32s %-10s %7s  %-10s %s\n' "${name:0:32}" "$status" "$stars" "$pushed" "$archived"
-  done
+	while IFS=$'\t' read -r name repo status; do
+		status="$(tr -d '*_' <<<"$status" | tr ' ' '-')"
+		[[ -z "$filter" || "$status" == "$filter" ]] || continue
+		if info="$("$gh" api "repos/$repo" --jq '[.stargazers_count, .pushed_at[:10], .archived] | @tsv' 2>/dev/null)"; then
+			IFS=$'\t' read -r stars pushed archived <<<"$info"
+		else
+			stars="-" pushed="missing" archived="-"
+		fi
+		printf '%-32s %-10s %7s  %-10s %s\n' "${name:0:32}" "$status" "$stars" "$pushed" "$archived"
+	done
