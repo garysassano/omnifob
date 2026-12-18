@@ -5598,6 +5598,45 @@ async fn profiles_follow_the_config_without_a_sync() {
     assert!(!status.contains("tok"), "{status}");
     let (exported, _) = fob.ok(&["export", "aws-config"]);
     assert!(exported.contains("acme/dev/ReadOnly"), "{exported}");
+    // Nor offered to shells, a directory, Cargo or a background renewal.
+    let completed = fob
+        .command(&["--", "fob", "exec", ""])
+        .env("COMPLETE", "fish")
+        .output()
+        .unwrap();
+    let completed = texts(&completed).0;
+    assert!(completed.contains("acme/dev/ReadOnly\t"), "{completed}");
+    assert!(!completed.contains("tok/"), "{completed}");
+    let dir = fob.root.join("tok-project");
+    std::fs::create_dir_all(&dir).unwrap();
+    fob.write_config(&format!(
+        "{edited}\n[directories]\n'{}' = \"tok/default/hetzner\"\n",
+        dir.display()
+    ));
+    let output = fob
+        .command(&["env", "--shell", "bash"])
+        .current_dir(&dir)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = texts(&output);
+    assert!(!output.status.success() && stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("is not a profile"), "{stderr}");
+    fob.write_config(&edited);
+    let request = json!({
+        "v": 1,
+        "kind": "get",
+        "operation": "read",
+        "registry": { "index-url": "sparse+https://index.crates.io/", "name": "crates-io" },
+        "args": ["tok/default/hetzner"],
+    });
+    let output = fob.run_with_stdin(&["--cargo-plugin"], &format!("{request}\n"));
+    let answer = texts(&output).0;
+    assert!(
+        answer.contains("no profile matches 'tok/default/hetzner'"),
+        "{answer}"
+    );
+    let (stdout, stderr) = fob.ok(&["renew", "tok/default/hetzner"]);
+    assert!(stdout.is_empty() && stderr.is_empty(), "{stderr}");
     assert_eq!(synced(), ["acme/dev/Admin", "tok/default/hetzner"]);
     assert_eq!(server.received_requests().await.unwrap().len(), asked);
 
@@ -5627,6 +5666,16 @@ async fn profiles_follow_the_config_without_a_sync() {
     // Signing in elsewhere: whose profiles those were no longer matters.
     fob.write_config(&edited.replace("acme.awsapps.com", "other.awsapps.com"));
     assert_eq!(listed(), "");
+    // By id, by part of one, or by account.
+    for query in [
+        &["acme/dev/Admin"][..],
+        &["dev"],
+        &["--account-id", "111111111111"],
+    ] {
+        let args = [&["exec"], query, &["--", "true"]].concat();
+        let stderr = fob.fails(&args);
+        assert!(stderr.contains("no profile matches"), "{query:?}: {stderr}");
+    }
     let (stdout, stderr) = fob.ok(&["sync", "--dry-run"]);
     assert!(
         stdout.is_empty() && stderr.contains("only `fob sync acme`"),
