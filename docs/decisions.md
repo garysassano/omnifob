@@ -1052,3 +1052,13 @@ Every audit line read as a handout, but `fob exec` wrote it before starting the 
 ## 2026-12-18: Match a Cargo credential to its registry
 
 A profile named in Cargo's global provider list can be asked about every registry. Match the requested index and registry name against the variables the profile exports before fetching a token whenever that mapping is known. A private registry must have its own `CARGO_REGISTRIES_<NAME>_TOKEN`. An unrelated registry can try the next provider. A registry name is supplied by Cargo, so users still need to trust the project's Cargo configuration.
+
+## 2026-12-18: gh and git respect explicit account choices
+
+Each of the three worked out on its own whose credentials to use, and where a rule did not fit, it fell back to something that did: another account, or the only value there was.
+
+- What is **named** decides, and is never replaced. An account that is signed out or cannot be read is an error about that account, for gh as it already was for git. An unreadable one still counts when an organisation belongs to several, so a locked keychain does not change who gh runs as. The choice is made before any token is fetched, so a refusal leaves no audit entry.
+- gh's accounts come from the **config**, with the organisations of the last sync, so one that was just added is known by its login.
+- A **profile from `fob exec` or `fob use`** counts for all three. For git it comes after the username git sends, which is set for the directory or written in the URL: a script started with one account may still push to another's repository.
+- gh's command line is read **as gh reads it** (`gh/target.rs`, from `gh help reference` and the source at 2.107): a URL before `-R`, anything named before `GH_REPO`, every name under github.com as github.com, aliases that stand for aliases. Only the argument that is a repository or something in one is looked at, so a URL in a search or a template is no Enterprise host. The table of flags that take a value needs a look when gh adds commands; an unknown flag before the repository is the risk.
+- Not changed: git without a username still uses the only account that can be read, with a warning about the other, since nobody named that one.

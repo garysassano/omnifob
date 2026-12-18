@@ -316,7 +316,7 @@ git names the account in `credential.https://github.com.username`, which an `inc
 ```
 
 - With a username, the integration that signs in as that account answers. One signed out is refused with `fob login <name>` as the fix, rather than leaving git to another helper.
-- Without one, the only signed-in account answers; with several, git is refused and told to set the username.
+- Without one, the GitHub profile `fob exec` or `fob use` named answers, as for gh; otherwise the only signed-in account. With several, git is refused and told to set the username.
 - An account no integration signs in as, and other hosts, are left to the next helper. `gist.github.com` uses the github.com accounts.
 - `store` and `erase` change nothing: tokens come only from `fob login`.
 - Under a coding agent, an account `[agent] profiles` leaves out — including one fob does not hold — is refused instead of passed to another helper.
@@ -328,12 +328,12 @@ git names the account in `credential.https://github.com.username`, which an `inc
 The account comes from, in order:
 
 1. A GitHub profile `fob exec` or `fob use` named.
-2. The owner of a repository or account the command names: `-R`/`--repo`, `GH_REPO`, `--resource` (for `gh event listen` and `gh event subscription create`), a github.com URL, `--owner` / `--org` (and `-o` on commands where it means organisation or owner, such as `secret`, `variable`, `ruleset`, `attestation`, `codespace` and `status`), `gh repo list <owner>`, `gh repo create|clone|view|fork|... <owner>/<repo>`, or `repos/OWNER/...`, `orgs/OWNER/...` and `users/OWNER/...` in `gh api` (including `https://api.github.com/...`). The account whose login it is, or that belongs to that organisation, is used, so `gh pr list -R client-org/web` or `gh repo list client-org` uses the client's account from any directory. When several accounts match, the current repository's account is used if it is one of them.
+2. The owner of a repository or account the command names: a github.com URL of a repository, issue or pull request, `-R`/`--repo`, `--resource` (for `gh event listen` and `gh event subscription create`), `--owner` / `--org` / `--target-owner` (and `-o` on commands where it means organisation or owner, such as `secret`, `variable`, `ruleset`, `attestation`, `codespace` and `status`), `gh repo list <owner>`, `gh repo create|clone|view|fork|... <owner>/<repo>`, `gh extension install` and `gh skill install`, or `repos/OWNER/...`, `orgs/OWNER/...` and `users/OWNER/...` in `gh api` (including `https://api.github.com/...`); then `GH_REPO`, which gh itself reads only where a command names no repository. The account whose login it is, or that belongs to that organisation, is used, so `gh pr list -R client-org/web` or `gh repo list client-org` uses the client's account from any directory. When several accounts match, the current repository's account is used if it is one of them.
 3. The account git would use here for `git push`: the username `credential.https://github.com.username` gives, from your global git config and its `includeIf` sections (never a repository's own). Inside a tree an `includeIf` section names its account; anywhere else the global value applies, usually your own account. Without one, the only signed-in account.
 
-Anything else is refused with what to do, such as running gh in the repository it acts on, passing `-R`, adding the account with `fob add github`, or running `gh` without the shim.
+An account chosen this way that is signed out, or whose sign-in cannot be read, is an error that names it; gh never runs as another one instead. Anything else is refused with what to do, such as running gh in the repository it acts on, passing `-R`, adding the account with `fob add github`, or running `gh` without the shim.
 
-gh signs in or prints a token only through fob: `gh auth` runs for `status` and help only, never with `--show-token` (`-t`), and gh aliases are expanded before that check (shell aliases, `!...`, are not). `GH_TOKEN` and `GITHUB_TOKEN` from the environment are ignored, and so are git variables such as `GIT_DIR` that would make another directory look like the repository. Under a coding agent, an account `[agent] profiles` leaves out is refused. None of this is a security boundary: the real gh is one path away.
+gh signs in or prints a token only through fob: `gh auth` runs for `status` and help only, never with `--show-token` (`-t`), and gh aliases, also those that stand for another alias, are expanded before that check (shell aliases, `!...`, are not). `GH_TOKEN` and `GITHUB_TOKEN` from the environment are ignored, and so are git variables such as `GIT_DIR` that would make another directory look like the repository. Under a coding agent, an account `[agent] profiles` leaves out is refused. None of this is a security boundary: the real gh is one path away.
 
 ## Token-only providers (`token`)
 
