@@ -41,6 +41,12 @@ pub struct GitHubConfig {
     /// permissions instead.
     #[serde(default)]
     pub extra_scopes: Vec<String>,
+    /// With `sign_in = "oauth"`, ask for a token that expires after eight
+    /// hours and renews with a rotating refresh token (the `offline_access`
+    /// scope), as GitHub CLI does by default since 2.108. Takes effect at
+    /// the next `fob login`.
+    #[serde(default)]
+    pub expiring_tokens: bool,
     /// The browser in `[browsers]` that this integration's sign-ins and
     /// consoles open in; by default the system's.
     #[serde(default)]
@@ -170,6 +176,12 @@ impl GitHubConfig {
         if self.owner.is_some() && self.token_kind() == GitHubTokenKind::Classic {
             return Err(
                 "owner applies to fine-grained tokens (token = \"fine-grained\"); a classic token reaches every owner"
+                    .to_string(),
+            );
+        }
+        if self.expiring_tokens && self.sign_in != GitHubSignIn::Oauth {
+            return Err(
+                "expiring_tokens applies to OAuth sign-ins (sign_in = \"oauth\"); a pasted token expires as it was created"
                     .to_string(),
             );
         }
@@ -376,6 +388,12 @@ mod tests {
         );
         let error = github("extra_scopes = [\"offline_access\"]").unwrap_err();
         assert!(error.contains("is not a GitHub OAuth scope"), "{error}");
+        assert!(github("expiring_tokens = true").is_ok());
+        let error = github("sign_in = \"token\"\nexpiring_tokens = true").unwrap_err();
+        assert!(
+            error.contains("expiring_tokens applies to OAuth sign-ins"),
+            "{error}"
+        );
         let error =
             github("sign_in = \"token\"\ntoken = \"fine-grained\"\nextra_scopes = [\"user\"]")
                 .unwrap_err();

@@ -5,10 +5,10 @@ Status: 🆕 not looked at yet, 👀 watching, ⬜ wanted, ✅ done, ➖ does no
 
 | Date | Item | Status | Changelog | Blog | Notes |
 | --- | --- | --- | --- | --- | --- |
-| 2026-12-16 | GitHub CLI: Expiring tokens by default for new sign-ins | 🆕 | [Changelog](https://github.blog/changelog/2026-12-16-github-cli-expiring-tokens-by-default-for-new-logins-ga/) |  |  |
+| 2026-12-16 | GitHub CLI: Expiring tokens by default for new sign-ins | 👀 | [Changelog](https://github.blog/changelog/2026-12-16-github-cli-expiring-tokens-by-default-for-new-logins-ga/) |  | gh 2.108 adds `offline_access` to its device flow. fob asks for it with `expiring_tokens = true`; the default follows once a renewal without the client secret is tried live. |
 | 2026-12-15 | GitHub Enterprise Server 3.23 is now generally available | 🆕 | [Changelog](https://github.blog/changelog/2026-12-15-github-enterprise-server-3-23-ga/) |  |  |
 | 2026-12-14 | npm to end direct publishing with bypass-2FA tokens | 🆕 | [Changelog](https://github.blog/changelog/2026-12-14-npm-ending-bypass-2fa-direct-publishing-feb-28-2027-whats-next-ga/) |  |  |
-| 2026-12-04 | New GitHub Apps and OAuth apps require expiring user tokens | 🆕 | [Changelog](https://github.blog/changelog/2026-12-04-require-expiring-user-tokens-for-new-github-apps-and-oauth-apps-ga-ga/) |  | |
+| 2026-12-04 | New GitHub Apps and OAuth apps require expiring user tokens | ➖ | [Changelog](https://github.blog/changelog/2026-12-04-require-expiring-user-tokens-for-new-github-apps-and-oauth-apps-ga-ga/) |  | From 2027-01-05. GitHub CLI's and Git Credential Manager's apps are not new; an `own` app registered after it issues expiring tokens, which fob already renews (the app form already keeps "Expire user access tokens" ticked). |
 | 2026-12-03 | GitHub Copilot server-to-server authentication is now generally available | 🆕 | [Changelog](https://github.blog/changelog/2026-12-03-github-copilot-server-to-server-authentication-is-now-generally-available/) |  | |
 | 2026-12-02 | Per-model token breakdown in the AI usage REST API | 🆕 | [Changelog](https://github.blog/changelog/2026-12-02-per-model-token-breakdown-in-the-ai-usage-rest-api/) |  | |
 | 2026-11-30 | Deprecating redirect URI fragments for OAuth and GitHub Apps | 🆕 | [Changelog](https://github.blog/changelog/2026-11-30-deprecating-redirect-uri-fragments-for-oauth-and-github-apps/) |  | |
