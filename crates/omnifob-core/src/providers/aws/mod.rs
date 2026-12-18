@@ -13,6 +13,20 @@ pub mod sts;
 use aws_sdk_sts::config::http::HttpResponse;
 use aws_sdk_sts::error::{ProvideErrorMetadata, SdkError};
 
+/// The behavior version of every AWS client fob builds, pinned rather than
+/// `latest()`, so an SDK update changes no default unnoticed.
+///
+/// `v2026_12_14` retries `ExpiredToken` after invalidating the resolved
+/// identity, for a credentials provider that can refresh. fob's clients hold
+/// fixed credentials, or send a web identity token in the request, so the
+/// retry repeats the refused values; fob itself starts a new session or gets
+/// a new token instead. When this stops compiling, decide again with the
+/// versions between.
+#[allow(deprecated)]
+pub(crate) fn behavior_version() -> aws_sdk_sts::config::BehaviorVersion {
+    aws_sdk_sts::config::BehaviorVersion::v2026_11_17()
+}
+
 /// Where every AWS call goes, for tests: the current context's
 /// [`Endpoints::aws`](crate::Endpoints::aws), from `OMNIFOB_AWS_ENDPOINT`.
 pub(crate) fn endpoint_override() -> Option<String> {

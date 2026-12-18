@@ -70,7 +70,7 @@ pub(crate) fn sts_client(creds: &Credentials, region: &str) -> anyhow::Result<aw
     let config = aws_sdk_sts::Config::builder()
         .region(aws_sdk_sts::config::Region::new(region.to_string()))
         .credentials_provider(provider)
-        .behavior_version(aws_sdk_sts::config::BehaviorVersion::latest());
+        .behavior_version(super::behavior_version());
     let config = super::aws_endpoint!(config, STS_ENDPOINT_VARIABLE);
     Ok(aws_sdk_sts::Client::from_conf(config.build()))
 }
@@ -81,7 +81,7 @@ pub(crate) fn sts_client(creds: &Credentials, region: &str) -> anyhow::Result<aw
 pub(crate) fn unsigned_sts_client(region: &str) -> aws_sdk_sts::Client {
     let config = aws_sdk_sts::Config::builder()
         .region(aws_sdk_sts::config::Region::new(region.to_string()))
-        .behavior_version(aws_sdk_sts::config::BehaviorVersion::latest());
+        .behavior_version(super::behavior_version());
     let config = super::aws_endpoint!(config, STS_ENDPOINT_VARIABLE);
     aws_sdk_sts::Client::from_conf(config.build())
 }

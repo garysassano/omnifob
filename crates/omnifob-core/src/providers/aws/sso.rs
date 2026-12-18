@@ -208,7 +208,7 @@ where
 fn oidc_client(region: &str) -> aws_sdk_ssooidc::Client {
     let config = aws_sdk_ssooidc::Config::builder()
         .region(aws_sdk_ssooidc::config::Region::new(region.to_string()))
-        .behavior_version(aws_sdk_ssooidc::config::BehaviorVersion::latest());
+        .behavior_version(super::behavior_version());
     let config = super::aws_endpoint!(config, OIDC_ENDPOINT_VARIABLE);
     aws_sdk_ssooidc::Client::from_conf(config.build())
 }
@@ -228,7 +228,7 @@ fn portal_client(region: &str) -> aws_sdk_sso::Client {
             aws_sdk_sso::config::retry::RetryConfig::adaptive()
                 .with_max_attempts(PORTAL_MAX_ATTEMPTS),
         )
-        .behavior_version(aws_sdk_sso::config::BehaviorVersion::latest());
+        .behavior_version(super::behavior_version());
     let config = super::aws_endpoint!(config, PORTAL_ENDPOINT_VARIABLE);
     aws_sdk_sso::Client::from_conf(config.build())
 }
