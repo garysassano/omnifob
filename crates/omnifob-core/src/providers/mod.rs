@@ -270,30 +270,73 @@ pub enum SignIn {
     },
 }
 
+/// Whether a sign-in can be used, as far as what is stored tells.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    SignedIn,
+    /// Its token expired, and it renews only while a session fob cannot see
+    /// lasts: only the provider can tell.
+    NeedsCheck,
+    SignedOut,
+}
+
+impl SignIn {
+    /// Whether the sign-in can be used at `now`, from what is stored alone.
+    pub fn standing(self, now: Timestamp) -> Standing {
+        match self {
+            SignIn::SignedOut(_) => Standing::SignedOut,
+            SignIn::Token => Standing::SignedIn,
+            SignIn::Session { expires_at, .. } if expires_at > now => Standing::SignedIn,
+            SignIn::Session {
+                refreshable: true, ..
+            } => Standing::NeedsCheck,
+            SignIn::Session { .. } => Standing::SignedOut,
+        }
+    }
+}
+
+/// A sign-in as one read of the store found it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub sign_in: SignIn,
+    /// Who it signed in as, where that is known without asking the
+    /// provider: the Google or Microsoft account stored with it, or the
+    /// configured GitHub user.
+    pub account: Option<String>,
+}
+
 pub fn sign_in(name: &str, integration: &Integration) -> anyhow::Result<SignIn> {
-    let state = stored_sign_in(name, integration)?;
-    Ok(match state {
+    Ok(snapshot(name, integration)?.sign_in)
+}
+
+/// The sign-in and its account, read together so they cannot disagree.
+pub fn snapshot(name: &str, integration: &Integration) -> anyhow::Result<Snapshot> {
+    let (sign_in, account) = match integration {
+        Integration::AwsSso(_) => (aws::sso::sign_in_state(name)?, None),
+        Integration::AwsLogin(_) => (aws::login::sign_in_state(name)?, None),
+        Integration::AwsIam(_) => (aws::iam::sign_in_state(name)?, None),
+        Integration::Gcp(_) => gcp::sign_in_state(name)?,
+        Integration::Azure(_) => azure::sign_in_state(name)?,
+        // Nothing to sign in to: the program is run when needed.
+        Integration::Command(_) => (SignIn::Token, None),
+        Integration::Token(_) => (token::sign_in_state(name)?, None),
+        Integration::GitHub(c) => {
+            let sign_in = github::sign_in_state(name)?;
+            let signed_in = !matches!(sign_in, SignIn::SignedOut(_));
+            (sign_in, signed_in.then(|| c.username.clone()))
+        }
+        Integration::Cloudflare(c) if c.uses_oauth() => {
+            (cloudflare::oauth::sign_in_state(name)?, None)
+        }
+        Integration::Cloudflare(_) => (cloudflare::bootstrap_sign_in_state(name)?, None),
+    };
+    let sign_in = match sign_in {
         SignIn::SignedOut(SignedOutReason::NotSignedIn) if ended::get(name).is_some() => {
             SignIn::SignedOut(SignedOutReason::Ended)
         }
         state => state,
-    })
-}
-
-fn stored_sign_in(name: &str, integration: &Integration) -> anyhow::Result<SignIn> {
-    match integration {
-        Integration::AwsSso(_) => aws::sso::sign_in_state(name),
-        Integration::AwsLogin(_) => aws::login::sign_in_state(name),
-        Integration::AwsIam(_) => aws::iam::sign_in_state(name),
-        Integration::Gcp(_) => gcp::sign_in_state(name),
-        Integration::Azure(_) => azure::sign_in_state(name),
-        // Nothing to sign in to: the program is run when needed.
-        Integration::Command(_) => Ok(SignIn::Token),
-        Integration::Token(_) => token::sign_in_state(name),
-        Integration::GitHub(_) => github::sign_in_state(name),
-        Integration::Cloudflare(c) if c.uses_oauth() => cloudflare::oauth::sign_in_state(name),
-        Integration::Cloudflare(_) => cloudflare::bootstrap_sign_in_state(name),
-    }
+    };
+    Ok(Snapshot { sign_in, account })
 }
 
 /// Returns credentials for a profile, reusing cached ones while they are
@@ -1703,6 +1746,29 @@ pub fn forget_removed_credentials<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standing_follows_expiry_and_renewal() {
+        let now = Timestamp::now();
+        let session = |expires_at, refreshable| SignIn::Session {
+            expires_at,
+            refreshable,
+        };
+        let later = now + jiff::SignedDuration::from_secs(1);
+        assert_eq!(SignIn::Token.standing(now), Standing::SignedIn);
+        for reason in [
+            SignedOutReason::NotSignedIn,
+            SignedOutReason::Ended,
+            SignedOutReason::OlderRelease,
+        ] {
+            assert_eq!(SignIn::SignedOut(reason).standing(now), Standing::SignedOut);
+        }
+        assert_eq!(session(later, false).standing(now), Standing::SignedIn);
+        assert_eq!(session(later, true).standing(now), Standing::SignedIn);
+        // At its expiry a session is over, unless it may renew.
+        assert_eq!(session(now, false).standing(now), Standing::SignedOut);
+        assert_eq!(session(now, true).standing(now), Standing::NeedsCheck);
+    }
 
     #[test]
     fn roles_that_need_mfa_keep_their_lifetime_under_a_cap() {

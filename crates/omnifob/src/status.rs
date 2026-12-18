@@ -4,7 +4,7 @@ use std::process::ExitCode;
 
 use anyhow::bail;
 use jiff::Timestamp;
-use omnifob_core::providers::{self, SignIn, SignedOutReason, azure, gcp};
+use omnifob_core::providers::{self, SignIn, SignedOutReason, Standing};
 use omnifob_core::{Integration, paths};
 use serde_json::json;
 
@@ -130,15 +130,7 @@ impl App {
             if only.is_some_and(|selected| selected != name) {
                 continue;
             }
-            let sign_in = providers::sign_in(name, integration)?;
-            let account = match (sign_in, integration) {
-                (SignIn::Token, Integration::Gcp(_)) => gcp::account(name)?,
-                (SignIn::Token, Integration::Azure(_)) => azure::account(name)?,
-                (SignIn::Token | SignIn::Session { .. }, Integration::GitHub(c)) => {
-                    Some(c.username.clone())
-                }
-                _ => None,
-            };
+            let providers::Snapshot { sign_in, account } = providers::snapshot(name, integration)?;
             let synced = self.cache.integrations.get(name);
             let state = describe(
                 name,
@@ -163,24 +155,22 @@ impl App {
             let integrations: Vec<serde_json::Value> = rows
                 .iter()
                 .map(|row| {
-                    let (signed_in, expires_at, renews, reason) = match row.sign_in {
+                    let standing = row.sign_in.standing(now);
+                    let signed_in = standing != Standing::SignedOut;
+                    let needs_check = standing == Standing::NeedsCheck;
+                    // `reason` is shown only when signed out.
+                    let (expires_at, renews, reason) = match row.sign_in {
                         SignIn::SignedOut(reason) => (
-                            false,
                             None,
                             false,
                             Some(signed_out_reason(reason, row.synced_at.is_some()).0),
                         ),
-                        SignIn::Token => (true, None, false, None),
+                        SignIn::Token => (None, false, None),
                         SignIn::Session {
                             expires_at,
                             refreshable,
-                        } => {
-                            let active = expires_at > now || refreshable;
-                            let reason = (!active).then_some("session_expired");
-                            (active, Some(expires_at), refreshable, reason)
-                        }
+                        } => (Some(expires_at), refreshable, Some("session_expired")),
                     };
-                    let needs_check = needs_check(row.sign_in, now);
                     let mut obj = serde_json::Map::new();
                     obj.insert("name".into(), json!(row.name));
                     obj.insert("type".into(), json!(row.kind));
@@ -259,7 +249,10 @@ impl App {
                 crate::profiles_count(row.profiles)
             );
         }
-        if rows.iter().any(|row| needs_check(row.sign_in, now)) {
+        if rows
+            .iter()
+            .any(|row| row.sign_in.standing(now) == Standing::NeedsCheck)
+        {
             println!(
                 "Sign-ins that renew \"if still open\" may have ended since; `fob check` asks the providers."
             );
@@ -323,12 +316,6 @@ fn check_json(result: &Result<String, Failure>) -> serde_json::Value {
             object.into()
         }
     }
-}
-
-/// Whether the stored state cannot tell if the sign-in still works: its
-/// token expired and renews only while a session fob cannot see lasts.
-fn needs_check(sign_in: SignIn, now: Timestamp) -> bool {
-    matches!(sign_in, SignIn::Session { expires_at, refreshable: true } if expires_at <= now)
 }
 
 struct Row<'a> {

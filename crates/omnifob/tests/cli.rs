@@ -2928,16 +2928,18 @@ fn status_selects_one_integration_before_reading_secrets() {
 }
 
 /// `fob status` says when the token of a sign-in that renews has expired,
-/// rather than "signed in", and points to `fob check`.
+/// rather than "signed in", and points to `fob check`, without asking the
+/// provider; `fob list` agrees.
 #[tokio::test(flavor = "multi_thread")]
 async fn status_does_not_call_a_lapsed_portal_session_signed_in() {
-    let (fob, _server) = synced_portal("status-lapsed").await;
+    let (fob, server) = synced_portal("status-lapsed").await;
     let token = fob.secret("aws-sso/acme/token");
     let mut stored: Value =
         serde_json::from_str(&std::fs::read_to_string(&token).unwrap()).unwrap();
     stored["expires_at"] = json!("2020-01-01T00:00:00Z");
     stored["refresh_token"] = json!("refresh-1");
     std::fs::write(&token, stored.to_string()).unwrap();
+    let asked = server.received_requests().await.unwrap().len();
     let (stdout, _) = fob.ok(&["status"]);
     assert!(stdout.contains("acme  aws-sso  token expired"), "{stdout}");
     assert!(
@@ -2952,7 +2954,12 @@ async fn status_does_not_call_a_lapsed_portal_session_signed_in() {
     let value: Value = serde_json::from_str(&stdout).unwrap();
     let acme = &value["integrations"][0];
     assert_eq!(acme["needs_check"], json!(true), "{acme}");
+    assert_eq!(acme["signed_in"], json!(true), "{acme}");
     assert_eq!(acme["renews"], json!(true), "{acme}");
+    assert_eq!(server.received_requests().await.unwrap().len(), asked);
+    let (stdout, _) = fob.ok(&["list", "--json"]);
+    let list: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(list["profiles"][0]["sign_in"], "needs_check", "{list}");
 }
 
 /// A copy of the agent skill from another release is pointed out, once

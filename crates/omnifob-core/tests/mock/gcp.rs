@@ -155,6 +155,10 @@ async fn browser_sign_in_follows_gcloud() {
         gcp::account("g").unwrap().as_deref(),
         Some("me@example.com")
     );
+    let integration = Integration::Gcp(config.clone());
+    let snapshot = omnifob_core::providers::snapshot("g", &integration).unwrap();
+    assert_eq!(snapshot.sign_in, omnifob_core::providers::SignIn::Token);
+    assert_eq!(snapshot.account.as_deref(), Some("me@example.com"));
     // `fob login` keeps the sign-in only for the client it was made with.
     assert!(gcp::session_matches("g", &config).unwrap());
     let own_client = gcp_config(

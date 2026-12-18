@@ -1134,16 +1134,10 @@ pub(crate) fn sign_in_state(config: &omnifob_core::Config, integration: &str) ->
     let Ok(found) = config.integration(integration) else {
         return SignInState::Unknown;
     };
-    match providers::sign_in(integration, found) {
-        Ok(providers::SignIn::SignedOut(_)) => SignInState::SignedOut,
-        Ok(providers::SignIn::Token) => SignInState::SignedIn,
-        Ok(providers::SignIn::Session { expires_at, .. }) if expires_at > Timestamp::now() => {
-            SignInState::SignedIn
-        }
-        Ok(providers::SignIn::Session {
-            refreshable: true, ..
-        }) => SignInState::NeedsCheck,
-        Ok(providers::SignIn::Session { .. }) => SignInState::SignedOut,
+    match providers::sign_in(integration, found).map(|s| s.standing(Timestamp::now())) {
+        Ok(providers::Standing::SignedIn) => SignInState::SignedIn,
+        Ok(providers::Standing::NeedsCheck) => SignInState::NeedsCheck,
+        Ok(providers::Standing::SignedOut) => SignInState::SignedOut,
         Err(_) => SignInState::Unknown,
     }
 }
