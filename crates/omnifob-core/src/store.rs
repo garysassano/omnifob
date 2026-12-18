@@ -828,7 +828,7 @@ mod wsl {
         // The directory and file are the user's only: even sealed, the file
         // names give away integrations and profiles.
         crate::files::create_private_dir(cx.state_dir()?)?;
-        crate::files::write_private(&file(cx, key)?, sealed)
+        crate::files::write_durable(&file(cx, key)?, sealed)
     }
 
     pub fn read(cx: &Context, key: &str) -> anyhow::Result<Option<String>> {
@@ -853,11 +853,9 @@ mod wsl {
         if !persisted(key) || !may_have_copies(cx) {
             return Ok(false);
         }
-        match std::fs::remove_file(file(cx, key)?) {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+        // Durably, as `set` removes the copy before replacing the value:
+        // brought back by a power loss, it would be the older one.
+        Ok(crate::files::remove_durable(&file(cx, key)?)?)
     }
 
     #[cfg(test)]

@@ -152,6 +152,92 @@ pub fn write_private(path: &Path, contents: impl AsRef<[u8]>) -> anyhow::Result<
     write(path, contents.as_ref(), Access::Private)
 }
 
+/// Like [`write_private`], and the file is there after a power loss too,
+/// not only after the process stops: its directory is synced after the
+/// rename. For what cannot be fetched again (sealed secrets, the IDs of
+/// minted tokens), since it costs another disk flush, about as much as the
+/// write itself; caches, history and profiles are recreated instead.
+///
+/// A directory the write creates lasts too: each one, and the existing one
+/// it is created in, is synced, since a new entry is only as lasting as the
+/// directory that holds it.
+pub fn write_durable(path: &Path, contents: impl AsRef<[u8]>) -> anyhow::Result<()> {
+    let dirs = dirs_to_sync(parent(path))?;
+    write(path, contents.as_ref(), Access::Private)?;
+    for dir in dirs {
+        sync_dir(&dir)?;
+    }
+    Ok(())
+}
+
+/// `dir`, and while it is missing each of its parents, up to the first that
+/// exists: what a write that creates `dir` has to sync, deepest first.
+fn dirs_to_sync(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut dirs = vec![dir.to_path_buf()];
+    let mut current = dir;
+    while !current
+        .try_exists()
+        .with_context(|| format!("looking for {}", current.display()))?
+    {
+        match current.parent() {
+            Some(up) if !up.as_os_str().is_empty() => {
+                dirs.push(up.to_path_buf());
+                current = up;
+            }
+            _ => break,
+        }
+    }
+    Ok(dirs)
+}
+
+/// Removes `path` so that it stays removed after a power loss; returns
+/// whether it was there. A file already gone still has its directory
+/// synced: an earlier attempt may have removed it and failed to sync.
+pub fn remove_durable(path: &Path) -> std::io::Result<bool> {
+    let removed = match retry_busy(|| std::fs::remove_file(path)) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    let dir = parent(path);
+    // A missing directory never held the file.
+    if removed || dir.try_exists()? {
+        sync_dir(dir).map_err(std::io::Error::other)?;
+    }
+    Ok(removed)
+}
+
+/// Makes what was created, renamed or removed in `dir` last through a power
+/// loss. On Unix that takes syncing the directory itself; a file system that
+/// cannot (some network ones) is taken at its word. Windows cannot open a
+/// directory for it through the standard library, and NTFS journals renames.
+pub fn sync_dir(dir: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let synced = std::fs::File::open(dir).and_then(|d| d.sync_all());
+        match synced {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::InvalidInput | std::io::ErrorKind::Unsupported
+                ) =>
+            {
+                tracing::debug!("{} cannot be synced ({e})", dir.display());
+            }
+            other => other.with_context(|| format!("syncing {}", dir.display()))?,
+        }
+    }
+    let _ = dir;
+    Ok(())
+}
+
+fn parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    }
+}
+
 /// Where a symbolic link that points at nothing yet would lead, or `path`
 /// itself when it is no link.
 fn dangling_target(path: &Path) -> PathBuf {
@@ -274,6 +360,34 @@ fn retry<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durable_writes_and_removals() {
+        let dir = scratch("durable");
+        let file = dir.join("catalog.json");
+        write_durable(&file, "one").unwrap();
+        write_durable(&file, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "two");
+        assert_eq!(entries(&dir), ["catalog.json"]);
+        assert!(remove_durable(&file).unwrap());
+        assert!(!remove_durable(&file).unwrap());
+        assert!(!remove_durable(&dir.join("missing/catalog.json")).unwrap());
+        sync_dir(&dir).unwrap();
+
+        // A first write syncs each directory it creates, and the one they
+        // are created in.
+        let deep = dir.join("a/b/c");
+        assert_eq!(
+            dirs_to_sync(&deep).unwrap(),
+            [deep.clone(), dir.join("a/b"), dir.join("a"), dir.clone()]
+        );
+        write_durable(&deep.join("catalog.json"), "one").unwrap();
+        assert_eq!(dirs_to_sync(&deep).unwrap(), std::slice::from_ref(&deep));
+        // Only Unix syncs a directory; elsewhere there is nothing to fail.
+        #[cfg(unix)]
+        assert!(sync_dir(&dir.join("missing")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// A fresh directory under the system's temporary directory.
     fn scratch(name: &str) -> PathBuf {
