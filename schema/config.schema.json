@@ -1247,6 +1247,11 @@
               "description": "The client ID of the OAuth app registered on this account; requires\n`oauth_app = \"own\"`.",
               "type": "string"
             },
+            "expiring_tokens": {
+              "default": false,
+              "description": "With `sign_in = \"oauth\"`, ask for a token that expires after eight\nhours and renews with a rotating refresh token (the `offline_access`\nscope), as GitHub CLI does by default since 2.108. Takes effect at\nthe next `fob login`.",
+              "type": "boolean"
+            },
             "extra_scopes": {
               "default": [],
               "description": "OAuth scopes the token gets besides the ones fob always asks for\n(`repo`, `read:org`, `gist` and `workflow`), such as `user`, which\nmanaging star Lists needs. With `sign_in = \"oauth\"` the device flow\nasks for them, and a stored sign-in without them is not kept; with a\nclassic token they come ticked on the page. Fine-grained tokens have\npermissions instead.",
@@ -1294,6 +1299,11 @@
                 }
               ],
               "description": "The browser in `[browsers]` that this integration's sign-ins and\nconsoles open in; by default the system's."
+            },
+            "expiring_tokens": {
+              "default": false,
+              "description": "With `sign_in = \"oauth\"`, ask for a token that expires after eight\nhours and renews with a rotating refresh token (the `offline_access`\nscope), as GitHub CLI does by default since 2.108. Takes effect at\nthe next `fob login`.",
+              "type": "boolean"
             },
             "extra_scopes": {
               "default": [],

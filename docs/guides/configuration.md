@@ -226,6 +226,7 @@ gh still runs every command: fob holds a token per account, keeps it in the OS k
 type = "github"
 username = "octocat"           # the account; profile id me/octocat/github
                                # signs in through GitHub CLI's OAuth app, as `gh auth login` does
+# expiring_tokens = true       # optional: eight-hour tokens that renew themselves
 
 [integrations.client]
 type = "github"
@@ -259,6 +260,8 @@ Every OAuth app gets the same token: fob asks for the scopes gh asks for (`repo`
 - `github-cli` (the default): GitHub CLI's app, the one `gh auth login` signs in through. There is nothing to register, and an organisation that restricts OAuth apps lets it in if it approved GitHub CLI, which many do because their developers use gh. GitHub shows the sign-in as GitHub CLI's, on the approval page, under Settings > Applications, and to the organisation's owners, and revoking GitHub CLI there also signs out every `gh auth login` of that account.
 - `git-credential-manager`: Git Credential Manager's app, for an organisation that approved that one and not GitHub CLI. GitHub shows the sign-in as Git Credential Manager's.
 - `own`: an app registered on the account itself, which GitHub shows by its own name. An organisation that restricts OAuth apps must approve it before its repositories answer.
+
+`expiring_tokens = true` asks for a token that expires after eight hours and renews itself with a refresh token that rotates on each use and lasts six months, as `gh auth login` does by default since GitHub CLI 2.108 (the `offline_access` scope). It works with any of the three apps and takes effect at the next `fob login <name>`; a token already stored keeps not expiring until then. It reaches what a token that never expires reaches. GitHub documents renewing a device-flow token without the app's client secret, which is how fob renews it, but that has not been tried against GitHub yet, so it is not the default.
 
 GitHub CLI's and Git Credential Manager's client IDs are public, written in each program's source, so fob signs in as those programs do; nobody's secret is involved, and gh still runs the commands. The token is kept in the OS keychain, as `gh auth login` keeps it where a keyring is available (where none is, on WSL or a server without one, gh writes it in plaintext to `~/.config/gh/hosts.yml`, which fob never does).
 

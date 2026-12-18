@@ -1085,3 +1085,11 @@ fob built its AWS clients with `BehaviorVersion::latest()`. The SDK releases of 
 - Every client takes its behavior version from one function in `providers/aws/mod.rs`, pinned to `v2026_11_17`, the behavior fob had.
 - AWS documents pinning as the way to keep earlier behavior. The constructor is deprecated, so the pin carries an `allow` and its reason, and a release that removes it fails to build, which forces a new decision rather than a silent change.
 - A retry classifier that forbids retrying `ExpiredToken` would have kept `latest()`, but a classifier sees a type-erased error, and reading its code means a downcast per operation fob calls.
+
+## 2026-12-18: Expiring GitHub tokens are opt-in until renewal is tried live
+
+GitHub CLI 2.108 asks for `offline_access` in its device flow by default, so `gh auth login` gets eight-hour tokens with a rotating refresh token. fob signs in through the same app and asked for the long-lived token. `expiring_tokens = true` now asks for `offline_access` too.
+
+- It is a key rather than `offline_access` in `extra_scopes`, because GitHub does not list it among a token's scopes: fob would find the stored sign-in missing a scope and ask for a new one each time. The key also leaves room to make it the default, with `false` as the way out, as gh has `--no-expiring`.
+- It is not the default yet. gh refreshes with its app's client secret, which is in its source; fob renews device-flow tokens with the client ID alone, as GitHub documents for the device flow, and that has only met mocks. A renewal GitHub refused would end every sign-in after eight hours.
+- A token stored before the key was set is kept, as gh keeps existing credentials: the switch happens at the next `fob login`.

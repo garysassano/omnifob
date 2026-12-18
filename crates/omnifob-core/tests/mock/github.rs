@@ -735,6 +735,58 @@ async fn an_expiring_oauth_app_token_renews_without_a_client_secret() {
     );
 }
 
+/// `expiring_tokens` adds `offline_access` to the device flow's scopes, and
+/// only then: the token GitHub issues for it expires and renews.
+#[tokio::test]
+async fn expiring_tokens_ask_for_offline_access() {
+    let (_scratch, server) = setup_web().await;
+    Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "device_code": "dev-1",
+            "user_code": "ABCD-1234",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ghu_first",
+            "expires_in": 28800,
+            "refresh_token": "ghr_first",
+            "refresh_token_expires_in": 15897600,
+            "token_type": "bearer",
+            "scope": "gist,read:org,repo,workflow"
+        })))
+        .mount(&server)
+        .await;
+    user(
+        &server,
+        "ghu_first",
+        "octocat",
+        Some("gist, read:org, repo, workflow"),
+    )
+    .await;
+    for expiring in [true, false] {
+        let config = config(&format!(
+            "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\nexpiring_tokens = {expiring}\n"
+        ));
+        github::device_login("gh", &github(&config, "gh"), |_| {})
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        let start = requests
+            .iter()
+            .rfind(|r| r.url.path() == "/login/device/code")
+            .unwrap();
+        let body = String::from_utf8_lossy(&start.body);
+        assert_eq!(body.contains("offline_access"), expiring, "{body}");
+    }
+}
+
 /// A refresh token GitHub refuses ends the OAuth app sign-in.
 #[tokio::test]
 async fn a_refused_oauth_app_refresh_asks_for_a_new_sign_in() {

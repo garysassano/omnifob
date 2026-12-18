@@ -249,13 +249,16 @@ async fn start_device(
         #[serde(default)]
         interval: Option<u64>,
     }
+    let mut scope = scopes(config);
+    // Not a scope GitHub lists on the token: it asks for one that expires
+    // and comes with a refresh token.
+    if config.expiring_tokens {
+        scope.push("offline_access");
+    }
     let response = crate::http::client()
         .post(format!("{}/login/device/code", web_base()))
         .header("Accept", "application/json")
-        .form(&[
-            ("client_id", client_id),
-            ("scope", &scopes(config).join(" ")),
-        ])
+        .form(&[("client_id", client_id), ("scope", &scope.join(" "))])
         .send()
         .await
         .map_err(|e| anyhow::anyhow!("could not reach GitHub: {}", e.without_url()))?;
