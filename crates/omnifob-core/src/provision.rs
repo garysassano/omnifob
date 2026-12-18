@@ -686,42 +686,33 @@ pub async fn gcp_adc_endpoint(source: Arc<Source>) -> anyhow::Result<Provision> 
 /// one.
 pub async fn gcp_token_file(source: Arc<Source>) -> anyhow::Result<Provision> {
     let creds = source.first().await?;
-    let (token, mut expires_at) = gcp_token(&creds)?;
-    let mut token = token.to_string();
+    let (token, expires_at) = gcp_token(&creds)?;
     let file = TempFile::create(".token", token.as_bytes())?;
-    let path = file.path().to_path_buf();
-    let keep_fresh = async move {
-        let mut written = true;
-        loop {
-            let until_renewal = expires_at
-                .map(|at| at.duration_since(Timestamp::now()) - SignedDuration::from_mins(10))
-                .unwrap_or(SignedDuration::from_mins(50));
-            let wait = match written {
-                true => until_renewal.min(TOKEN_FILE_REWRITE).max(TOKEN_FILE_RETRY),
-                false => TOKEN_FILE_RETRY,
-            };
-            tokio::time::sleep(wait.unsigned_abs()).await;
-            if until_renewal <= wait {
-                match source.get().await {
-                    Ok(creds) => match gcp_token(&creds) {
-                        Ok((new, at)) => (token, expires_at) = (new.to_string(), at),
-                        Err(e) => tracing::warn!("{e:#}"),
-                    },
+    let renew = move || {
+        let source = source.clone();
+        async move {
+            match source.get().await {
+                Ok(creds) => match gcp_token(&creds) {
+                    Ok((new, at)) => Some((new.to_string(), at)),
                     Err(e) => {
-                        tracing::warn!("could not renew the gcloud token file: {}", failure(&e));
+                        tracing::warn!("{e:#}");
+                        None
                     }
+                },
+                Err(e) => {
+                    tracing::warn!("could not renew the gcloud token file: {}", failure(&e));
+                    None
                 }
             }
-            let result = crate::files::write_private(&path, &token);
-            // Said once, not at every attempt.
-            if let Err(e) = &result
-                && written
-            {
-                tracing::warn!("could not rewrite the gcloud token file: {e:#}");
-            }
-            written = result.is_ok();
         }
     };
+    let keep_fresh = keep_token_file(
+        file.path().to_path_buf(),
+        token.to_string(),
+        expires_at,
+        renew,
+        |e| tracing::warn!("could not rewrite the gcloud token file: {e:#}"),
+    );
     Ok(Provision {
         set: vec![(
             "CLOUDSDK_AUTH_ACCESS_TOKEN_FILE".into(),
@@ -731,6 +722,47 @@ pub async fn gcp_token_file(source: Arc<Source>) -> anyhow::Result<Provision> {
         files: vec![file],
         tasks: vec![task(keep_fresh)],
     })
+}
+
+/// Keeps the token file at `path`, written with `token`, fresh: renews the
+/// token through `renew` ten minutes before `expires_at` and writes it, and
+/// writes it again at least every [`TOKEN_FILE_REWRITE`]. A write that
+/// fails leaves the file as it was, calls `failed_write` the first time,
+/// and is tried again after [`TOKEN_FILE_RETRY`] with the token already
+/// renewed. Never returns.
+async fn keep_token_file<R>(
+    path: PathBuf,
+    mut token: String,
+    mut expires_at: Option<Timestamp>,
+    mut renew: impl FnMut() -> R,
+    mut failed_write: impl FnMut(&anyhow::Error),
+) where
+    R: Future<Output = Option<(String, Option<Timestamp>)>>,
+{
+    let mut written = true;
+    loop {
+        let until_renewal = expires_at
+            .map(|at| at.duration_since(Timestamp::now()) - SignedDuration::from_mins(10))
+            .unwrap_or(SignedDuration::from_mins(50));
+        let wait = match written {
+            true => until_renewal.min(TOKEN_FILE_REWRITE).max(TOKEN_FILE_RETRY),
+            false => TOKEN_FILE_RETRY,
+        };
+        tokio::time::sleep(wait.unsigned_abs()).await;
+        if until_renewal <= wait
+            && let Some(renewed) = renew().await
+        {
+            (token, expires_at) = renewed;
+        }
+        let result = crate::files::write_private(&path, &token);
+        // Said once, not at every attempt.
+        if let Err(e) = &result
+            && written
+        {
+            failed_write(e);
+        }
+        written = result.is_ok();
+    }
 }
 
 /// The subject token type of executable-sourced credentials that hand out
@@ -949,6 +981,66 @@ mod tests {
             creds.env.insert(k.into(), v.into());
         }
         creds
+    }
+
+    /// A token file that cannot be written after a renewal keeps the token
+    /// it had, is reported once however often the write fails, and gets the
+    /// renewed token, privately, once it can be written, without renewing
+    /// again.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_token_file_write_keeps_the_old_token_and_retries_the_new_one() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("omnifob-token-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("token");
+        crate::files::write_private(&path, "old").unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // Writes go through a new file in the directory, which it refuses.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let (renewals, failures) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let renew = {
+            let renewals = renewals.clone();
+            move || {
+                renewals.fetch_add(1, Ordering::SeqCst);
+                let at = Timestamp::now() + SignedDuration::from_hours(2);
+                async move { Some(("new".to_string(), Some(at))) }
+            }
+        };
+        let failed_write = {
+            let failures = failures.clone();
+            move |_: &anyhow::Error| {
+                failures.fetch_add(1, Ordering::SeqCst);
+            }
+        };
+        // Due for renewal at the first wake-up, after TOKEN_FILE_RETRY.
+        let ends = Timestamp::now() + SignedDuration::from_mins(10) + SignedDuration::from_secs(1);
+        let task = tokio::spawn(keep_token_file(
+            path.clone(),
+            "old".into(),
+            Some(ends),
+            renew,
+            failed_write,
+        ));
+
+        // Renewed at 30 s; the writes at 30, 60 and 90 s fail.
+        tokio::time::sleep(std::time::Duration::from_secs(100)).await;
+        assert_eq!(renewals.load(Ordering::SeqCst), 1);
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(renewals.load(Ordering::SeqCst), 1);
+        assert_eq!(failures.load(Ordering::SeqCst), 1);
+
+        task.abort();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
