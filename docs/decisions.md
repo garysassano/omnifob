@@ -1078,6 +1078,12 @@ Two state directories can share one keychain: what is cached, signed in or revok
 
 Moving them next to the keychain has no place to go: an OS keychain has no directory, and a fixed per-user path would ignore `XDG_STATE_HOME`, which is what tests, containers and sandboxes set to keep fob apart. The cost of two directories renewing at once is a refresh token spent twice, which ends in `fob login`, not in a wrong credential: the generation still invalidates what either cached. The secrets guide says to keep one state directory per keychain, as it says to keep one version.
 
+## 2026-12-18: Locks are taken in one order
+
+fob's locks had grown one at a time: a fetch per profile, a sign-in per integration, the Cloudflare catalog, the profile and history files, cache generations, the WSL sealed copies. No two commands deadlocked, but nothing said why, so a new lock could have been taken in the other order somewhere.
+
+The order is written on `store::Lock`: background renewal, then a profile's credentials, then the sign-in (two in name order for a rename), then the locks held only around one read and write back (generations, catalog, profiles, history), then the keychain's own (sealed copies on WSL, the encrypted vault). The short ones come last because nothing that waits for a provider or a person runs under them, which is also why the catalog lock is synchronous and never held across an API call. Logout and a forced sign-in take the sign-in lock that renewals take, so neither runs while a renewal writes; `signing_out_during_a_renewal_stays_signed_out` checks it, and `refused_while_held` checks each provider's renewal against a held lock.
+
 ## 2026-12-18: AWS clients pin their SDK behavior version
 
 fob built its AWS clients with `BehaviorVersion::latest()`. The SDK releases of December 2026 (`aws-sdk-sts` 1.134, `aws-runtime` 1.12) tie a new default to behavior version `v2026_12_14`: on `ExpiredToken` the client invalidates the identity it resolved and retries, for credentials providers that can refresh. fob's clients hold fixed credentials, or carry a web identity token in the request, so the retry sends the refused values again, twice. fob already does what the retry is for: it starts a new IAM session, or gets a new web identity token. The mocks caught it as extra requests.
