@@ -5,6 +5,7 @@ use anyhow::{Context, bail};
 use dialoguer::console::Term;
 use omnifob_core::Config;
 use omnifob_core::config::{NewValue, add_integration, check_integration_name, integration_toml};
+use omnifob_core::process;
 use omnifob_core::providers::aws::partition::check_region_name;
 use omnifob_core::providers::token::{self, AuthScheme, Preset};
 
@@ -358,20 +359,18 @@ fn keys(
         Kind::Type("github") => {
             // The account git names globally (not repo-local `.git/config`,
             // which an untrusted repository could control) is the likely one.
-            let from_git = std::process::Command::new("git")
-                .args([
-                    "config",
-                    "--global",
-                    "--includes",
-                    "--get",
-                    "credential.https://github.com.username",
-                ])
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output()
+            let mut git = std::process::Command::new("git");
+            git.args([
+                "config",
+                "--global",
+                "--includes",
+                "--get",
+                "credential.https://github.com.username",
+            ]);
+            let from_git = process::run(&mut git, None, process::Limits::PROBE)
                 .ok()
-                .filter(|o| o.status.success())
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .and_then(process::Finished::success)
+                .map(|o| String::from_utf8_lossy(&o).trim().to_string())
                 .filter(|u| !u.is_empty() && github_username(u).is_ok());
             push(
                 "username",

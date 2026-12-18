@@ -621,15 +621,15 @@ mod keyutils {
 /// values are persisted; cached credentials are cheap to recreate. Set
 /// `OMNIFOB_WSL_DPAPI=0` to turn this off.
 mod wsl {
-    use anyhow::{Context as _, bail};
+    use anyhow::{Context as _, anyhow, bail};
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as BASE64;
-    use std::io::{Read, Write};
     use std::path::PathBuf;
-    use std::process::{Command, Stdio};
-    use std::time::{Duration, Instant};
+    use std::process::Command;
+    use std::time::Duration;
 
     use crate::Context;
+    use crate::process::{self, Limits};
 
     const PROTECT: &str = "$b=[Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()); Add-Type -AssemblyName System.Security; [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect($b,$null,'CurrentUser'))";
     const UNPROTECT: &str = "$b=[Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()); Add-Type -AssemblyName System.Security; [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser'))";
@@ -677,61 +677,38 @@ mod wsl {
         run(command, input_b64, TIMEOUT)
     }
 
+    /// The most a DPAPI call may print: the base64 of one stored value.
+    const MAX_OUTPUT: usize = 16 << 20;
+
     /// Runs `command` with `input` on stdin and returns its trimmed stdout.
-    /// The child is always reaped: killed after `timeout`, and waited for
-    /// when writing its input fails.
+    /// The child is always reaped: killed after `timeout` or once it prints
+    /// more than [`MAX_OUTPUT`], and waited for when writing its input fails.
     fn run(mut command: Command, input: &str, timeout: Duration) -> anyhow::Result<String> {
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("starting powershell.exe for Windows DPAPI")?;
-        // Input and both outputs each get a thread, so a full pipe on one
-        // side never blocks the others, nor the deadline below.
-        let input = child.stdin.take().map(|mut stdin| {
-            let input = input.as_bytes().to_vec();
-            std::thread::spawn(move || stdin.write_all(&input))
-        });
-        let drain = |pipe: Option<Box<dyn Read + Send>>| {
-            std::thread::spawn(move || {
-                let mut out = Vec::new();
-                if let Some(mut pipe) = pipe {
-                    let _ = pipe.read_to_end(&mut out);
-                }
-                out
-            })
+        let limits = Limits {
+            timeout,
+            max_output: MAX_OUTPUT,
         };
-        let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
-        let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!(
+        let done =
+            process::run(&mut command, Some(input.as_bytes()), limits).map_err(|e| match e {
+                process::Error::Start(e) => {
+                    anyhow::Error::new(e).context("starting powershell.exe for Windows DPAPI")
+                }
+                process::Error::Write(e) => {
+                    anyhow::Error::new(e).context("writing to powershell.exe for Windows DPAPI")
+                }
+                process::Error::TimedOut(_) => anyhow!(
                     "Windows DPAPI did not answer within {} s (powershell.exe was stopped)",
                     timeout.as_secs()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        let written = input.map(|t| t.join());
-        let stdout = stdout.join().unwrap_or_default();
-        let stderr = stderr.join().unwrap_or_default();
-        if !status.success() {
+                ),
+                e => anyhow!("Windows DPAPI: powershell.exe {e}"),
+            })?;
+        if !done.status.success() {
             bail!(
                 "Windows DPAPI failed: {}",
-                String::from_utf8_lossy(&stderr).trim()
+                String::from_utf8_lossy(&done.stderr).trim()
             );
         }
-        if let Some(Ok(Err(e))) = written {
-            return Err(e).context("writing to powershell.exe for Windows DPAPI");
-        }
-        Ok(String::from_utf8(stdout)?.trim().to_string())
+        Ok(String::from_utf8(done.stdout)?.trim().to_string())
     }
 
     // Each function checks `persisted` before `enabled`, so a cached

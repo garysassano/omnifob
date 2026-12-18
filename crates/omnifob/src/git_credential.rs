@@ -9,7 +9,7 @@
 //! prompted: git owns the terminal.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::process::ExitCode;
 
 use omnifob_core::providers::github::{self, GitChoice, UnreadableSignIn};
@@ -27,17 +27,45 @@ pub(crate) struct Request {
     pub(crate) authtype_capable: bool,
 }
 
+/// The longest attribute line read, without its line ending: far longer than
+/// any URL, path or header git sends.
+const MAX_LINE: usize = 64 << 10;
+
+/// The most read of one request.
+const MAX_REQUEST: usize = 1 << 20;
+
 /// Reads git's attributes up to the first blank line or the end. Reads raw
 /// bytes so non-UTF-8 lines (e.g. paths or passwords for unrelated hosts)
-/// never abort the helper, matching `git-credential(1)`.
+/// never abort the helper, matching `git-credential(1)`. A line longer than
+/// [`MAX_LINE`] or a request longer than [`MAX_REQUEST`] is an error, which
+/// names neither: git sends one request per run, so nothing follows it.
 pub(crate) fn parse_request(mut input: impl BufRead) -> anyhow::Result<Request> {
     let mut attributes = BTreeMap::new();
     let mut authtype_capable = false;
     let mut raw = Vec::new();
+    let mut total = 0;
     loop {
         raw.clear();
-        if input.read_until(b'\n', &mut raw)? == 0 {
+        let read = (&mut input)
+            .take(MAX_LINE as u64 + 2)
+            .read_until(b'\n', &mut raw)?;
+        if read == 0 {
             break;
+        }
+        let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.len() > MAX_LINE {
+            anyhow::bail!(
+                "git sent a credential attribute longer than {} KiB",
+                MAX_LINE >> 10
+            );
+        }
+        total += read;
+        if total > MAX_REQUEST {
+            anyhow::bail!(
+                "git sent more than {} MiB of credential attributes",
+                MAX_REQUEST >> 20
+            );
         }
         while raw.last().is_some_and(|&b| b == b'\n' || b == b'\r') {
             raw.pop();
@@ -309,6 +337,36 @@ mod tests {
             }
         );
         assert_eq!(parse_request("".as_bytes()).unwrap(), Request::default());
+    }
+
+    #[test]
+    fn requests_are_bounded_without_quoting_them() {
+        let line = |len: usize| format!("path={}", "s".repeat(len - "path=".len()));
+        // Up to the limit, with or without a newline or a carriage return.
+        for tail in ["\n", "\r\n", ""] {
+            let input = format!("protocol=https\nhost=github.com\n{}{tail}", line(MAX_LINE));
+            let request = parse_request(input.as_bytes()).unwrap();
+            assert_eq!(request.host.as_deref(), Some("github.com"), "{tail:?}");
+        }
+        // One byte more, with or without a newline, is refused.
+        for tail in ["\n", ""] {
+            let input = format!("host=github.com\n{}{tail}", line(MAX_LINE + 1));
+            let e = parse_request(input.as_bytes()).unwrap_err().to_string();
+            assert!(e.contains("64 KiB") && !e.contains("sss"), "{e}");
+        }
+        // Many lines, each allowed, add up to too much.
+        let many = format!("{}\n", line(MAX_LINE)).repeat(MAX_REQUEST / MAX_LINE + 1);
+        let e = parse_request(many.as_bytes()).unwrap_err().to_string();
+        assert!(e.contains("1 MiB") && !e.contains("sss"), "{e}");
+        // What follows the blank line is not read, however long.
+        let after = format!("host=github.com\n\n{}", "x".repeat(4 * MAX_REQUEST));
+        assert!(parse_request(after.as_bytes()).is_ok());
+        // Invalid UTF-8 in a long unrelated value still passes.
+        let mut bytes = b"host=github.com\npassword=".to_vec();
+        bytes.extend(std::iter::repeat_n(0xff, MAX_LINE - "password=".len()));
+        bytes.extend(b"\nusername=octocat\n");
+        let request = parse_request(bytes.as_slice()).unwrap();
+        assert_eq!(request.username.as_deref(), Some("octocat"));
     }
 
     #[test]

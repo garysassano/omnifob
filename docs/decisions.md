@@ -990,3 +990,15 @@ The store the end-to-end tests use was in every release, hard to choose by accid
 - The cost: `omnifob-core` is compiled once more when a build follows a test run, and `target/debug/fob` has the store after `cargo test` or `--all-targets`, until the next `cargo build`. A library user could turn the feature on, and its comment says not to.
 - The dev-dependency has a path and no version, so the published crate leaves it out; its end-to-end tests run from the repository only.
 - `OMNIFOB_KEYRING` set to something that is not Unicode counted as not set, and so meant the platform's keychain. It is refused like any other name that is no store's.
+
+## 2026-12-18: Helpers and protocols have limits
+
+fob reads from git, Cargo, stdin and the programs it starts, and some of those reads had no end: a line without a newline, a clipboard tool that hung, a program that kept printing.
+
+- **Short-lived programs** (clipboard tools, `git config`, `gh alias list`, `cmd.exe`, `wslpath`, `reg`, `powershell.exe` for DPAPI) run through one function in `omnifob-core::process`. It gives each a deadline and a cap on stdout, keeps up to the same length of stderr and reads the rest of it, and always kills and reaps the program. A grandchild that keeps a pipe open cannot hold fob past the deadline. Writing input never ends fob through SIGPIPE: the DPAPI runner's writer thread could. A clipboard writer that failed to take its input was not waited for.
+- **Clipboard writers** keep their output pipes closed, since `wl-copy` and `xclip` leave a process serving the clipboard that would otherwise hold them.
+- **git's request** is read up to 64 KiB a line, ignoring a trailing `\r\n`, and 1 MiB in all. More is an error naming neither: git sends one request per run, so nothing follows to protect.
+- **Cargo's requests** are read up to 1 MiB each. A longer one is answered with an error and skipped to its newline without being kept, and one that is not UTF-8 gets an error, so the next request is answered as Cargo sent it. Ending the session instead was simpler, but one bad request would have failed every request after it.
+- **`--token-stdin`** reads at most 1 MiB.
+- **A command integration's program** keeps fob's stdin only when it is a terminal, which is what it was for: prompting. A pipe carried Cargo's next request under `fob --cargo-plugin`, so the program could take it, and the input meant for the command under `fob exec`.
+- Browsers are not run through the new function: they outlive fob on purpose.
