@@ -197,18 +197,7 @@ impl Vault {
     fn lock(&self, exclusive: bool) -> anyhow::Result<std::fs::File> {
         crate::files::create_private_dir(&self.dir)?;
         let path = self.dir.join(LOCK);
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).truncate(false).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let open = || {
-            options
-                .open(&path)
-                .with_context(|| format!("opening {}", path.display()))
-        };
+        let open = || crate::files::open_private(&path, crate::files::Open::Lock);
         let marker = self.dir.join(REKEY_MARKER);
         loop {
             let file = open()?;

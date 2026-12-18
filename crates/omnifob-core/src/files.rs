@@ -238,6 +238,98 @@ fn parent(path: &Path) -> &Path {
     }
 }
 
+/// How [`open_private`] opens a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Open {
+    /// To add lines at its end, as the audit log is.
+    Append,
+    /// To hold a lock on: written to never, and never truncated.
+    Lock,
+}
+
+/// Opens one of omnifob's own files in place, creating it readable by its
+/// owner only, and only as a regular file. A symbolic link at `path` (on
+/// Windows, any reparse point) is refused without being followed, even one
+/// that appears after a check, so nothing is created or appended elsewhere;
+/// anything else that is not a regular file (a FIFO would block the open) is
+/// refused at once. On Unix the file must be the user's own and have no other
+/// name, since another hard link would be written through as well. A file
+/// that others can read is then narrowed to its owner.
+///
+/// Only the last part of `path` is checked: its directories are trusted, as
+/// the private state directory omnifob keeps these files in is.
+pub fn open_private(path: &Path, how: Open) -> anyhow::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    match how {
+        Open::Append => options.create(true).append(true),
+        Open::Lock => options.create(true).truncate(false).write(true),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    // Windows opens a link or junction itself rather than what it points to,
+    // so it can be refused below from the handle, not from an earlier look.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            anyhow::bail!("{} is a symbolic link; not opening it", path.display())
+        }
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => {
+            anyhow::bail!("{} is not a regular file; not opening it", path.display())
+        }
+        Err(e) => return Err(e).with_context(|| format!("opening {}", path.display())),
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("reading {}", path.display()))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            anyhow::bail!(
+                "{} is a symbolic link or another reparse point; not opening it",
+                path.display()
+            );
+        }
+    }
+    if !metadata.is_file() {
+        anyhow::bail!("{} is not a regular file; not opening it", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: reads the effective user id.
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            anyhow::bail!("{} belongs to another user; not opening it", path.display());
+        }
+        if metadata.nlink() != 1 {
+            anyhow::bail!(
+                "{} has another name (a hard link); not opening it",
+                path.display()
+            );
+        }
+        let mode = metadata.permissions().mode();
+        if mode & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(mode & 0o700))
+                .with_context(|| format!("making {} private", path.display()))?;
+        }
+    }
+    Ok(file)
+}
+
 /// Where a symbolic link that points at nothing yet would lead, or `path`
 /// itself when it is no link.
 fn dangling_target(path: &Path) -> PathBuf {
@@ -361,6 +453,64 @@ fn retry<T>(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn private_opens_take_only_a_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("open-private");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        for how in [Open::Append, Open::Lock] {
+            let file = dir.join("own");
+            open_private(&file, how).unwrap();
+            assert_eq!(mode(&file), 0o600);
+            // Readable by others before: narrowed.
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+            open_private(&file, how).unwrap();
+            assert_eq!(mode(&file), 0o600);
+            std::fs::remove_file(&file).unwrap();
+
+            // A link, dangling or not, is refused and nothing is created.
+            let target = dir.join("elsewhere");
+            let link = dir.join("link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let e = open_private(&link, how).unwrap_err().to_string();
+            assert!(e.contains("symbolic link"), "{e}");
+            assert!(!target.exists());
+            std::fs::write(&target, "kept").unwrap();
+            assert!(open_private(&link, how).is_err());
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+            std::fs::remove_file(&link).unwrap();
+            std::fs::remove_file(&target).unwrap();
+
+            // A FIFO without a reader is refused at once instead of blocking.
+            let fifo = dir.join("fifo");
+            let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path this test owns.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+            let e = open_private(&fifo, how).unwrap_err().to_string();
+            assert!(e.contains("not a regular file"), "{e}");
+            std::fs::remove_file(&fifo).unwrap();
+
+            let sub = dir.join("sub");
+            std::fs::create_dir(&sub).unwrap();
+            assert!(open_private(&sub, how).is_err());
+            std::fs::remove_dir(&sub).unwrap();
+
+            // A hard link would be written through under its other name too.
+            let original = dir.join("original");
+            std::fs::write(&original, "kept").unwrap();
+            std::fs::set_permissions(&original, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let hard = dir.join("hard");
+            std::fs::hard_link(&original, &hard).unwrap();
+            let e = open_private(&hard, how).unwrap_err().to_string();
+            assert!(e.contains("hard link"), "{e}");
+            assert_eq!(mode(&original), 0o644, "changed through the link");
+            std::fs::remove_file(&hard).unwrap();
+            std::fs::remove_file(&original).unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn durable_writes_and_removals() {
         let dir = scratch("durable");
@@ -386,6 +536,29 @@ mod tests {
         // Only Unix syncs a directory; elsewhere there is nothing to fail.
         #[cfg(unix)]
         assert!(sync_dir(&dir.join("missing")).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Windows opens the link itself, and the handle says it is one, so it
+    /// is refused and nothing is written to what it points to.
+    #[cfg(windows)]
+    #[test]
+    fn private_opens_refuse_a_windows_link() {
+        let dir = scratch("open-private-windows");
+        let target = dir.join("elsewhere");
+        std::fs::write(&target, "kept").unwrap();
+        let link = dir.join("link");
+        // Creating a link takes a privilege or Developer Mode.
+        if std::os::windows::fs::symlink_file(&target, &link).is_ok() {
+            for how in [Open::Append, Open::Lock] {
+                let e = open_private(&link, how).unwrap_err().to_string();
+                assert!(e.contains("reparse point"), "{e}");
+            }
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+        }
+        let own = dir.join("own");
+        open_private(&own, Open::Append).unwrap();
+        open_private(&own, Open::Lock).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
