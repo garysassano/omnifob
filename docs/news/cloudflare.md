@@ -5,6 +5,12 @@ Status: 🆕 not looked at yet, 👀 watching, ⬜ wanted, ✅ done, ➖ does no
 
 | Date | Item | Status | Changelog | Blog | Notes |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-18 | Realtime - Faster, more reliable TURN credential generation with new TURN keys | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-18-turn-credential-keys/) |  |  |
+| 2026-12-18 | Access, Cloudflare One - Access service token default limit increased to 1,000 | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-18-service-token-limit-increase/) |  |  |
+| 2026-12-18 | Cloudflare One - Review and revoke OAuth permission grants | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-18-oauth-permission-grants/) |  |  |
+| 2026-12-18 | AI Gateway - AI Gateway API tokens can now be scoped to specific gateways | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-18-gateway-scoped-tokens/) |  |  |
+| 2026-12-18 | Cloudflare One, Access - OAuth 2.0 Device Authorization Grant for Cloudflare Access | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-18-access-oauth-device-flow/) |  |  |
+| 2026-12-18 | Workers, Cloudflare CLI - Import a deployed Worker with the Cloudflare CLI | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-17-import-a-deployed-worker/) |  |  |
 | 2026-12-16 | Workers - Call AWS, Google Cloud, Anthropic, and OpenAI without extractable tokens using federated credential bindings | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-16-federated-credential-bindings/) |  |  |
 | 2026-12-15 | Access, Cloudflare One - MCP Server Portal automatic OAuth now uses the shared callback URL for all new server registrations | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-15-mcp-dcr-shared-callback-url/) |  |  |
 | 2026-12-11 | Cloudflare Fundamentals - Organization user roles | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-11-organization-user-roles/) |  |  |
