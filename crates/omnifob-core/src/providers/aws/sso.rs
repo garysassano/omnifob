@@ -584,8 +584,8 @@ pub async fn end_session(integration: &str, config: &AwsSsoConfig) -> anyhow::Re
 /// Forgets the session. The client registration is kept, as the AWS CLI
 /// keeps it, so the next sign-in reuses it.
 pub fn logout(integration: &str) -> anyhow::Result<bool> {
-    store::delete(&pending_key(integration))?;
-    store::delete(&token_key(integration))
+    let pending = store::delete(&pending_key(integration))?;
+    Ok(store::delete(&token_key(integration))? || pending)
 }
 
 /// When the stored session expires and whether it can renew itself.

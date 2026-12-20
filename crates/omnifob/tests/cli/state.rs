@@ -380,7 +380,7 @@ async fn revoke_and_logout_all() {
     let (_, stderr) = fob.ok(&["logout", "--all"]);
     assert!(stderr.contains("fob: signed out of 'acme'"), "{stderr}");
     assert!(
-        stderr.contains("fob: 'other' was not signed in"),
+        stderr.contains("fob: already signed out of 'other'"),
         "{stderr}"
     );
     assert!(!fob.secret("aws-sso/acme/token").exists());

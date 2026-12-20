@@ -500,6 +500,72 @@ pub(crate) fn print_synced(name: &str, count: usize) {
     }
 }
 
+/// Prints a sign-out outcome cleanly at an interactive terminal, or plain
+/// `fob:` lines for scripts and agents.
+pub(crate) fn print_signed_out(
+    name: &str,
+    acted: bool,
+    detail: Option<&str>,
+    plain_lines: &[String],
+    plain_detail: Option<&str>,
+) {
+    if interactive() {
+        let p = Palette::detect();
+        if acted {
+            match detail {
+                Some(detail) => eprintln!(
+                    "{}✓{} Signed out of {}{name}{} {}— {detail}{}",
+                    p.ok(),
+                    p.reset(),
+                    p.bold(),
+                    p.reset(),
+                    p.muted(),
+                    p.reset(),
+                ),
+                None => eprintln!(
+                    "{}✓{} Signed out of {}{name}{}",
+                    p.ok(),
+                    p.reset(),
+                    p.bold(),
+                    p.reset(),
+                ),
+            }
+        } else {
+            eprintln!("{}· Already signed out of {name}{}", p.muted(), p.reset());
+        }
+    } else {
+        for line in plain_lines {
+            eprintln!("fob: {line}");
+        }
+        if acted {
+            match plain_detail {
+                Some(detail) => eprintln!("fob: signed out of '{name}' ({detail})"),
+                None => eprintln!("fob: signed out of '{name}'"),
+            }
+        } else {
+            eprintln!("fob: already signed out of '{name}'");
+        }
+    }
+}
+
+/// Prints a per-integration sign-out failure during `fob logout --all`.
+pub(crate) fn print_sign_out_failed(name: &str, err: &anyhow::Error) {
+    if interactive() {
+        let p = Palette::detect();
+        eprintln!(
+            "{}✗{} Could not sign out of {}{name}{} {}— {err:#}{}",
+            p.warn(),
+            p.reset(),
+            p.bold(),
+            p.reset(),
+            p.muted(),
+            p.reset(),
+        );
+    } else {
+        eprintln!("fob: signing out of '{name}': {err:#}");
+    }
+}
+
 /// Runs `fut` while animating a subtle single-line spinner on stderr when
 /// running interactively, then clears the spinner line cleanly when done.
 pub(crate) async fn with_spinner<T, Fut>(label: &str, fut: Fut) -> T

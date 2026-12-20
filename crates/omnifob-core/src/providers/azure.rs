@@ -613,8 +613,8 @@ pub(crate) fn agent_session() -> Option<String> {
 /// Forgets the sign-in. Entra ID offers public clients no revocation, so,
 /// as with `az logout`, the refresh token is only deleted here.
 pub fn logout(integration: &str) -> anyhow::Result<bool> {
-    store::delete(&pending_key(integration))?;
-    store::delete(&token_key(integration))
+    let pending = store::delete(&pending_key(integration))?;
+    Ok(store::delete(&token_key(integration))? || pending)
 }
 
 pub async fn check(integration: &str, config: &AzureConfig) -> Result<String> {
