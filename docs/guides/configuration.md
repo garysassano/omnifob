@@ -35,7 +35,7 @@ The config has a JSON Schema, [schema/config.schema.json](../../schema/config.sc
 
 Commands write most of it for you, keeping the rest of the file as it is:
 
-- `fob add` adds an integration: it asks for the type and the values it needs, or takes them as options (`fob add aws-sso acme --start-url ... --sso-region ...`; `fob add --help` lists them). A new config starts with the schema line above. `--print` shows the TOML instead of writing it, and `--login` signs in straight away. Chained roles, templates and the other keys below are edited by hand.
+- `fob add` adds an integration: it asks for the provider and the values it needs (`fob add aws` opens the AWS sign-in method picker directly), or takes a concrete type and options (`fob add aws-sso acme --start-url ... --sso-region ...`; `fob add --help` lists them). A new config starts with the schema line above. `--print` shows the TOML instead of writing it, and `--login` signs in straight away. Chained roles, templates and the other keys below are edited by hand.
 - `fob import aws --write` adds what `~/.aws/config` describes (see [Migrating](migrating.md#granted-aws-vault-and-the-aws-cli)).
 - `fob discover aws --write` adds roles your sign-ins may assume ([below](#finding-roles-to-chain)).
 - `fob cf add-template` adds Cloudflare templates.

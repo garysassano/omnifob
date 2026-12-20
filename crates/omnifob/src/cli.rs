@@ -89,13 +89,14 @@ pub(crate) enum Command {
     /// questions, or give everything as options
     #[command(after_help = "Examples:\n  \
         fob add                      pick a type and answer its questions\n  \
+        fob add aws                  pick how you sign in to AWS\n  \
         fob add gcp                  a Google account, named google\n  \
         fob add hetzner --login      a token preset, then sign in\n  \
         fob add aws-sso acme --start-url https://acme.awsapps.com/start --sso-region eu-west-1\n\n\
         Chained roles, templates and the other keys are edited in the config file; \
         see docs/guides/configuration.md")]
     Add {
-        /// The type (aws-sso, aws-login, aws-iam, gcp, azure, cloudflare,
+        /// The type (aws, aws-sso, aws-login, aws-iam, gcp, azure, cloudflare,
         /// github) or a token preset (hetzner, vercel, ...);
         /// without it, pick one from a list
         #[arg(add = ArgValueCandidates::new(add_kind_candidates))]
@@ -789,11 +790,12 @@ fn aws_candidates() -> Vec<CompletionCandidate> {
     })
 }
 
-/// What `fob add` takes: the integration types, then the token presets.
+/// What `fob add` takes: `aws`, the concrete integration types, then the
+/// token presets.
 fn add_kind_candidates() -> Vec<CompletionCandidate> {
-    crate::add::KINDS
-        .iter()
-        .map(|(kind, title)| CompletionCandidate::new(*kind).help(Some((*title).into())))
+    crate::add::completion_kinds()
+        .into_iter()
+        .map(|(kind, title)| CompletionCandidate::new(kind).help(Some(title.into())))
         .chain(
             omnifob_core::providers::token::PRESETS
                 .iter()
