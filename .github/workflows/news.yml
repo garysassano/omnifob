@@ -19,7 +19,7 @@ permissions:
 jobs:
   inbox:
     name: Inbox
-    uses: garysassano/news-archive/.github/workflows/inbox.yml@efd6db38ce32aa4396f66e6831288924eecbe153 # main
+    uses: garysassano/news-archive/.github/workflows/inbox.yml@9585e32a2091fc0ef57c04406d518c9f2cdd8ebc # main
     permissions:
       contents: write
       issues: write
