@@ -46,8 +46,7 @@ pub async fn credentials(
     profile_id: &str,
     ttl: Option<SignedDuration>,
 ) -> Result<Credentials> {
-    let stdout = run(integration, config, profile_id, ttl).await?;
-    let program = program_name(config);
+    let (program, stdout) = run(integration, config, profile_id, ttl).await?;
     let creds = parse(config, &stdout).map_err(|e| {
         anyhow!("the output of {program} for '{integration}' is not credentials: {e:#}")
     })?;
@@ -64,6 +63,9 @@ pub async fn credentials(
 
 /// Runs the program once and says what it printed, without the values.
 pub async fn check(integration: &str, config: &CommandConfig) -> Result<String> {
+    let (program, _) = config
+        .program_and_args()
+        .map_err(|msg| anyhow!("'{integration}': {msg}"))?;
     let id = discover(integration, config)
         .pop()
         .map(|p| p.id)
@@ -74,25 +76,12 @@ pub async fn check(integration: &str, config: &CommandConfig) -> Result<String> 
         Some(at) => format!(", expiring {}", at.strftime("%Y-%m-%d %H:%M UTC")),
         None => ", without an expiry".to_string(),
     };
-    Ok(format!(
-        "{} printed {}{expiry}",
-        program_name(config),
-        names.join(", ")
-    ))
-}
-
-fn program_name(config: &CommandConfig) -> &str {
-    config
-        .command
-        .first()
-        .map(String::as_str)
-        .unwrap_or_default()
+    Ok(format!("{program} printed {}{expiry}", names.join(", ")))
 }
 
 /// The program as configured, with `~/` (or `~\` on Windows) made the home
 /// directory.
-fn program_path(config: &CommandConfig) -> anyhow::Result<std::path::PathBuf> {
-    let program = program_name(config);
+fn program_path(program: &str) -> anyhow::Result<std::path::PathBuf> {
     match crate::config::command::home_relative(program) {
         Some(rest) => Ok(std::env::home_dir()
             .filter(|home| home.is_absolute())
@@ -102,19 +91,21 @@ fn program_path(config: &CommandConfig) -> anyhow::Result<std::path::PathBuf> {
     }
 }
 
-async fn run(
+async fn run<'a>(
     integration: &str,
-    config: &CommandConfig,
+    config: &'a CommandConfig,
     profile_id: &str,
     ttl: Option<SignedDuration>,
-) -> anyhow::Result<Vec<u8>> {
-    let program = program_name(config);
+) -> anyhow::Result<(&'a str, Vec<u8>)> {
+    let (program, raw_args) = config
+        .program_and_args()
+        .map_err(|msg| anyhow!("'{integration}': {msg}"))?;
     let seconds = ttl.map(|t| t.as_secs().max(1).to_string());
-    let args = config.command[1..].iter().map(|arg| match &seconds {
+    let args = raw_args.iter().map(|arg| match &seconds {
         Some(s) => arg.replace(TTL_PLACEHOLDER, s),
         None => arg.clone(),
     });
-    let mut command = tokio::process::Command::new(program_path(config)?);
+    let mut command = tokio::process::Command::new(program_path(program)?);
     // The terminal, so the program can prompt. A pipe is not for it: under
     // `fob --cargo-plugin` it carries Cargo's next request, and under
     // `fob exec` the input meant for the command.
@@ -173,7 +164,7 @@ async fn run(
     if !status.success() {
         bail!("{program} for '{integration}' failed ({status}); what it said is above");
     }
-    Ok(stdout)
+    Ok((program, stdout))
 }
 
 /// What the program printed as credentials, by `format`. Errors name the
@@ -342,5 +333,37 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("Version 2 is not 1"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn empty_and_blank_programmatic_commands_return_errors_without_panicking() {
+        let sentinel = "SYNTHETIC_ARG_SENTINEL_DO_NOT_LEAK";
+        for args in [
+            Vec::new(),
+            vec![String::new()],
+            vec!["   \t ".to_string()],
+            vec!["  ".to_string(), sentinel.to_string()],
+        ] {
+            let mut cfg = config(CommandFormat::Omnifob);
+            cfg.command = args;
+            let cfg_check = cfg.clone();
+            let err = tokio::spawn(async move { check("prog", &cfg_check).await })
+                .await
+                .expect("check must not panic")
+                .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("command must name a program"), "{msg}");
+            assert!(!msg.contains(sentinel), "{msg}");
+
+            let err = tokio::spawn(async move {
+                credentials("prog", &cfg, "prog/default/helper", None).await
+            })
+            .await
+            .expect("credentials must not panic")
+            .unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(msg.contains("command must name a program"), "{msg}");
+            assert!(!msg.contains(sentinel), "{msg}");
+        }
     }
 }

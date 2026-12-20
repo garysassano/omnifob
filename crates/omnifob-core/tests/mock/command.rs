@@ -315,3 +315,77 @@ async fn check_names_what_the_program_printed_and_the_console_is_configured() {
     assert!(providers::command::check("helper", c).await.is_err());
     assert_eq!(providers::command::console_url(c), None);
 }
+
+/// Programmatic `CommandConfig` mutations with empty or blank programs return
+/// ordinary errors (no panic, no spawn, no argument text leaked), while a
+/// valid program with no arguments runs normally in both `check` and
+/// `credentials`.
+#[tokio::test]
+async fn programmatic_command_configs_handle_empty_blank_and_no_arg_programs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let scratch = Scratch::new("omnifob-command-prog", Endpoints::default());
+    let dir = scratch.state.join("bin");
+    let counter = dir.join("runs");
+    let exe = script(
+        &dir,
+        "zero-arg-helper",
+        &format!(
+            "#!/bin/sh\necho run >> '{}'\nprintf '{{\"env\":{{\"TOKEN\":\"zero-arg-ok\"}},\"expires_at\":\"2100-01-01T00:00:00Z\"}}'",
+            counter.display()
+        ),
+    );
+    let mut perms = std::fs::metadata(&exe).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&exe, perms).unwrap();
+
+    // Parse a valid config with a single zero-argument executable.
+    let (config, profile) = helper_config(&[exe.to_str().unwrap()], "name = \"solo\"");
+    let omnifob_core::Integration::Command(valid) = &config.integrations["helper"] else {
+        unreachable!()
+    };
+
+    // Valid program with no arguments works for both `credentials` and `check`.
+    let creds = providers::command::credentials("helper", valid, &profile.id, None)
+        .await
+        .unwrap();
+    assert_eq!(creds.env["TOKEN"], "zero-arg-ok");
+    let said = providers::command::check("helper", valid).await.unwrap();
+    assert!(said.contains("printed TOKEN"), "{said}");
+    assert_eq!(runs(&counter), 2);
+
+    // Mutate the parsed config to empty, blank, and blank + sentinel argument:
+    // neither `check` nor `credentials` panics, spawns anything, or leaks args.
+    let sentinel = "SYNTHETIC_SECRET_ARG_SENTINEL";
+    for mutated_cmd in [
+        Vec::new(),
+        vec!["   ".to_string()],
+        vec!["\t".to_string(), sentinel.to_string()],
+    ] {
+        let mut bad = valid.clone();
+        bad.command = mutated_cmd;
+
+        let bad_check = bad.clone();
+        let err =
+            tokio::spawn(async move { providers::command::check("helper", &bad_check).await })
+                .await
+                .expect("check must not panic")
+                .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("command must name a program"), "{msg}");
+        assert!(!msg.contains(sentinel), "{msg}");
+
+        let profile_id = profile.id.clone();
+        let err = tokio::spawn(async move {
+            providers::command::credentials("helper", &bad, &profile_id, None).await
+        })
+        .await
+        .expect("credentials must not panic")
+        .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("command must name a program"), "{msg}");
+        assert!(!msg.contains(sentinel), "{msg}");
+    }
+    // No extra process was spawned for the invalid configs.
+    assert_eq!(runs(&counter), 2);
+}
