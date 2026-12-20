@@ -4,7 +4,8 @@
 use std::process::Command;
 
 use serde_json::Value;
-use wiremock::MockServer;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use crate::support::{
     Fob, error_line, exec_child, lines, mount_portal, portal_config, synced_portal, texts,
@@ -1002,4 +1003,157 @@ async fn add_aws_reaches_login_path_with_mocks() {
     assert!(fob.secret("aws-sso/acme/token").exists());
     let (stdout, _) = fob.ok(&["list"]);
     assert!(stdout.contains("acme/dev/Admin"), "{stdout}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_signs_out_cleans_state_and_preserves_config_on_revocation_failure() {
+    let (fob, server) = synced_portal("remove-cli").await;
+    let mut config = portal_config("acme");
+    config.push_str(&portal_config("other").replace("acme.awsapps.com", "other.awsapps.com"));
+    config.push_str("\n[directories]\n\"~/work\" = \"acme/dev/Admin\"\n");
+    fob.write_config(&config);
+    // Warm cached credentials and usage history for `acme`.
+    fob.ok(&["creds", "acme/dev/Admin", "--format", "credential-process"]);
+    let cached = fob.secret("credentials/acme/dev/Admin");
+    assert!(cached.exists());
+    let history_file = fob.root.join("state/omnifob/history.json");
+    std::fs::write(
+        &history_file,
+        r#"{"used":{"acme/dev/Admin":"2026-12-20T00:00:00Z","other/dev/Admin":"2026-12-20T00:00:00Z"}}"#,
+    )
+    .unwrap();
+
+    // Non-interactive without `--yes` (both `remove` and `rm`) fails without touching anything.
+    for args in [&["remove", "acme"][..], &["rm", "acme"][..]] {
+        let stderr = fob.fails(args);
+        assert!(stderr.contains("pass --yes"), "{args:?}: {stderr}");
+    }
+    let output = fob.run_as_agent(&["remove", "acme"]);
+    assert!(!output.status.success());
+    assert!(texts(&output).1.contains("pass --yes"));
+    // Non-interactive without an integration name fails naming configured integrations.
+    let stderr = fob.fails(&["remove"]);
+    assert!(stderr.contains("fob remove <integration>"), "{stderr}");
+    // Unknown integration fails cleanly even with `--yes`.
+    let stderr = fob.fails(&["remove", "missing", "--yes"]);
+    assert!(
+        stderr.contains("no integration named 'missing'"),
+        "{stderr}"
+    );
+    assert!(fob.secret("aws-sso/acme/token").exists());
+
+    // Remote revocation failure preserves config, sign-in and profiles so the user can retry.
+    let fail_logout = Mock::given(method("POST"))
+        .and(path("/logout"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount_as_scoped(&server)
+        .await;
+    let stderr = fob.fails(&["remove", "acme", "--yes"]);
+    assert!(
+        stderr.contains("could not end the IAM Identity Center session")
+            && stderr.contains("kept 'acme'")
+            && stderr.contains("retry `fob remove acme`"),
+        "{stderr}"
+    );
+    assert!(
+        std::fs::read_to_string(fob.config_file())
+            .unwrap()
+            .contains("[integrations.acme]")
+    );
+    assert!(fob.secret("aws-sso/acme/token").exists());
+    assert!(cached.exists());
+
+    // Once remote revocation succeeds, retrying via `fob rm acme --yes` completes removal.
+    drop(fail_logout);
+    Mock::given(method("POST"))
+        .and(path("/logout"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let (_, stderr) = fob.ok(&["rm", "acme", "--yes"]);
+    assert!(
+        stderr.contains("fob: signed out of 'acme'")
+            && stderr.contains("fob: removed integration 'acme'")
+            && stderr.contains("[directories]"),
+        "{stderr}"
+    );
+    let updated = std::fs::read_to_string(fob.config_file()).unwrap();
+    assert!(!updated.contains("[integrations.acme]"), "{updated}");
+    assert!(updated.contains("[integrations.other]"), "{updated}");
+    assert!(!fob.secret("aws-sso/acme/token").exists());
+    assert!(!cached.exists());
+    let profiles_text =
+        std::fs::read_to_string(fob.root.join("state/omnifob/profiles.json")).unwrap();
+    assert!(!profiles_text.contains("\"acme\""), "{profiles_text}");
+    let history_text = std::fs::read_to_string(&history_file).unwrap();
+    assert!(!history_text.contains("acme/dev/Admin"), "{history_text}");
+    assert!(history_text.contains("other/dev/Admin"), "{history_text}");
+
+    // Removing an already-signed-out integration reports already signed out and removes it.
+    let (_, stderr) = fob.ok(&["remove", "other", "--yes"]);
+    assert!(
+        stderr.contains("fob: already signed out of 'other'")
+            && stderr.contains("fob: removed integration 'other'"),
+        "{stderr}"
+    );
+    assert!(
+        !std::fs::read_to_string(fob.config_file())
+            .unwrap()
+            .contains("[integrations.other]")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_interactive_picker_and_confirmation() {
+    let (fob, server) = synced_portal("remove-tty").await;
+    Mock::given(method("POST"))
+        .and(path("/logout"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let before = std::fs::read_to_string(fob.config_file()).unwrap();
+
+    // Declining confirmation (`n`) cancels without signing out or editing config.
+    let mut t = Terminal::run(fob.command(&["remove", "acme"]), 100);
+    t.wait_for("Confirm removal?", 1);
+    t.type_in("n\r");
+    assert!(!t.child.wait().unwrap().success());
+    t.wait_for("Removal cancelled.", 1);
+    assert!(t.is_restored());
+    assert_eq!(std::fs::read_to_string(fob.config_file()).unwrap(), before);
+    assert!(fob.secret("aws-sso/acme/token").exists());
+
+    // Pressing Enter accepts the default `N` and cancels.
+    let mut t = Terminal::run(fob.command(&["remove", "acme"]), 100);
+    t.wait_for("Confirm removal?", 1);
+    t.type_in("\r");
+    assert!(!t.child.wait().unwrap().success());
+    assert!(t.is_restored());
+    assert_eq!(std::fs::read_to_string(fob.config_file()).unwrap(), before);
+    assert!(fob.secret("aws-sso/acme/token").exists());
+
+    // Interactive picker (`fob remove`) + confirming (`y`) signs out and removes the integration.
+    let mut t = Terminal::run(fob.command(&["remove"]), 100);
+    t.wait_for("Pick an integration to remove.", 1);
+    t.type_in("\r");
+    t.wait_for("Confirm removal?", 1);
+    t.type_in("y\r");
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    t.wait_for("Removed integration", 1);
+    assert!(t.is_restored());
+    let shown = t.text();
+    assert!(
+        shown.contains("✓")
+            && shown.contains("Signed out of")
+            && shown.contains("ended IAM Identity Center session")
+            && shown.contains("Removed integration"),
+        "{shown}"
+    );
+    assert!(
+        !std::fs::read_to_string(fob.config_file())
+            .unwrap()
+            .contains("[integrations.acme]")
+    );
+    assert!(!fob.secret("aws-sso/acme/token").exists());
 }

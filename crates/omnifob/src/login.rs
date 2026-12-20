@@ -141,20 +141,25 @@ impl App {
                 (provider.to_lowercase(), name.to_lowercase())
             }),
         ];
-        let (title, prompt, enter, cancelled) = if signing_in {
-            (
+        let (title, prompt, enter, cancelled) = match command {
+            "login" => (
                 "Sign in",
                 "Pick an integration.",
                 "sign in",
                 login_ui::SIGN_IN_CANCELLED,
-            )
-        } else {
-            (
+            ),
+            "remove" => (
+                "Remove integration",
+                "Pick an integration to remove.",
+                "remove",
+                "Removal cancelled.",
+            ),
+            _ => (
                 "Sign out",
                 "Pick an integration.",
                 "sign out",
                 "Sign-out cancelled.",
-            )
+            ),
         };
         let picked = Picker {
             title,
@@ -1268,6 +1273,21 @@ impl App {
     /// state and cached profile credentials, emits any warnings, and returns
     /// the structured outcome.
     pub(crate) async fn sign_out(&mut self, name: &str) -> anyhow::Result<LogoutOutcome> {
+        self.sign_out_with(name, false).await
+    }
+
+    /// Like [`Self::sign_out`], but stops before deleting local sign-in state
+    /// if any remote revocation fails so the caller can preserve the config
+    /// and let the user retry.
+    pub(crate) async fn sign_out_strict(&mut self, name: &str) -> anyhow::Result<LogoutOutcome> {
+        self.sign_out_with(name, true).await
+    }
+
+    async fn sign_out_with(
+        &mut self,
+        name: &str,
+        keep_on_remote_failure: bool,
+    ) -> anyhow::Result<LogoutOutcome> {
         let integration = self.config.integration(name)?.clone();
         let accounts = self.cloudflare_accounts(name);
         let mut outcome = login_ui::with_spinner(&format!("Signing out of '{name}'..."), async {
@@ -1330,6 +1350,11 @@ impl App {
             outcome
         })
         .await;
+
+        if keep_on_remote_failure && !outcome.remote_failures.is_empty() {
+            outcome.emit_warnings(name);
+            return Ok(outcome);
+        }
 
         outcome.cleared_ended_note = providers::ended::get(name).is_some();
         outcome.had_sign_in = providers::logout(name, &integration).await?;
