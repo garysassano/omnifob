@@ -24,3 +24,13 @@
 - [Landscape](landscape.md): how about twenty cloud and platform CLIs sign in, store and mint credentials.
 - [Tools](tools/README.md): the active tools in omnifob's space, by category, with what to study in each; `docs/tools/refresh.sh [status]` adds live GitHub data.
 - [Announcements](news/README.md): every AWS, Cloudflare and GitHub announcement that could change omnifob, filtered daily from `garysassano/news-archive`, with what was done about each.
+
+## Release binaries
+
+[Releases](https://github.com/garysassano/omnifob/releases) include x86_64 and ARM64 binaries for Linux (static), macOS and Windows. Each archive provides the same program under two names, `fob` and `omnifob`.
+
+To verify a downloaded archive’s build provenance with the GitHub CLI, replace `<file>` with the archive path.
+
+```sh
+gh attestation verify <file> --repo garysassano/omnifob
+```
