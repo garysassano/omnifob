@@ -87,6 +87,24 @@ fn child_fetches_container_credentials() {
     };
     let refused = get("guess");
     println!("child: wrong token {}", refused.lines().next().unwrap());
+    if let Ok(paths) = std::env::var("OMNIFOB_E2E_EDIT_POLICIES") {
+        let replacement = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:DeleteObject","Resource":"*"}]}"#;
+        for file in paths.split(';').filter(|p| !p.is_empty()) {
+            std::fs::write(file, replacement).unwrap();
+        }
+        for tag in ["first", "second"] {
+            let reply = get(&token);
+            let status = reply.lines().next().unwrap();
+            let body: serde_json::Value =
+                serde_json::from_str(reply.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+            println!(
+                "child: {tag} {status} {} {}",
+                body["AccessKeyId"].as_str().unwrap(),
+                body["Expiration"].as_str().unwrap()
+            );
+        }
+        return;
+    }
     let reply = get(&token);
     println!("child: right token {}", reply.lines().next().unwrap());
     let body: serde_json::Value =

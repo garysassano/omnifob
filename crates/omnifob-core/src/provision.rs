@@ -153,8 +153,7 @@ pub struct Source {
     config: Config,
     profile: Profile,
     ttl: Option<SignedDuration>,
-    max_ttl: Option<SignedDuration>,
-    policies: Vec<String>,
+    delivery: providers::AwsDelivery,
     held: tokio::sync::Mutex<Option<Credentials>>,
 }
 
@@ -164,8 +163,7 @@ impl Source {
             config,
             profile,
             ttl: None,
-            max_ttl: None,
-            policies: Vec::new(),
+            delivery: providers::AwsDelivery::default(),
             held: Default::default(),
         }
     }
@@ -177,9 +175,16 @@ impl Source {
     }
 
     /// How AWS credentials are narrowed before they are handed out, as
+    /// [`providers::AwsDelivery`] describes it.
+    pub fn delivery(mut self, delivery: providers::AwsDelivery) -> Self {
+        self.delivery = delivery;
+        self
+    }
+
+    /// How AWS credentials are narrowed before they are handed out, as
     /// [`providers::scope_aws_credentials`] takes it.
     pub fn scope(mut self, max_ttl: Option<SignedDuration>, policies: Vec<String>) -> Self {
-        (self.max_ttl, self.policies) = (max_ttl, policies);
+        self.delivery = providers::AwsDelivery::new(max_ttl, policies);
         self
     }
 
@@ -213,23 +218,10 @@ impl Source {
         }
         // Under `[agent] max_ttl` or scope-down policies, the SDKs' refreshes
         // stay as short and restricted as the initial credentials.
-        if self.max_ttl.is_some() || !self.policies.is_empty() {
-            let description = if crate::Context::current().mark_agent() {
-                "fob exec endpoint (agent)"
-            } else {
-                "fob exec endpoint"
-            };
-            let policies: Vec<&str> = self.policies.iter().map(String::as_str).collect();
-            creds = providers::scope_aws_credentials(
-                config,
-                profile,
-                creds,
-                self.max_ttl,
-                &policies,
-                description,
-            )
+        creds = self
+            .delivery
+            .apply(config, profile, creds, "fob exec endpoint")
             .await?;
-        }
         let creds = ending(creds);
         if ended(&creds) {
             return Err(

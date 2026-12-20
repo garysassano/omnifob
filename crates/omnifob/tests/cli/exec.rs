@@ -595,3 +595,339 @@ token = ["STATUS_TOKEN"]
         "https://console.example.test/home?a=1&b=two words passphrase=false"
     );
 }
+
+/// Foreground issuance and SDK endpoint renewal apply the same AWS delivery
+/// policy (agent `max_ttl`, `[agent]` policy, then explicit `--scope-policy`)
+/// in order, keep originally captured policies even if policy files are edited
+/// mid-command, preserve separate base-credential caching, record the narrowed
+/// expiry in audit events, skip scoping for `console`, honor `--no-cache` and
+/// capped explicit `--ttl`, and reject unsupported flags on non-AWS profiles.
+#[tokio::test(flavor = "multi_thread")]
+async fn aws_delivery_parity_across_foreground_and_endpoint_renewal() {
+    use std::sync::{Arc, Mutex};
+
+    let server = MockServer::start().await;
+    let fob = Fob::new("aws-delivery-parity").with_server(&server);
+
+    let agent_policy_file = fob.root.join("agent-policy.json");
+    let explicit_policy_file = fob.root.join("explicit-policy.json");
+    let agent_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}"#;
+    let explicit_policy = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:ListBucket","Resource":"*"}]}"#;
+    std::fs::write(&agent_policy_file, agent_policy).unwrap();
+    std::fs::write(&explicit_policy_file, explicit_policy).unwrap();
+
+    // Base SSO role credentials last 1 hour (well above SERVE_MIN so the base
+    // cache stays warm across endpoint renewal).
+    let base_exp_ms = (Timestamp::now() + SignedDuration::from_hours(1)).as_millisecond();
+    Mock::given(method("GET"))
+        .and(path("/assignment/accounts"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "accountList": [{ "accountId": "111111111111", "accountName": "dev" }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/assignment/roles"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "roleList": [{ "roleName": "Admin", "accountId": "111111111111" }]
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/federation/credentials"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "roleCredentials": {
+                "accessKeyId": "ASIABASE11111111",
+                "secretAccessKey": "base-secret",
+                "sessionToken": "base-token",
+                "expiration": base_exp_ms
+            }
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/federation"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({ "SigninToken": "signin-parity" })),
+        )
+        .mount(&server)
+        .await;
+
+    // Seeded scoped credentials expire in 4 minutes (< 5m renewal margin) so
+    // the child's first GET triggers endpoint renewal; renewed credentials
+    // expire in 20 minutes (> 15m SERVE_MIN) so the child's second GET reuses
+    // them without extra STS calls.
+    let seeded_exp = Timestamp::now() + SignedDuration::from_mins(4);
+    let renewed_exp = Timestamp::now() + SignedDuration::from_mins(20);
+    let seeded_exp_str = seeded_exp.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let renewed_exp_str = renewed_exp.strftime("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+    struct ScopedResponder {
+        calls: Arc<Mutex<Vec<String>>>,
+        seeded_exp: String,
+        renewed_exp: String,
+    }
+    impl wiremock::Respond for ScopedResponder {
+        fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+            let mut calls = self.calls.lock().unwrap();
+            let n = calls.len();
+            calls.push(String::from_utf8_lossy(&request.body).into_owned());
+            let (key, exp) = match n {
+                0 => ("ASIAFG1", self.seeded_exp.as_str()),
+                1 => ("ASIAFG2", self.seeded_exp.as_str()),
+                2 => ("ASIAREN1", self.renewed_exp.as_str()),
+                3 => ("ASIAREN2", self.renewed_exp.as_str()),
+                _ => ("ASIAEXTRA", self.renewed_exp.as_str()),
+            };
+            sts(
+                "GetScopedCredentials",
+                &format!(
+                    "<Credentials><AccessKeyId>{key}</AccessKeyId><SecretAccessKey>s</SecretAccessKey><SessionToken>t</SessionToken><Expiration>{exp}</Expiration></Credentials>"
+                ),
+            )
+        }
+    }
+
+    let scope_calls = Arc::new(Mutex::new(Vec::new()));
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetScopedCredentials"))
+        .respond_with(ScopedResponder {
+            calls: scope_calls.clone(),
+            seeded_exp: seeded_exp_str.clone(),
+            renewed_exp: renewed_exp_str.clone(),
+        })
+        .mount(&server)
+        .await;
+
+    let me = std::env::current_exe().unwrap();
+    let mut cfg = format!(
+        r#"[audit]
+enabled = true
+
+[agent]
+max_ttl = "15m"
+mark = true
+
+[[agent.aws_policies]]
+profiles = ["acme/*/*"]
+policy_file = '{}'
+
+[browsers.work]
+type = "command"
+command = ['{}', "browser_child_records_its_url", "--exact", "--ignored", "{{url}}"]
+
+{}
+browser = "work"
+
+[integrations.tok]
+type = "token"
+preset = "hetzner"
+"#,
+        agent_policy_file.display(),
+        me.display(),
+        portal_config("acme"),
+    );
+    fob.write_config(&cfg);
+    fob.sign_in("acme");
+    fob.ok(&["sync", "acme"]);
+
+    // 1. Run `fob exec --server --scope-policy` as an agent; the child edits
+    //    both policy files on disk before triggering endpoint renewal, then
+    //    requests a second time to verify held reuse.
+    let edit_paths = format!(
+        "{};{}",
+        agent_policy_file.display(),
+        explicit_policy_file.display()
+    );
+    let output = fob
+        .command(&[
+            "exec",
+            "acme/dev/Admin",
+            "--server",
+            "--scope-policy",
+            explicit_policy_file.to_str().unwrap(),
+            "--",
+            me.to_str().unwrap(),
+            "child_fetches_container_credentials",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("CLAUDECODE", "1")
+        .env("OMNIFOB_E2E_EDIT_POLICIES", &edit_paths)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("child: first HTTP/1.1 200 OK ASIAREN2"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("child: second HTTP/1.1 200 OK ASIAREN2"),
+        "{stdout}"
+    );
+
+    // Base credentials were fetched once (base cache stayed separate from
+    // scoped credentials and served the endpoint renewal).
+    let base_fetches = || async {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/federation/credentials")
+            .count()
+    };
+    assert_eq!(base_fetches().await, 1);
+
+    // Exactly 4 GetScopedCredentials calls: 2 foreground + 2 endpoint renewal.
+    // Both pairs apply agent policy + DurationSeconds=900 first, then explicit
+    // policy with no DurationSeconds second, using the originally captured
+    // policies (never the edited `s3:DeleteObject` text).
+    {
+        let calls = scope_calls.lock().unwrap();
+        assert_eq!(calls.len(), 4, "{calls:?}");
+        for (idx, body) in calls.iter().enumerate() {
+            assert!(
+                !body.contains("DeleteObject"),
+                "call {idx} read edited policy file: {body}"
+            );
+            assert!(
+                body.contains("agent"),
+                "call {idx} missing agent mark: {body}"
+            );
+        }
+        // Hop 1 (foreground) and Hop 3 (endpoint renewal): agent policy + 900s cap.
+        for idx in [0, 2] {
+            assert!(
+                calls[idx].contains("GetObject"),
+                "call {idx}: {}",
+                calls[idx]
+            );
+            assert!(
+                calls[idx].contains("DurationSeconds=900"),
+                "call {idx}: {}",
+                calls[idx]
+            );
+        }
+        // Hop 2 (foreground) and Hop 4 (endpoint renewal): explicit policy, no duration override.
+        for idx in [1, 3] {
+            assert!(
+                calls[idx].contains("ListBucket"),
+                "call {idx}: {}",
+                calls[idx]
+            );
+            assert!(
+                !calls[idx].contains("DurationSeconds="),
+                "call {idx}: {}",
+                calls[idx]
+            );
+        }
+    }
+
+    // Audit event recorded the narrowed expiry of the handed-out scoped
+    // credentials (`seeded_exp_str`), not the 1-hour base expiry.
+    let audit = std::fs::read_to_string(fob.root.join("state/omnifob/audit.jsonl")).unwrap();
+    let handed: Value = audit
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .find(|e| e["event"] == "launch")
+        .expect("expected launch audit event");
+    assert_eq!(handed["expires_at"], seeded_exp_str, "{handed}");
+
+    // Restore agent policy file before checking console and --no-cache.
+    std::fs::write(&agent_policy_file, agent_policy).unwrap();
+
+    // 2. `fob console` under agent cap + agent policy uses the base session
+    //    directly and makes zero GetScopedCredentials calls (both as an agent
+    //    opening the browser and with `--print` for a human).
+    let scope_before_console = scope_calls.lock().unwrap().len();
+    let opened = fob.root.join("console-opened");
+    let out = fob
+        .command(&["console", "acme/dev/Admin"])
+        .env("CLAUDECODE", "1")
+        .env("OMNIFOB_E2E_BROWSER_OUT", &opened)
+        .output()
+        .unwrap();
+    let (stdout, stderr) = texts(&out);
+    assert!(out.status.success(), "{stdout}\n{stderr}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !opened.exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let opened_url = std::fs::read_to_string(&opened).unwrap();
+    assert!(
+        opened_url.contains("SigninToken=signin-parity"),
+        "{opened_url}"
+    );
+    let (stdout, _) = fob.ok(&["console", "acme/dev/Admin", "--print"]);
+    assert!(stdout.contains("SigninToken=signin-parity"), "{stdout}");
+    assert_eq!(scope_calls.lock().unwrap().len(), scope_before_console);
+
+    // 3. Forced refresh (`--no-cache`) re-fetches base credentials (+1) and
+    //    re-applies the agent policy (+1).
+    let base_before_no_cache = base_fetches().await;
+    let out = fob.run_as_agent(&[
+        "exec",
+        "acme/dev/Admin",
+        "--no-cache",
+        "--",
+        me.to_str().unwrap(),
+        "child_prints_its_environment",
+        "--exact",
+        "--ignored",
+    ]);
+    assert!(out.status.success(), "{}", texts(&out).1);
+    assert_eq!(base_fetches().await, base_before_no_cache + 1);
+    assert_eq!(scope_calls.lock().unwrap().len(), scope_before_console + 1);
+
+    // 4. Unsupported options on non-AWS profiles fail with 125 before fetching.
+    for args in [
+        &[
+            "exec",
+            "tok/default/token",
+            "--scope-policy",
+            explicit_policy_file.to_str().unwrap(),
+            "--",
+            "true",
+        ][..],
+        &["exec", "tok/default/token", "--server", "--", "true"][..],
+    ] {
+        let out = fob.run(args);
+        assert_eq!(out.status.code(), Some(125), "{:?}", texts(&out));
+    }
+
+    // 5. Explicit `--ttl` on a configurable-TTL AWS command profile is capped
+    //    at `[agent] max_ttl` (900s).
+    #[cfg(unix)]
+    {
+        let ttl_log = fob.root.join("ttl.txt");
+        let helper_json = fob.root.join("helper.json");
+        std::fs::write(
+            &helper_json,
+            format!(
+                "{{\"Version\":1,\"AccessKeyId\":\"ASIACMD\",\"SecretAccessKey\":\"s\",\"SessionToken\":\"t\",\"Expiration\":\"{renewed_exp_str}\"}}"
+            ),
+        )
+        .unwrap();
+        cfg.push_str(&format!(
+            "\n[integrations.cmdaws]\ntype = \"command\"\nname = \"helper\"\nformat = \"credential-process\"\nregion = \"eu-west-1\"\nttl = \"1h\"\ncommand = [\"/bin/sh\", \"-c\", \"printf '%s' \\\"$OMNIFOB_TTL_SECONDS\\\" > '{}'; cat '{}'\"]\n",
+            ttl_log.display(),
+            helper_json.display()
+        ));
+        fob.write_config(&cfg);
+        let out = fob.run_as_agent(&[
+            "exec",
+            "cmdaws/default/helper",
+            "--ttl",
+            "45m",
+            "--",
+            "true",
+        ]);
+        assert!(out.status.success(), "{}", texts(&out).1);
+        assert_eq!(std::fs::read_to_string(&ttl_log).unwrap(), "900");
+    }
+}

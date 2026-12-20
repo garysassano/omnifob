@@ -678,6 +678,56 @@ pub fn via_role(config: &Config, profile: &Profile) -> Option<(String, String)> 
     }
 }
 
+/// Lifetime cap and IAM scope-down policies applied to AWS credentials at
+/// delivery time, shared by foreground commands and loopback SDK endpoint
+/// renewals. Policies are applied in order (any `[agent]` policy first,
+/// followed by an explicit `--scope-policy`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AwsDelivery {
+    pub max_ttl: Option<jiff::SignedDuration>,
+    pub policies: Vec<String>,
+}
+
+impl AwsDelivery {
+    pub fn new(max_ttl: Option<jiff::SignedDuration>, policies: Vec<String>) -> Self {
+        Self { max_ttl, policies }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.max_ttl.is_none() && self.policies.is_empty()
+    }
+
+    /// Applies this delivery restriction to `creds`, appending ` (agent)` to
+    /// `label` when the active [`crate::Context`] enables provider-side agent
+    /// marking.
+    pub async fn apply(
+        &self,
+        config: &Config,
+        profile: &Profile,
+        creds: Credentials,
+        label: &str,
+    ) -> Result<Credentials> {
+        if self.is_empty() {
+            return Ok(creds);
+        }
+        let description = if crate::Context::current().mark_agent() {
+            format!("{label} (agent)")
+        } else {
+            label.to_string()
+        };
+        let policies: Vec<&str> = self.policies.iter().map(String::as_str).collect();
+        scope_aws_credentials(
+            config,
+            profile,
+            creds,
+            self.max_ttl,
+            &policies,
+            &description,
+        )
+        .await
+    }
+}
+
 /// Scopes temporary AWS credentials with STS `GetScopedCredentials` —
 /// shortening them to end within `max_ttl` and/or intersecting them with one
 /// or more IAM scope-down `policies`. Multiple policies are applied in order

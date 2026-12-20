@@ -121,9 +121,8 @@ impl ExecOptions {
 /// the policies in files are read once and its endpoints renew on the same.
 pub(crate) struct Terms {
     ttl: Option<jiff::SignedDuration>,
-    /// For AWS sessions whose length the provider sets.
-    max_ttl: Option<jiff::SignedDuration>,
-    policies: Vec<String>,
+    /// Lifetime cap and scope-down policies for AWS delivery.
+    delivery: providers::AwsDelivery,
 }
 
 impl App {
@@ -137,8 +136,10 @@ impl App {
     ) -> anyhow::Result<Terms> {
         Ok(Terms {
             ttl: self.agent_ttl(profile, ttl),
-            max_ttl: self.agent_max_ttl(),
-            policies: self.aws_scope_policies(profile, scope_policy)?,
+            delivery: providers::AwsDelivery::new(
+                self.agent_max_ttl(),
+                self.aws_scope_policies(profile, scope_policy)?,
+            ),
         })
     }
 
@@ -204,11 +205,7 @@ impl App {
         use_cache: bool,
         terms: &Terms,
     ) -> anyhow::Result<Credentials> {
-        let Terms {
-            ttl,
-            max_ttl,
-            policies,
-        } = terms;
+        let Terms { ttl, delivery } = terms;
         let answer = self
             .with_login(|| {
                 providers::credentials_with_source(&self.config, profile, use_cache, *ttl)
@@ -223,23 +220,16 @@ impl App {
         // role's, a console sign-in's) is shortened for an agent, and any
         // configured or CLI scope-down policy is applied via GetScopedCredentials.
         // `fob console` signs in with them, which needs the session itself.
-        let creds = if self.command != "console" && (max_ttl.is_some() || !policies.is_empty()) {
-            let description = if crate::agent::active() && self.config.agent.mark {
-                format!("fob {} (agent)", self.command)
-            } else {
-                format!("fob {}", self.command)
-            };
-            let policy_refs: Vec<&str> = policies.iter().map(String::as_str).collect();
-            providers::scope_aws_credentials(
-                &self.config,
-                profile,
-                creds,
-                *max_ttl,
-                &policy_refs,
-                &description,
-            )
-            .await
-            .with_context(|| format!("getting credentials for {}", profile.id))?
+        let creds = if self.command != "console" {
+            delivery
+                .apply(
+                    &self.config,
+                    profile,
+                    creds,
+                    &format!("fob {}", self.command),
+                )
+                .await
+                .with_context(|| format!("getting credentials for {}", profile.id))?
         } else {
             creds
         };
@@ -288,7 +278,7 @@ impl App {
         let source = std::sync::Arc::new(
             provision::Source::new(self.config.clone(), profile.clone())
                 .ttl(terms.ttl)
-                .scope(terms.max_ttl, terms.policies)
+                .delivery(terms.delivery)
                 .starting_with(creds.clone()),
         );
         if options.server {
