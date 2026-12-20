@@ -223,8 +223,8 @@ impl App {
         // role's, a console sign-in's) is shortened for an agent, and any
         // configured or CLI scope-down policy is applied via GetScopedCredentials.
         // `fob console` signs in with them, which needs the session itself.
-        let creds = if self.command != "console" && (max_ttl.is_some() || !policies.is_empty()) {
-            let description = if crate::agent::active() && self.config.agent.mark {
+        let creds = if self.command != "console" {
+            let description = if omnifob_core::Context::current().mark_agent() {
                 format!("fob {} (agent)", self.command)
             } else {
                 format!("fob {}", self.command)

@@ -212,24 +212,23 @@ impl Source {
             creds = providers::credentials(config, profile, false, None).await?;
         }
         // Under `[agent] max_ttl` or scope-down policies, the SDKs' refreshes
-        // stay as short and restricted as the initial credentials.
-        if self.max_ttl.is_some() || !self.policies.is_empty() {
-            let description = if crate::Context::current().mark_agent() {
-                "fob exec endpoint (agent)"
-            } else {
-                "fob exec endpoint"
-            };
-            let policies: Vec<&str> = self.policies.iter().map(String::as_str).collect();
-            creds = providers::scope_aws_credentials(
-                config,
-                profile,
-                creds,
-                self.max_ttl,
-                &policies,
-                description,
-            )
-            .await?;
-        }
+        // stay as short and restricted as the initial credentials;
+        // `scope_aws_credentials` is a no-op when neither applies.
+        let description = if crate::Context::current().mark_agent() {
+            "fob exec endpoint (agent)"
+        } else {
+            "fob exec endpoint"
+        };
+        let policies: Vec<&str> = self.policies.iter().map(String::as_str).collect();
+        creds = providers::scope_aws_credentials(
+            config,
+            profile,
+            creds,
+            self.max_ttl,
+            &policies,
+            description,
+        )
+        .await?;
         let creds = ending(creds);
         if ended(&creds) {
             return Err(
