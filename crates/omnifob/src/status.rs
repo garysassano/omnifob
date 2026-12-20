@@ -28,6 +28,7 @@ impl App {
         integrations: &[String],
         output: Output,
     ) -> anyhow::Result<ExitCode> {
+        let hints = crate::LoginHints::from_config(&self.config);
         let words = crate::query(profile_words);
         let pick = by.pick(&words);
         // (what, is it a profile, the result)
@@ -65,7 +66,11 @@ impl App {
             )
             .await;
             for (profile, result) in profiles.iter().zip(outcomes) {
-                results.push((profile.id.clone(), true, result.map_err(Failure::from)));
+                results.push((
+                    profile.id.clone(),
+                    true,
+                    result.map_err(|e| Failure::from_error(e, &hints)),
+                ));
             }
         } else {
             if self.config.integrations.is_empty() {
@@ -95,7 +100,11 @@ impl App {
             )
             .await;
             for ((name, _), result) in checked.iter().zip(outcomes) {
-                results.push((name.to_string(), false, result.map_err(Failure::from)));
+                results.push((
+                    name.to_string(),
+                    false,
+                    result.map_err(|e| Failure::from_error(e, &hints)),
+                ));
             }
         }
         let exit = check_exit_code(results.iter().filter_map(|(_, _, r)| r.as_ref().err()));
@@ -298,10 +307,10 @@ struct Failure {
     details: serde_json::Map<String, serde_json::Value>,
 }
 
-impl From<omnifob_core::Error> for Failure {
-    fn from(e: omnifob_core::Error) -> Self {
+impl Failure {
+    fn from_error(e: omnifob_core::Error, hints: &crate::LoginHints) -> Self {
         let e = anyhow::Error::from(e);
-        let (code, details) = crate::classify(&e);
+        let (code, details) = crate::classify(&e, hints);
         Self {
             message: format!("{e:#}"),
             code,
