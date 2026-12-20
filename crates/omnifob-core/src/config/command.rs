@@ -116,13 +116,19 @@ pub(crate) fn home_relative(program: &str) -> Option<&str> {
 }
 
 impl CommandConfig {
-    pub(super) fn validate(&self) -> Result<(), String> {
-        let Some(program) = self.command.first() else {
-            return Err("command must name a program".to_string());
+    /// The program and its arguments, refusing an empty or blank program.
+    pub(crate) fn program_and_args(&self) -> Result<(&str, &[String]), &'static str> {
+        let Some((program, args)) = self.command.split_first() else {
+            return Err("command must name a program");
         };
         if program.trim().is_empty() {
-            return Err("command must name a program".to_string());
+            return Err("command must name a program");
         }
+        Ok((program.as_str(), args))
+    }
+
+    pub(super) fn validate(&self) -> Result<(), String> {
+        let (program, _) = self.program_and_args().map_err(str::to_string)?;
         if program.contains(TTL_PLACEHOLDER) {
             return Err(format!(
                 "{TTL_PLACEHOLDER} belongs in an argument, not in the program"
