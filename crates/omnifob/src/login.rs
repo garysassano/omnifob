@@ -1328,7 +1328,8 @@ fn cloudflare_consent_screen(
 ) -> UrlPrompt {
     let mut steps = vec![
         "1. Select every account fob should reach, then Review permissions.".to_string(),
-        "2. Under Additional access > Sensitive scopes, turn on Account API Tokens Write, even if it is marked as required.".to_string(),
+        "2. Under Additional access > Sensitive scopes, turn on Account API Tokens Write."
+            .to_string(),
         "3. Check the accounts (Edit changes them), then Authorize.".to_string(),
     ];
     let mut plain_notes = steps.clone();

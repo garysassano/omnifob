@@ -335,7 +335,7 @@ impl Attempt {
             bail!(
                 "the sign-in did not grant Account API Tokens Write, which minting needs; run \
              `fob login {integration} --force` and turn it on under Additional access > Sensitive \
-             scopes, even if it is marked as required"
+             scopes"
             );
         }
         let session_ends = config.session.map(|s| now.checked_add(s)).transpose()?;
