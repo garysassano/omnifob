@@ -1093,3 +1093,273 @@ async fn device_polling_goes_on_past_a_server_error() {
         .await;
     device_login(&server).await;
 }
+
+/// A deterministic barrier responder for wiremock: signals `arrived` when the
+/// provider request reaches the mock, then waits for `release` before sending
+/// `template`.
+struct BarrierResponder {
+    arrived: std::sync::Arc<tokio::sync::Notify>,
+    release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    template: ResponseTemplate,
+}
+
+impl wiremock::Respond for BarrierResponder {
+    fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+        self.arrived.notify_one();
+        let rx = self.release.lock().unwrap().take();
+        if let Some(rx) = rx {
+            rx.recv_timeout(std::time::Duration::from_secs(10))
+                .expect("barrier should be released before timeout");
+        }
+        self.template.clone()
+    }
+}
+
+/// A hit for an already-cached resource completes before an unrelated slow
+/// Entra ID exchange is released; concurrent misses for the same resource
+/// share one exchange, cancellation and failed renewals leave the endpoint
+/// usable, invalid auth headers fail immediately, and refresh-token rotation
+/// stays serialized.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_azure_resources_are_served_during_an_unrelated_refresh() {
+    use std::sync::{Arc, Mutex, mpsc};
+    use tokio::sync::Notify;
+
+    let (_guard, server) = setup().await;
+    device_login(&server).await;
+
+    // Resource A: warmed once with refresh-1 -> refresh-2.
+    Mock::given(method("POST"))
+        .and(path(format!("/{HOME}/oauth2/v2.0/token")))
+        .and(body_string_contains("refresh_token=refresh-1"))
+        .and(body_string_contains("vault.azure.net"))
+        .respond_with(tokens("vault-1", "refresh-2"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Resource B: paused at a barrier, expecting rotated refresh-2 -> refresh-3.
+    let b_arrived = Arc::new(Notify::new());
+    let (b_tx, b_rx) = mpsc::channel();
+    Mock::given(method("POST"))
+        .and(path(format!("/{HOME}/oauth2/v2.0/token")))
+        .and(body_string_contains("refresh_token=refresh-2"))
+        .and(body_string_contains("storage.azure.com"))
+        .respond_with(BarrierResponder {
+            arrived: b_arrived.clone(),
+            release: Mutex::new(Some(b_rx)),
+            template: tokens("storage-1", "refresh-3"),
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Resource C: paused at a barrier to exercise waiter cancellation,
+    // expecting rotated refresh-3 -> refresh-4.
+    let c_arrived = Arc::new(Notify::new());
+    let (c_tx, c_rx) = mpsc::channel();
+    Mock::given(method("POST"))
+        .and(path(format!("/{HOME}/oauth2/v2.0/token")))
+        .and(body_string_contains("refresh_token=refresh-3"))
+        .and(body_string_contains("graph.microsoft.com"))
+        .respond_with(BarrierResponder {
+            arrived: c_arrived.clone(),
+            release: Mutex::new(Some(c_rx)),
+            template: tokens("graph-1", "refresh-4"),
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    // Resource D: fails with 503 first (scoped so internal HTTP retries still
+    // see 503), then succeeds on the client's retry with refresh-4 -> refresh-5.
+    let d_outage = Mock::given(method("POST"))
+        .and(path(format!("/{HOME}/oauth2/v2.0/token")))
+        .and(body_string_contains("refresh_token=refresh-4"))
+        .and(body_string_contains("management.azure.com"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("temporarily busy"))
+        .mount_as_scoped(&server)
+        .await;
+
+    let mut provision =
+        omnifob_core::provision::azure_identity_endpoint("work".to_string(), HOME.to_string())
+            .await
+            .unwrap();
+    let vars: HashMap<_, _> = provision.set.iter().cloned().collect();
+    let endpoint = vars["IDENTITY_ENDPOINT"].clone();
+    let secret = vars["IDENTITY_HEADER"].clone();
+    let task = provision.tasks.remove(0);
+    let http = reqwest::Client::new();
+
+    while_serving(task, async {
+        let fetch = |header: Option<&str>, resource: &str| {
+            let mut req = http
+                .get(&endpoint)
+                .query(&[("resource", resource), ("api-version", "2019-08-01")]);
+            if let Some(h) = header {
+                req = req.header("X-IDENTITY-HEADER", h);
+            }
+            req.send()
+        };
+
+        // 1. Warm resource A.
+        let a_warm: serde_json::Value = fetch(Some(&secret), "https://vault.azure.net")
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(a_warm["access_token"], "vault-1");
+
+        // 2. Start a cold request for B and wait until its exchange reaches Entra ID.
+        let b1 = tokio::spawn({
+            let http = http.clone();
+            let endpoint = endpoint.clone();
+            let secret = secret.clone();
+            async move {
+                http.get(&endpoint)
+                    .query(&[
+                        ("resource", "https://storage.azure.com"),
+                        ("api-version", "2019-08-01"),
+                    ])
+                    .header("X-IDENTITY-HEADER", secret)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap()
+            }
+        });
+        b_arrived.notified().await;
+
+        // Start a second concurrent miss for B; it should wait on the renewal
+        // guard and then read the published cache entry without a second exchange.
+        let b2 = tokio::spawn({
+            let http = http.clone();
+            let endpoint = endpoint.clone();
+            let secret = secret.clone();
+            async move {
+                http.get(&endpoint)
+                    .query(&[
+                        ("resource", "https://storage.azure.com"),
+                        ("api-version", "2019-08-01"),
+                    ])
+                    .header("X-IDENTITY-HEADER", secret)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap()
+            }
+        });
+
+        // 3. While B is still blocked at the barrier, a hit for cached resource A
+        //    and an invalid-header request both complete immediately.
+        let a_hit: serde_json::Value = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fetch(Some(&secret), "https://vault.azure.net"),
+        )
+        .await
+        .expect("cached resource A must not wait on B's exchange")
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(a_hit["access_token"], "vault-1");
+
+        let bad_auth = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            fetch(Some("wrong-secret"), "https://vault.azure.net"),
+        )
+        .await
+        .expect("invalid auth header must not wait on B's exchange")
+        .unwrap()
+        .status();
+        assert_eq!(bad_auth, 401);
+
+        // 4. Release B's barrier: both B1 and B2 get the single exchanged token.
+        b_tx.send(()).unwrap();
+        let (b1, b2) = tokio::join!(b1, b2);
+        assert_eq!(b1.unwrap()["access_token"], "storage-1");
+        assert_eq!(b2.unwrap()["access_token"], "storage-1");
+
+        // 5. Cancellation: start C, start a waiter for C and abort the waiter
+        //    before releasing C; the endpoint stays healthy and rotates tokens.
+        let c1 = tokio::spawn({
+            let http = http.clone();
+            let endpoint = endpoint.clone();
+            let secret = secret.clone();
+            async move {
+                http.get(&endpoint)
+                    .query(&[
+                        ("resource", "https://graph.microsoft.com"),
+                        ("api-version", "2019-08-01"),
+                    ])
+                    .header("X-IDENTITY-HEADER", secret)
+                    .send()
+                    .await
+                    .unwrap()
+                    .json::<serde_json::Value>()
+                    .await
+                    .unwrap()
+            }
+        });
+        c_arrived.notified().await;
+        let cancelled_waiter = tokio::spawn({
+            let http = http.clone();
+            let endpoint = endpoint.clone();
+            let secret = secret.clone();
+            async move {
+                let _ = http
+                    .get(&endpoint)
+                    .query(&[
+                        ("resource", "https://graph.microsoft.com"),
+                        ("api-version", "2019-08-01"),
+                    ])
+                    .header("X-IDENTITY-HEADER", secret)
+                    .send()
+                    .await;
+            }
+        });
+        // Give the waiter a moment to connect and queue on the renewal guard, then cancel it.
+        tokio::task::yield_now().await;
+        cancelled_waiter.abort();
+        let _ = cancelled_waiter.await;
+        c_tx.send(()).unwrap();
+        assert_eq!(c1.await.unwrap()["access_token"], "graph-1");
+
+        // 6. Failed renewal (503) caches nothing and releases the guard for retry.
+        let d_fail = fetch(Some(&secret), "https://management.azure.com")
+            .await
+            .unwrap();
+        assert_eq!(d_fail.status(), 503);
+        drop(d_outage);
+        Mock::given(method("POST"))
+            .and(path(format!("/{HOME}/oauth2/v2.0/token")))
+            .and(body_string_contains("refresh_token=refresh-4"))
+            .and(body_string_contains("management.azure.com"))
+            .respond_with(tokens("mgmt-1", "refresh-5"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let d_retry: serde_json::Value = fetch(Some(&secret), "https://management.azure.com")
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(d_retry["access_token"], "mgmt-1");
+
+        // Cached resource A is still served cleanly after all refreshes.
+        let a_after: serde_json::Value = fetch(Some(&secret), "https://vault.azure.net")
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(a_after["access_token"], "vault-1");
+    })
+    .await;
+}

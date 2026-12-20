@@ -482,17 +482,29 @@ pub async fn azure_identity_endpoint(
     let listener = serve::bind().await?;
     let port = listener.local_addr()?.port();
     let secret = serve::secret()?;
-    // One lock over the cache, held while a token is fetched, so requests
-    // that miss together start one refresh at Entra ID, not one each
-    // (`resource_token` takes the integration's lock anyway).
-    type Cache = tokio::sync::Mutex<HashMap<String, (String, Timestamp)>>;
-    let state: Arc<(String, String, String, Cache)> =
-        Arc::new((integration, tenant, secret.clone(), Cache::default()));
+    // A short synchronous lock over the cache (never held across an await),
+    // paired with a single renewal guard so an in-flight Entra ID exchange
+    // never blocks hits for already-cached resources while concurrent misses
+    // still share one refresh (`resource_token` takes the integration's lock
+    // anyway).
+    struct State {
+        integration: String,
+        tenant: String,
+        secret: String,
+        cache: std::sync::Mutex<HashMap<String, (String, Timestamp)>>,
+        renew: tokio::sync::Mutex<()>,
+    }
+    let state = Arc::new(State {
+        integration,
+        tenant,
+        secret: secret.clone(),
+        cache: std::sync::Mutex::new(HashMap::new()),
+        renew: tokio::sync::Mutex::new(()),
+    });
     let handler = move |request: Request| {
         let state = state.clone();
         async move {
-            let (integration, tenant, secret, cache) = &*state;
-            if !serve::secret_matches(request.header("x-identity-header"), secret) {
+            if !serve::secret_matches(request.header("x-identity-header"), &state.secret) {
                 return azure_error(401, "unauthorized", "wrong or missing X-IDENTITY-HEADER");
             }
             if request.method != "GET" || request.path != IDENTITY_PATH {
@@ -521,29 +533,48 @@ pub async fn azure_identity_endpoint(
             else {
                 return azure_error(400, "invalid_request", "no resource");
             };
-            let mut cache = cache.lock().await;
-            let now = Timestamp::now();
-            cache.retain(|_, (_, at)| *at > now);
-            let cached = cache.get(&resource).cloned();
-            let (token, expires_at) = match cached {
-                Some((token, at)) if at.duration_since(now) > SERVE_MIN => (token, at),
-                _ => match providers::azure::resource_token(integration, tenant, &resource).await {
-                    Ok(found) => {
-                        cache.insert(resource.clone(), found.clone());
-                        found
-                    }
-                    Err(e) => {
-                        let (status, error) = match cause(&e) {
-                            // The libraries try again.
-                            Cause::Passing => (503, "temporarily_unavailable"),
-                            Cause::NeedsPerson => (400, "invalid_grant"),
-                            Cause::Other => (400, "invalid_resource"),
-                        };
-                        return azure_error(status, error, failure(&e));
-                    }
-                },
+            let lookup = || {
+                let mut cache = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Timestamp::now();
+                cache.retain(|_, (_, at)| *at > now);
+                cache
+                    .get(&resource)
+                    .filter(|(_, at)| at.duration_since(now) > SERVE_MIN)
+                    .cloned()
             };
-            drop(cache);
+            let (token, expires_at) = if let Some(hit) = lookup() {
+                hit
+            } else {
+                let _renew = state.renew.lock().await;
+                if let Some(hit) = lookup() {
+                    hit
+                } else {
+                    match providers::azure::resource_token(
+                        &state.integration,
+                        &state.tenant,
+                        &resource,
+                    )
+                    .await
+                    {
+                        Ok(found) => {
+                            let mut cache = state.cache.lock().unwrap_or_else(|e| e.into_inner());
+                            let now = Timestamp::now();
+                            cache.retain(|_, (_, at)| *at > now);
+                            cache.insert(resource.clone(), found.clone());
+                            found
+                        }
+                        Err(e) => {
+                            let (status, error) = match cause(&e) {
+                                // The libraries try again.
+                                Cause::Passing => (503, "temporarily_unavailable"),
+                                Cause::NeedsPerson => (400, "invalid_grant"),
+                                Cause::Other => (400, "invalid_resource"),
+                            };
+                            return azure_error(status, error, failure(&e));
+                        }
+                    }
+                }
+            };
             Response::ok(azure_identity_body(&token, expires_at, &resource))
         }
     };
