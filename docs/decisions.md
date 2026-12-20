@@ -1098,7 +1098,7 @@ GitHub CLI 2.108 asks for `offline_access` in its device flow by default, so `gh
 
 - It is a key rather than `offline_access` in `extra_scopes`, because GitHub does not list it among a token's scopes: fob would find the stored sign-in missing a scope and ask for a new one each time. The key also leaves room to make it the default, with `false` as the way out, as gh has `--no-expiring`.
 - It is not the default yet. gh refreshes with its app's client secret, which is in its source; fob renews device-flow tokens with the client ID alone, as GitHub documents for the device flow, and that has only met mocks. A renewal GitHub refused would end every sign-in after eight hours.
-- A token stored before the key was set is kept, as gh keeps existing credentials: the switch happens at the next `fob login`.
+- A token stored before the key was set keeps working for credential reads, as gh keeps existing credentials, while the next `fob login` (normal or `--start` / `--wait`) declines to reuse a non-expiring OAuth sign-in so the switch actually happens without `--force` (on earlier development builds of #286, `--force` was needed). Once an expiring, renewable token is stored, subsequent logins keep it without looking for `offline_access` in the returned scope list; if GitHub answers an `expiring_tokens = true` sign-in without an expiry or refresh token, fob refuses it and leaves the earlier sign-in untouched rather than claiming the requested lifetime was granted.
 
 ## 2026-12-18: The release workflow checks what it publishes
 

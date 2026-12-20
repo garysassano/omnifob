@@ -866,3 +866,213 @@ async fn a_renewal_needs_the_sign_in_to_itself() {
     assert_eq!(creds.env["GH_TOKEN"], "ghu_first");
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+/// Turning on `expiring_tokens` keeps credential reads working with the old
+/// non-expiring token, declines to reuse it on the next sign-in, keeps an
+/// expiring renewable session without checking for `offline_access` in the
+/// returned scope list, and leaves pasted tokens and the default setting alone.
+#[tokio::test]
+async fn expiring_tokens_reuse_and_missing_metadata_checks() {
+    use wiremock::matchers::body_string_contains;
+
+    let (_scratch, server) = setup_web().await;
+    let plain_cfg = config("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n");
+    let plain = github(&plain_cfg, "gh");
+    let expiring_cfg = config(
+        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\nexpiring_tokens = true\n",
+    );
+    let expiring = github(&expiring_cfg, "gh");
+    let token_cfg = config(
+        "[integrations.pat]\ntype = \"github\"\nusername = \"octocat\"\nsign_in = \"token\"\n",
+    );
+    let pat = github(&token_cfg, "pat");
+
+    // Non-expiring OAuth token stored first.
+    let start_plain = Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "device_code": "dev-plain",
+            "user_code": "AAAA-1111",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let poll_plain = Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("device_code=dev-plain"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "gho_plain",
+            "token_type": "bearer",
+            "scope": "gist,read:org,repo,workflow"
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    user(
+        &server,
+        "gho_plain",
+        "octocat",
+        Some("gist, read:org, repo, workflow"),
+    )
+    .await;
+    github::device_login("gh", &plain, |_| {}).await.unwrap();
+    drop((start_plain, poll_plain));
+
+    // Default setting matches; opting into expiring_tokens keeps reads working
+    // but declines session reuse at the next explicit sign-in.
+    assert!(github::session_matches("gh", &plain).unwrap());
+    assert!(!github::session_matches("gh", &expiring).unwrap());
+    assert_eq!(
+        github::credentials("gh", &expiring).await.unwrap().env["GH_TOKEN"],
+        "gho_plain"
+    );
+
+    // Pasted tokens are unaffected by the OAuth expiring_tokens rule.
+    user(
+        &server,
+        "ghp_pat",
+        "octocat",
+        Some("gist, read:org, repo, workflow"),
+    )
+    .await;
+    github::login("pat", &pat, "ghp_pat").await.unwrap();
+    assert!(github::session_matches("pat", &pat).unwrap());
+
+    // A reply missing expiry, refresh metadata, or both under expiring_tokens
+    // is refused and leaves the older working session untouched.
+    for (case, reply, expected_missing) in [
+        (
+            "dev-no-both",
+            serde_json::json!({
+                "access_token": "gho_missing_both",
+                "token_type": "bearer",
+                "scope": "gist,read:org,repo,workflow"
+            }),
+            "without an expiry or a refresh token",
+        ),
+        (
+            "dev-no-refresh",
+            serde_json::json!({
+                "access_token": "ghu_missing_refresh",
+                "expires_in": 28800,
+                "token_type": "bearer",
+                "scope": "gist,read:org,repo,workflow"
+            }),
+            "without a refresh token",
+        ),
+        (
+            "dev-no-expiry",
+            serde_json::json!({
+                "access_token": "ghu_missing_expiry",
+                "refresh_token": "ghr_no_expiry",
+                "token_type": "bearer",
+                "scope": "gist,read:org,repo,workflow"
+            }),
+            "without an expiry",
+        ),
+    ] {
+        let token = reply["access_token"].as_str().unwrap().to_string();
+        let start = Mock::given(method("POST"))
+            .and(path("/login/device/code"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "device_code": case,
+                "user_code": "BBBB-2222",
+                "verification_uri": "https://github.com/login/device",
+                "expires_in": 900,
+                "interval": 1
+            })))
+            .mount_as_scoped(&server)
+            .await;
+        let poll = Mock::given(method("POST"))
+            .and(path("/login/oauth/access_token"))
+            .and(body_string_contains(format!("device_code={case}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(reply))
+            .mount_as_scoped(&server)
+            .await;
+        user(
+            &server,
+            &token,
+            "octocat",
+            Some("gist, read:org, repo, workflow"),
+        )
+        .await;
+        let err = github::device_login("gh", &expiring, |_| {})
+            .await
+            .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains(expected_missing), "{case}: {text}");
+        assert!(text.contains("expiring_tokens = true"), "{case}: {text}");
+        // Older working token is preserved.
+        assert_eq!(
+            github::credentials("gh", &expiring).await.unwrap().env["GH_TOKEN"],
+            "gho_plain"
+        );
+        drop((start, poll));
+    }
+
+    // Changing expiring_tokens between --start and --wait refuses the stale attempt.
+    let start_stale = Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "device_code": "dev-stale",
+            "user_code": "CCCC-3333",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    github::start_device_login("gh", &plain).await.unwrap();
+    drop(start_stale);
+    let err = github::finish_device_login("gh", &expiring)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("token-expiry setting"), "{err:#}");
+    assert_eq!(
+        github::credentials("gh", &expiring).await.unwrap().env["GH_TOKEN"],
+        "gho_plain"
+    );
+
+    // An expiring, renewable session without `offline_access` in the returned
+    // scope list matches both expiring_tokens = true and default config.
+    let start_exp = Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "device_code": "dev-exp",
+            "user_code": "DDDD-4444",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let poll_exp = Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("device_code=dev-exp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "ghu_exp",
+            "expires_in": 28800,
+            "refresh_token": "ghr_exp",
+            "refresh_token_expires_in": 15897600,
+            "token_type": "bearer",
+            "scope": "gist,read:org,repo,workflow"
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    user(
+        &server,
+        "ghu_exp",
+        "octocat",
+        Some("gist, read:org, repo, workflow"),
+    )
+    .await;
+    github::device_login("gh", &expiring, |_| {}).await.unwrap();
+    drop((start_exp, poll_exp));
+
+    assert!(github::session_matches("gh", &expiring).unwrap());
+    assert!(github::session_matches("gh", &plain).unwrap());
+    let (ends, renews) = github::sign_in_ends("gh").unwrap().unwrap();
+    assert!(renews);
+    assert!(ends > jiff::Timestamp::now());
+}
