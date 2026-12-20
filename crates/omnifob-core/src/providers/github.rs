@@ -225,6 +225,8 @@ fn require_client_id<'a>(integration: &str, config: &'a GitHubConfig) -> anyhow:
 #[derive(Serialize, Deserialize)]
 struct App {
     client_id: String,
+    #[serde(default)]
+    expiring_tokens: bool,
 }
 
 /// Where to approve a device sign-in.
@@ -281,6 +283,7 @@ async fn start_device(
     check_verification_uri(&device.verification_uri)?;
     let app = App {
         client_id: client_id.to_string(),
+        expiring_tokens: config.expiring_tokens,
     };
     let pending = Attempt::new(
         app,
@@ -472,8 +475,13 @@ pub async fn finish_device_login(
     let slot = Slot::new(integration, &key);
     let pending = slot
         .started(|app: &App| {
-            (Some(app.client_id.as_str()) != client_id(config))
-                .then_some("through another OAuth app")
+            if Some(app.client_id.as_str()) != client_id(config) {
+                Some("through another OAuth app")
+            } else if app.expiring_tokens != config.expiring_tokens {
+                Some("with a different token-expiry setting")
+            } else {
+                None
+            }
         })
         .await?;
     let polled = poll_device(&pending).await;
@@ -754,6 +762,19 @@ async fn keep_token(
         );
     }
     account.expires_at = expires_at.or(account.expires_at);
+    if config.sign_in == GitHubSignIn::Oauth && config.expiring_tokens {
+        let missing = match (account.expires_at.is_some(), refresh.is_some()) {
+            (true, true) => None,
+            (false, false) => Some("an expiry or a refresh token"),
+            (false, true) => Some("an expiry"),
+            (true, false) => Some("a refresh token"),
+        };
+        if let Some(missing) = missing {
+            bail!(
+                "GitHub returned a token without {missing} for '{integration}', even though `expiring_tokens = true`, so it was not stored; remove `expiring_tokens` to sign in without expiring tokens"
+            );
+        }
+    }
     let (refresh_token, refresh_expires_at) = match refresh {
         Some(refresh) => (Some(refresh.token), refresh.expires_at),
         None => (None, None),
@@ -842,8 +863,8 @@ fn same_account(stored: &Stored, config: &GitHubConfig) -> bool {
 }
 
 /// Whether the stored sign-in matches `config`: same account, same `sign_in`
-/// method, same `client_id` for OAuth, every scope in `extra_scopes`, and
-/// still usable.
+/// method, same `client_id` and expiring-token requirement for OAuth, every
+/// scope in `extra_scopes`, and still usable.
 pub fn session_matches(integration: &str, config: &GitHubConfig) -> anyhow::Result<bool> {
     let Some(stored) = store::get::<Stored>(&token_key(integration))? else {
         return Ok(false);
@@ -852,8 +873,14 @@ pub fn session_matches(integration: &str, config: &GitHubConfig) -> anyhow::Resu
     {
         return Ok(false);
     }
-    if config.sign_in == GitHubSignIn::Oauth && stored.client_id.as_deref() != client_id(config) {
-        return Ok(false);
+    if config.sign_in == GitHubSignIn::Oauth {
+        if stored.client_id.as_deref() != client_id(config) {
+            return Ok(false);
+        }
+        if config.expiring_tokens && (stored.expires_at.is_none() || stored.refresh_token.is_none())
+        {
+            return Ok(false);
+        }
     }
     // A scope added to `extra_scopes` since the sign-in needs a new one.
     if let Some(granted) = &stored.scopes

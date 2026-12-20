@@ -942,3 +942,422 @@ async fn gh_and_git_answer_as_the_same_account() {
         Ok("client"),
     );
 }
+
+/// Enabling `expiring_tokens = true` keeps credential reads working with an
+/// older non-expiring OAuth sign-in, starts a new `offline_access` login on
+/// the next ordinary `fob login`, preserves the older session on refusal or
+/// missing expiry/refresh metadata, and keeps the new session once stored.
+#[tokio::test(flavor = "multi_thread")]
+async fn expiring_tokens_switches_on_next_ordinary_login() {
+    use wiremock::matchers::body_string_contains;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user/orgs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    let mount_user = |token: &'static str| {
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                format!("Bearer {token}"),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-oauth-scopes", "gist, read:org, repo, workflow")
+                    .set_body_json(json!({ "login": "octocat" })),
+            )
+    };
+    mount_user("gho_plain").mount(&server).await;
+    mount_user("gho_no_expiry").mount(&server).await;
+    mount_user("ghu_expiring").mount(&server).await;
+
+    let fob = Fob::new("github-expiring-ordinary")
+        .with_var("OMNIFOB_GITHUB_API", &server.uri())
+        .with_var("OMNIFOB_GITHUB_WEB", &server.uri());
+    let base_config = "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n";
+    fob.write_config(base_config);
+
+    // 1. Initial sign-in without expiring_tokens stores a non-expiring token.
+    let s1 = Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "dev-1",
+            "user_code": "ONE-1111",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let p1 = Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("device_code=dev-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "gho_plain",
+            "token_type": "bearer",
+            "scope": "gist,read:org,repo,workflow"
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let (_, stderr) = fob.ok(&["login", "gh", "--no-browser"]);
+    assert!(stderr.contains("the token acts as octocat"), "{stderr}");
+    drop((s1, p1));
+
+    // 2. Opt into expiring_tokens: credential reads keep working with the old token.
+    fob.write_config(&format!("{base_config}expiring_tokens = true\n"));
+    let (stdout, _) = fob.ok(&["check", "--integration", "gh", "--json"]);
+    let rows: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(rows["results"][0]["ok"], true, "{rows}");
+    let (stdout, _) = fob.ok(&["creds", "gh/octocat/github"]);
+    let creds: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(creds["env"]["GH_TOKEN"], "gho_plain");
+
+    // 3. Refusal on ordinary login preserves the working non-expiring session.
+    let s2 = Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "dev-denied",
+            "user_code": "TWO-2222",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let p2 = Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("device_code=dev-denied"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "error": "access_denied"
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let stderr = fob.fails(&["login", "gh", "--no-browser"]);
+    assert!(stderr.contains("cancelled on GitHub"), "{stderr}");
+    drop((s2, p2));
+    let (stdout, _) = fob.ok(&["creds", "gh/octocat/github"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["env"]["GH_TOKEN"],
+        "gho_plain"
+    );
+
+    // 4. Reply missing expiry/refresh fails clearly without overwriting the older token.
+    let s3 = Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "dev-no-exp",
+            "user_code": "THR-3333",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let p3 = Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("device_code=dev-no-exp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "gho_no_expiry",
+            "token_type": "bearer",
+            "scope": "gist,read:org,repo,workflow"
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let stderr = fob.fails(&["login", "gh", "--no-browser"]);
+    assert!(
+        stderr.contains("without an expiry or a refresh token"),
+        "{stderr}"
+    );
+    drop((s3, p3));
+    let (stdout, _) = fob.ok(&["creds", "gh/octocat/github"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["env"]["GH_TOKEN"],
+        "gho_plain"
+    );
+
+    // 5. Successful ordinary login requests offline_access, stores the expiring
+    //    renewable session, and a subsequent login keeps it without starting again.
+    let s4 = Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "dev-exp",
+            "user_code": "FOU-4444",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let p4 = Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("device_code=dev-exp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "ghu_expiring",
+            "expires_in": 28800,
+            "refresh_token": "ghr_expiring",
+            "refresh_token_expires_in": 15897600,
+            "token_type": "bearer",
+            "scope": "gist,read:org,repo,workflow"
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let (_, stderr) = fob.ok(&["login", "gh", "--no-browser"]);
+    assert!(stderr.contains("the token acts as octocat"), "{stderr}");
+    drop((s4, p4));
+
+    let starts_before: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/login/device/code")
+        .collect();
+    assert_eq!(starts_before.len(), 4);
+    assert!(!String::from_utf8_lossy(&starts_before[0].body).contains("offline_access"));
+    assert!(String::from_utf8_lossy(&starts_before[3].body).contains("offline_access"));
+
+    let (stdout, _) = fob.ok(&["status", "--json"]);
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    let row = &status["integrations"][0];
+    assert_eq!(row["signed_in"], true, "{row}");
+    assert_eq!(row["account"], "octocat", "{row}");
+    assert_eq!(row["renews"], true, "{row}");
+    assert!(row["expires_at"].is_string(), "{row}");
+
+    let (stdout, _) = fob.ok(&["creds", "gh/octocat/github"]);
+    let creds: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(creds["env"]["GH_TOKEN"], "ghu_expiring");
+    assert!(creds["expires_at"].is_string(), "{creds}");
+
+    // Subsequent ordinary login keeps the new expiring, renewable session.
+    let (_, stderr) = fob.ok(&["login", "gh", "--no-browser"]);
+    assert!(stderr.contains("kept the sign-in of 'gh'"), "{stderr}");
+    let starts_after = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/login/device/code")
+        .count();
+    assert_eq!(starts_after, 4);
+}
+
+/// Enabling `expiring_tokens = true` also declines reuse on `login --start`
+/// and `--wait`, preserves the older session when `--wait` fails or receives
+/// missing metadata, and keeps the new session on the next `--start`.
+#[tokio::test(flavor = "multi_thread")]
+async fn expiring_tokens_switches_on_next_two_step_login() {
+    use wiremock::matchers::body_string_contains;
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user/orgs"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    for token in ["gho_plain", "ghu_no_refresh", "ghu_expiring"] {
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                format!("Bearer {token}"),
+            ))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("x-oauth-scopes", "gist, read:org, repo, workflow")
+                    .set_body_json(json!({ "login": "octocat" })),
+            )
+            .mount(&server)
+            .await;
+    }
+
+    let fob = Fob::new("github-expiring-two-step")
+        .with_var("OMNIFOB_GITHUB_API", &server.uri())
+        .with_var("OMNIFOB_GITHUB_WEB", &server.uri());
+    let base_config = "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n";
+    fob.write_config(base_config);
+
+    // 1. Obtain a non-expiring token via --start / --wait.
+    let s1 = Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "dev-1",
+            "user_code": "ONE-1111",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let p1 = Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("device_code=dev-1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "gho_plain",
+            "token_type": "bearer",
+            "scope": "gist,read:org,repo,workflow"
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let out = fob.run_as_agent(&["login", "gh", "--start", "--no-browser", "--json"]);
+    assert!(out.status.success(), "{}", texts(&out).1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&texts(&out).0).unwrap()["status"],
+        "started"
+    );
+    let out = fob.run_as_agent(&["login", "gh", "--wait"]);
+    assert!(out.status.success(), "{}", texts(&out).1);
+    drop((s1, p1));
+
+    // 2. Turn on expiring_tokens: --start must start a new flow with offline_access.
+    fob.write_config(&format!("{base_config}expiring_tokens = true\n"));
+    let s2 = Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "dev-missing-refresh",
+            "user_code": "TWO-2222",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let p2 = Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("device_code=dev-missing-refresh"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "ghu_no_refresh",
+            "expires_in": 28800,
+            "token_type": "bearer",
+            "scope": "gist,read:org,repo,workflow"
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let out = fob.run_as_agent(&["login", "gh", "--start", "--no-browser", "--json"]);
+    assert!(out.status.success(), "{}", texts(&out).1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&texts(&out).0).unwrap()["status"],
+        "started"
+    );
+    let out = fob.run_as_agent(&["login", "gh", "--wait"]);
+    assert!(!out.status.success());
+    let (_, stderr) = texts(&out);
+    assert!(stderr.contains("without a refresh token"), "{stderr}");
+    drop((s2, p2));
+    // Older working session survives the failed --wait.
+    let (stdout, _) = fob.ok(&["creds", "gh/octocat/github"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["env"]["GH_TOKEN"],
+        "gho_plain"
+    );
+
+    // 3. Refusal on --wait also preserves the older working session.
+    let s3 = Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "dev-refused",
+            "user_code": "THR-3333",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let p3 = Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("device_code=dev-refused"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "error": "access_denied"
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let out = fob.run_as_agent(&["login", "gh", "--start", "--no-browser", "--json"]);
+    assert!(out.status.success(), "{}", texts(&out).1);
+    let out = fob.run_as_agent(&["login", "gh", "--wait"]);
+    assert!(!out.status.success());
+    drop((s3, p3));
+    let (stdout, _) = fob.ok(&["creds", "gh/octocat/github"]);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout).unwrap()["env"]["GH_TOKEN"],
+        "gho_plain"
+    );
+
+    // 4. Successful --start / --wait replaces the token, and the next --start keeps it.
+    let s4 = Mock::given(method("POST"))
+        .and(path("/login/device/code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "device_code": "dev-exp",
+            "user_code": "FOU-4444",
+            "verification_uri": "https://github.com/login/device",
+            "expires_in": 900,
+            "interval": 1
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let p4 = Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .and(body_string_contains("device_code=dev-exp"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "access_token": "ghu_expiring",
+            "expires_in": 28800,
+            "refresh_token": "ghr_expiring",
+            "refresh_token_expires_in": 15897600,
+            "token_type": "bearer",
+            "scope": "gist,read:org,repo,workflow"
+        })))
+        .mount_as_scoped(&server)
+        .await;
+    let out = fob.run_as_agent(&["login", "gh", "--start", "--no-browser", "--json"]);
+    assert!(out.status.success(), "{}", texts(&out).1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&texts(&out).0).unwrap()["status"],
+        "started"
+    );
+    let out = fob.run_as_agent(&["login", "gh", "--wait"]);
+    assert!(out.status.success(), "{}", texts(&out).1);
+    drop((s4, p4));
+
+    let starts: Vec<_> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/login/device/code")
+        .collect();
+    assert_eq!(starts.len(), 4);
+    assert!(!String::from_utf8_lossy(&starts[0].body).contains("offline_access"));
+    assert!(String::from_utf8_lossy(&starts[1].body).contains("offline_access"));
+    assert!(String::from_utf8_lossy(&starts[3].body).contains("offline_access"));
+
+    let (stdout, _) = fob.ok(&["status", "--json"]);
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    let row = &status["integrations"][0];
+    assert_eq!(row["signed_in"], true, "{row}");
+    assert_eq!(row["account"], "octocat", "{row}");
+    assert_eq!(row["renews"], true, "{row}");
+    assert!(row["expires_at"].is_string(), "{row}");
+
+    let (stdout, _) = fob.ok(&["creds", "gh/octocat/github"]);
+    let creds: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(creds["env"]["GH_TOKEN"], "ghu_expiring");
+    assert!(creds["expires_at"].is_string(), "{creds}");
+
+    // Next --start keeps the new session without hitting /login/device/code.
+    let out = fob.run_as_agent(&["login", "gh", "--start", "--no-browser", "--json"]);
+    assert!(out.status.success(), "{}", texts(&out).1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&texts(&out).0).unwrap()["status"],
+        "kept"
+    );
+    let starts_after = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.url.path() == "/login/device/code")
+        .count();
+    assert_eq!(starts_after, 4);
+}
