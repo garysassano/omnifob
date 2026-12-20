@@ -3,13 +3,11 @@
 
 use std::path::Path;
 
-#[cfg(unix)]
 use jiff::{SignedDuration, Timestamp};
 use serde_json::{Value, json};
 use wiremock::matchers::{body_string_contains, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[cfg(unix)]
 use crate::support::sts;
 use crate::support::{
     FOB, Fob, assume_role, error_line, exec_child, mount_device_sign_in, mount_portal,
@@ -701,6 +699,7 @@ async fn aws_delivery_parity_across_foreground_and_endpoint_renewal() {
         .await;
 
     let me = std::env::current_exe().unwrap();
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut cfg = format!(
         r#"[audit]
 enabled = true

@@ -153,7 +153,8 @@ pub struct Source {
     config: Config,
     profile: Profile,
     ttl: Option<SignedDuration>,
-    delivery: providers::AwsDelivery,
+    max_ttl: Option<SignedDuration>,
+    policies: Vec<String>,
     held: tokio::sync::Mutex<Option<Credentials>>,
 }
 
@@ -163,7 +164,8 @@ impl Source {
             config,
             profile,
             ttl: None,
-            delivery: providers::AwsDelivery::default(),
+            max_ttl: None,
+            policies: Vec::new(),
             held: Default::default(),
         }
     }
@@ -175,16 +177,9 @@ impl Source {
     }
 
     /// How AWS credentials are narrowed before they are handed out, as
-    /// [`providers::AwsDelivery`] describes it.
-    pub fn delivery(mut self, delivery: providers::AwsDelivery) -> Self {
-        self.delivery = delivery;
-        self
-    }
-
-    /// How AWS credentials are narrowed before they are handed out, as
     /// [`providers::scope_aws_credentials`] takes it.
     pub fn scope(mut self, max_ttl: Option<SignedDuration>, policies: Vec<String>) -> Self {
-        self.delivery = providers::AwsDelivery::new(max_ttl, policies);
+        (self.max_ttl, self.policies) = (max_ttl, policies);
         self
     }
 
@@ -217,11 +212,23 @@ impl Source {
             creds = providers::credentials(config, profile, false, None).await?;
         }
         // Under `[agent] max_ttl` or scope-down policies, the SDKs' refreshes
-        // stay as short and restricted as the initial credentials.
-        creds = self
-            .delivery
-            .apply(config, profile, creds, "fob exec endpoint")
-            .await?;
+        // stay as short and restricted as the initial credentials;
+        // `scope_aws_credentials` is a no-op when neither applies.
+        let description = if crate::Context::current().mark_agent() {
+            "fob exec endpoint (agent)"
+        } else {
+            "fob exec endpoint"
+        };
+        let policies: Vec<&str> = self.policies.iter().map(String::as_str).collect();
+        creds = providers::scope_aws_credentials(
+            config,
+            profile,
+            creds,
+            self.max_ttl,
+            &policies,
+            description,
+        )
+        .await?;
         let creds = ending(creds);
         if ended(&creds) {
             return Err(
