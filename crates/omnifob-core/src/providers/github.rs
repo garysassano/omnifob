@@ -801,8 +801,8 @@ async fn keep_token(
 }
 
 pub fn logout(integration: &str) -> anyhow::Result<bool> {
-    store::delete(&pending_key(integration))?;
-    store::delete(&token_key(integration))
+    let pending = store::delete(&pending_key(integration))?;
+    Ok(store::delete(&token_key(integration))? || pending)
 }
 
 /// Whether `stored` is still usable (a refreshable sign-in whose refresh

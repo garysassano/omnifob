@@ -1247,7 +1247,7 @@ impl App {
         let mut failed = Vec::new();
         for name in &names {
             if let Err(e) = self.logout(name).await {
-                eprintln!("fob: signing out of '{name}': {e:#}");
+                login_ui::print_sign_out_failed(name, &e);
                 failed.push(name.as_str());
             }
         }
@@ -1257,54 +1257,221 @@ impl App {
         Ok(())
     }
 
+    /// Signs out of `name` and prints the result.
     pub(crate) async fn logout(&mut self, name: &str) -> anyhow::Result<()> {
+        let outcome = self.sign_out(name).await?;
+        outcome.print(name);
+        Ok(())
+    }
+
+    /// Revokes remote sessions/tokens where supported, deletes stored sign-in
+    /// state and cached profile credentials, emits any warnings, and returns
+    /// the structured outcome.
+    pub(crate) async fn sign_out(&mut self, name: &str) -> anyhow::Result<LogoutOutcome> {
         let integration = self.config.integration(name)?.clone();
         let accounts = self.cloudflare_accounts(name);
-        // Signing out also ends the access omnifob handed out.
-        match providers::revoke_all(name, &integration, &accounts).await {
-            Ok(0) => {}
-            Ok(n) => eprintln!("fob: deleted {n} token(s) omnifob had minted"),
-            Err(Error::NeedsLogin { .. }) => tracing::warn!(
-                run = format!("fob login {name}"),
-                "the sign-in of '{name}' has ended, so tokens it minted were not deleted; they stay valid until they expire, or until `fob login {name}` and `fob revoke --all`"
-            ),
-            Err(e) => tracing::warn!("could not delete minted tokens: {e:#}"),
-        }
-        if let Integration::AwsSso(config) = &integration {
-            match aws::sso::end_session(name, config).await {
-                Ok(true) => eprintln!("fob: ended the IAM Identity Center session"),
-                Ok(false) => {}
-                Err(e) => tracing::warn!("could not end the IAM Identity Center session: {e:#}"),
+        let mut outcome = login_ui::with_spinner(&format!("Signing out of '{name}'..."), async {
+            let mut outcome = LogoutOutcome::default();
+            // Signing out also ends the access omnifob handed out.
+            match providers::revoke_all(name, &integration, &accounts).await {
+                Ok(n) => outcome.deleted_tokens = n,
+                Err(Error::NeedsLogin { .. }) => outcome.remote_failures.push(RemoteFailure {
+                    run: Some(format!("fob login {name}")),
+                    message: format!(
+                        "the sign-in of '{name}' has ended, so tokens it minted were not deleted; \
+                         they stay valid until they expire, or until `fob login {name}` and \
+                         `fob revoke --all`"
+                    ),
+                }),
+                Err(e) => outcome.remote_failures.push(RemoteFailure {
+                    run: None,
+                    message: format!("could not delete minted tokens: {e:#}"),
+                }),
             }
-        }
-        if let Integration::Gcp(_) = &integration {
-            match gcp::end_session(name).await {
-                Ok(true) => eprintln!("fob: revoked the Google sign-in"),
-                Ok(false) => {}
-                Err(e) => tracing::warn!("could not revoke the Google sign-in: {e:#}"),
-            }
-        }
-        if let Integration::Cloudflare(config) = &integration {
-            match cloudflare::end_session(name, config).await {
-                Ok(true) if config.uses_oauth() => eprintln!("fob: revoked the browser sign-in"),
-                Ok(true) => eprintln!("fob: deleted the session's bootstrap token"),
-                Ok(false) | Err(Error::NeedsLogin { .. }) => {}
-                Err(e) if config.uses_oauth() => {
-                    tracing::warn!("could not revoke the browser sign-in: {e:#}")
+            if let Integration::AwsSso(config) = &integration {
+                match aws::sso::end_session(name, config).await {
+                    Ok(true) => outcome.remote_revoked = Some(RemoteRevoked::AwsSso),
+                    Ok(false) => {}
+                    Err(e) => outcome.remote_failures.push(RemoteFailure {
+                        run: None,
+                        message: format!("could not end the IAM Identity Center session: {e:#}"),
+                    }),
                 }
-                Err(e) => tracing::warn!("could not delete the session's bootstrap token: {e:#}"),
+            }
+            if let Integration::Gcp(_) = &integration {
+                match gcp::end_session(name).await {
+                    Ok(true) => outcome.remote_revoked = Some(RemoteRevoked::Gcp),
+                    Ok(false) => {}
+                    Err(e) => outcome.remote_failures.push(RemoteFailure {
+                        run: None,
+                        message: format!("could not revoke the Google sign-in: {e:#}"),
+                    }),
+                }
+            }
+            if let Integration::Cloudflare(config) = &integration {
+                match cloudflare::end_session(name, config).await {
+                    Ok(true) if config.uses_oauth() => {
+                        outcome.remote_revoked = Some(RemoteRevoked::CloudflareOauth);
+                    }
+                    Ok(true) => outcome.remote_revoked = Some(RemoteRevoked::CloudflareBootstrap),
+                    Ok(false) | Err(Error::NeedsLogin { .. }) => {}
+                    Err(e) if config.uses_oauth() => {
+                        outcome.remote_failures.push(RemoteFailure {
+                            run: None,
+                            message: format!("could not revoke the browser sign-in: {e:#}"),
+                        });
+                    }
+                    Err(e) => outcome.remote_failures.push(RemoteFailure {
+                        run: None,
+                        message: format!("could not delete the session's bootstrap token: {e:#}"),
+                    }),
+                }
+            }
+            outcome
+        })
+        .await;
+
+        outcome.cleared_ended_note = providers::ended::get(name).is_some();
+        outcome.had_sign_in = providers::logout(name, &integration).await?;
+        if let Some(synced) = self.stored.integrations.get(name) {
+            outcome.forgotten = providers::forget_credentials(&synced.profiles);
+        }
+        outcome.emit_warnings(name);
+        Ok(outcome)
+    }
+}
+
+/// A provider-side session or token revocation performed during sign-out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RemoteRevoked {
+    AwsSso,
+    Gcp,
+    CloudflareOauth,
+    CloudflareBootstrap,
+}
+
+impl RemoteRevoked {
+    fn summary(self) -> &'static str {
+        match self {
+            Self::AwsSso => "ended IAM Identity Center session",
+            Self::Gcp => "revoked Google sign-in",
+            Self::CloudflareOauth => "revoked browser sign-in",
+            Self::CloudflareBootstrap => "deleted session bootstrap token",
+        }
+    }
+
+    fn plain_line(self) -> &'static str {
+        match self {
+            Self::AwsSso => "ended the IAM Identity Center session",
+            Self::Gcp => "revoked the Google sign-in",
+            Self::CloudflareOauth => "revoked the browser sign-in",
+            Self::CloudflareBootstrap => "deleted the session's bootstrap token",
+        }
+    }
+}
+
+/// A remote revocation or token-deletion warning collected during sign-out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RemoteFailure {
+    pub(crate) message: String,
+    pub(crate) run: Option<String>,
+}
+
+/// Structured outcome of signing out of one integration.
+#[derive(Debug, Default)]
+pub(crate) struct LogoutOutcome {
+    pub(crate) had_sign_in: bool,
+    pub(crate) cleared_ended_note: bool,
+    pub(crate) forgotten: providers::Forgotten,
+    pub(crate) deleted_tokens: usize,
+    pub(crate) remote_revoked: Option<RemoteRevoked>,
+    pub(crate) remote_failures: Vec<RemoteFailure>,
+}
+
+impl LogoutOutcome {
+    /// Whether sign-out removed any local or remote state.
+    pub(crate) fn acted(&self) -> bool {
+        self.had_sign_in
+            || self.cleared_ended_note
+            || self.forgotten.deleted > 0
+            || self.deleted_tokens > 0
+            || self.remote_revoked.is_some()
+    }
+
+    /// Concise detail for the interactive `— …` suffix.
+    fn detail(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(revoked) = self.remote_revoked {
+            parts.push(revoked.summary().to_string());
+        }
+        if self.deleted_tokens > 0 {
+            let noun = if self.deleted_tokens == 1 {
+                "token"
+            } else {
+                "tokens"
+            };
+            parts.push(format!("deleted {} minted {noun}", self.deleted_tokens));
+        }
+        if !self.had_sign_in && self.forgotten.deleted > 0 {
+            parts.push("cleared cached credentials".to_string());
+        } else if !self.had_sign_in && self.cleared_ended_note && parts.is_empty() {
+            parts.push("cleared expired session state".to_string());
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
+    /// Extra `fob:` lines emitted in plain (non-interactive) mode.
+    fn plain_lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.deleted_tokens > 0 {
+            lines.push(format!(
+                "deleted {} token(s) omnifob had minted",
+                self.deleted_tokens
+            ));
+        }
+        if let Some(revoked) = self.remote_revoked {
+            lines.push(revoked.plain_line().to_string());
+        }
+        lines
+    }
+
+    /// Extra parenthetical detail in plain mode when no sign-in existed but
+    /// local cached credentials or ended-session state were cleared.
+    fn plain_detail(&self) -> Option<&'static str> {
+        if !self.had_sign_in && self.forgotten.deleted > 0 {
+            Some("cleared cached credentials")
+        } else if !self.had_sign_in && self.cleared_ended_note {
+            Some("cleared expired session state")
+        } else {
+            None
+        }
+    }
+
+    fn emit_warnings(&self, name: &str) {
+        for failure in &self.remote_failures {
+            match &failure.run {
+                Some(run) => tracing::warn!(run = run.as_str(), "{}", failure.message),
+                None => tracing::warn!("{}", failure.message),
             }
         }
-        let existed = providers::logout(name, &integration).await?;
-        if let Some(synced) = self.stored.integrations.get(name) {
-            providers::forget_credentials(&synced.profiles);
+        if self.forgotten.failed > 0 {
+            tracing::warn!(
+                "could not delete {} cached credential entry(s) for '{name}'",
+                self.forgotten.failed
+            );
         }
-        if existed {
-            eprintln!("fob: signed out of '{name}'");
-        } else {
-            eprintln!("fob: '{name}' was not signed in");
-        }
-        Ok(())
+    }
+
+    pub(crate) fn print(&self, name: &str) {
+        let detail = self.detail();
+        let plain_lines = self.plain_lines();
+        login_ui::print_signed_out(
+            name,
+            self.acted(),
+            detail.as_deref(),
+            &plain_lines,
+            self.plain_detail(),
+        );
     }
 }
 
@@ -1517,5 +1684,70 @@ mod tests {
         ] {
             assert!(!is_oauth_client_id(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn logout_outcome_reports_acted_and_details_accurately() {
+        let idle = LogoutOutcome::default();
+        assert!(!idle.acted());
+        assert_eq!(idle.detail(), None);
+        assert_eq!(idle.plain_detail(), None);
+        assert!(idle.plain_lines().is_empty());
+
+        let sso = LogoutOutcome {
+            had_sign_in: true,
+            remote_revoked: Some(RemoteRevoked::AwsSso),
+            ..Default::default()
+        };
+        assert!(sso.acted());
+        assert_eq!(
+            sso.detail().as_deref(),
+            Some("ended IAM Identity Center session")
+        );
+        assert_eq!(sso.plain_lines(), ["ended the IAM Identity Center session"]);
+        assert_eq!(sso.plain_detail(), None);
+
+        let cf = LogoutOutcome {
+            had_sign_in: true,
+            remote_revoked: Some(RemoteRevoked::CloudflareOauth),
+            deleted_tokens: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            cf.detail().as_deref(),
+            Some("revoked browser sign-in, deleted 2 minted tokens")
+        );
+
+        let cached_only = LogoutOutcome {
+            forgotten: providers::Forgotten {
+                deleted: 1,
+                absent: 0,
+                failed: 0,
+            },
+            ..Default::default()
+        };
+        assert!(cached_only.acted());
+        assert_eq!(
+            cached_only.detail().as_deref(),
+            Some("cleared cached credentials")
+        );
+        assert_eq!(
+            cached_only.plain_detail(),
+            Some("cleared cached credentials")
+        );
+
+        let ended_only = LogoutOutcome {
+            cleared_ended_note: true,
+            ..Default::default()
+        };
+        assert!(ended_only.acted());
+        assert_eq!(
+            ended_only.detail().as_deref(),
+            Some("cleared expired session state")
+        );
+        assert_eq!(
+            ended_only.plain_detail(),
+            Some("cleared expired session state")
+        );
     }
 }

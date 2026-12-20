@@ -4,8 +4,11 @@
 use std::path::Path;
 
 use serde_json::{Value, json};
-use wiremock::MockServer;
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
+#[cfg(unix)]
+use crate::support::Terminal;
 use crate::support::{
     Fob, START_URL, lines, mount_device_sign_in, mount_portal, portal_config, synced_portal, texts,
 };
@@ -227,4 +230,133 @@ async fn an_integration_not_signed_in_is_mentioned_only_when_it_matters() {
     assert!(stderr.contains(note), "{stderr}");
     let stderr = fob.fails(&["creds", "other/x/Admin"]);
     assert!(stderr.contains(note), "{stderr}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logout_reports_cached_credentials_ended_state_and_warnings() {
+    let (fob, server) = synced_portal("logout-outcomes").await;
+    let logout_ok = Mock::given(method("POST"))
+        .and(path("/logout"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount_as_scoped(&server)
+        .await;
+
+    // 1. Signed-in logout revokes the remote session and reports signed out.
+    let (_, stderr) = fob.ok(&["logout", "acme"]);
+    assert!(
+        stderr.contains("fob: ended the IAM Identity Center session")
+            && stderr.contains("fob: signed out of 'acme'"),
+        "{stderr}"
+    );
+    assert!(!fob.secret("aws-sso/acme/token").exists());
+
+    // 2. Repeating logout reports already signed out rather than an error.
+    let (_, stderr) = fob.ok(&["logout", "acme"]);
+    assert!(
+        stderr.contains("fob: already signed out of 'acme'"),
+        "{stderr}"
+    );
+
+    // 3. Cached profile credentials without a stored sign-in still report what was cleared.
+    fob.sign_in("acme");
+    fob.ok(&["creds", "acme/dev/Admin", "--format", "credential-process"]);
+    let cached = fob.secret("credentials/acme/dev/Admin");
+    assert!(cached.exists());
+    std::fs::remove_file(fob.secret("aws-sso/acme/token")).unwrap();
+    let (_, stderr) = fob.ok(&["logout", "acme"]);
+    assert!(
+        stderr.contains("fob: signed out of 'acme' (cleared cached credentials)"),
+        "{stderr}"
+    );
+    assert!(!cached.exists());
+
+    // 4. Clearing a stale ended-session note without a sign-in reports what was cleared.
+    let ended_dir = fob.root.join("state/omnifob/ended");
+    std::fs::create_dir_all(&ended_dir).unwrap();
+    let ended_file = ended_dir.join("acme.json");
+    std::fs::write(
+        &ended_file,
+        r#"{"detected_at":"2026-12-20T00:00:00Z","reason":"session expired"}"#,
+    )
+    .unwrap();
+    let (_, stderr) = fob.ok(&["logout", "acme"]);
+    assert!(
+        stderr.contains("fob: signed out of 'acme' (cleared expired session state)"),
+        "{stderr}"
+    );
+    assert!(!ended_file.exists());
+
+    // 5. Remote revocation failure warns explicitly while still clearing local state.
+    drop(logout_ok);
+    Mock::given(method("POST"))
+        .and(path("/logout"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&server)
+        .await;
+    fob.sign_in("acme");
+    let (_, stderr) = fob.ok(&["logout", "acme"]);
+    assert!(
+        stderr.contains("could not end the IAM Identity Center session")
+            && stderr.contains("fob: signed out of 'acme'"),
+        "{stderr}"
+    );
+    assert!(!fob.secret("aws-sso/acme/token").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn logout_uses_login_ui_styling_in_a_terminal() {
+    let (fob, server) = synced_portal("logout-tty").await;
+    Mock::given(method("POST"))
+        .and(path("/logout"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+
+    // Signed-in interactive logout prints `✓ Signed out of acme — ended IAM Identity Center session`.
+    let mut t = Terminal::run(fob.command(&["logout", "acme"]), 100);
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    t.wait_for("Signed out of", 1);
+    let shown = t.text();
+    assert!(
+        shown.contains("✓")
+            && shown.contains("acme")
+            && shown.contains("ended IAM Identity Center session"),
+        "{shown}"
+    );
+
+    // Already signed out prints muted `· Already signed out of acme`.
+    let mut t = Terminal::run(fob.command(&["logout", "acme"]), 100);
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    t.wait_for("Already signed out of acme", 1);
+    assert!(
+        t.text().contains("· Already signed out of acme"),
+        "{}",
+        t.text()
+    );
+
+    // Cached credentials only prints `✓ Signed out of acme — cleared cached credentials`.
+    fob.sign_in("acme");
+    fob.ok(&["creds", "acme/dev/Admin", "--format", "credential-process"]);
+    std::fs::remove_file(fob.secret("aws-sso/acme/token")).unwrap();
+    let mut t = Terminal::run(fob.command(&["logout", "acme"]), 100);
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    t.wait_for("cleared cached credentials", 1);
+    assert!(t.text().contains("Signed out of"), "{}", t.text());
+
+    // `fob logout --all` uses consistent interactive formatting across integrations.
+    let mut config = portal_config("acme");
+    config.push_str(&portal_config("other").replace("acme.awsapps.com", "other.awsapps.com"));
+    fob.write_config(&config);
+    fob.sign_in("acme");
+    let mut t = Terminal::run(fob.command(&["logout", "--all"]), 100);
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    t.wait_for("Already signed out of other", 1);
+    let shown = t.text();
+    assert!(
+        shown.contains("✓")
+            && shown.contains("Signed out of")
+            && shown.contains("· Already signed out of other"),
+        "{shown}"
+    );
 }
