@@ -555,34 +555,8 @@ impl App {
             }
         }
         self.warn_of_reachable_exclusions();
-        let mut profiles: Vec<&Profile> = match query {
-            Some(q) => self.cache.find(q),
-            None => self.cache.all().collect(),
-        };
-        // Each integration's sign-in, read once.
-        let mut sign_ins: HashMap<&str, SignInState> = HashMap::new();
-        for profile in &profiles {
-            sign_ins
-                .entry(profile.integration.as_str())
-                .or_insert_with(|| sign_in_state(&self.config, &profile.integration));
-        }
-        if let Some(account) = account {
-            let account = self.account_of(account)?;
-            profiles.retain(|p| p.target.account_id() == Some(account.as_str()));
-            // Least access first, so the next role up follows the one
-            // denied. A profile without a label may be anything, so it
-            // comes last rather than first.
-            let rank = |p: &&Profile| match labels::of(&self.config, p).access {
-                Some((a, _)) => (false, Some(a)),
-                None => (true, None),
-            };
-            profiles.sort_by_key(|p| rank(p));
-        } else {
-            // Integrations that can be used now come first, so a long list
-            // of signed-out ones does not bury them; the sort is stable, so
-            // each keeps its alphabetical order.
-            profiles.sort_by_key(|p| sign_ins[p.integration.as_str()].order());
-        }
+        let plain_ids = !json && !std::io::stdout().is_terminal() && !agent::active();
+        let (profiles, sign_ins) = self.list_profiles(query, account, !plain_ids)?;
         let via = |p: &Profile| self.via_profile(p);
         // An agent sees every profile, so it can tell the user which one to
         // open to it, but the ones `[agent] profiles` keeps from it are
@@ -618,7 +592,7 @@ impl App {
         }
         // Plain ids for scripts (`fob list | fzf`); labels and notes for
         // people at a terminal and for agents.
-        if !std::io::stdout().is_terminal() && !agent::active() {
+        if plain_ids {
             for profile in profiles {
                 println!("{}", profile.id);
             }
@@ -696,6 +670,51 @@ impl App {
             );
         }
         Ok(())
+    }
+
+    /// Filters and orders profiles for `fob list`, reading sign-in state only
+    /// for retained integrations (and only when needed for ordering or output).
+    fn list_profiles(
+        &self,
+        query: Option<&str>,
+        account: Option<&str>,
+        need_sign_in: bool,
+    ) -> anyhow::Result<(Vec<&Profile>, HashMap<&str, SignInState>)> {
+        let mut profiles: Vec<&Profile> = match query {
+            Some(q) => self.cache.find(q),
+            None => self.cache.all().collect(),
+        };
+        let mut sign_ins: HashMap<&str, SignInState> = HashMap::new();
+        if let Some(account) = account {
+            let account = self.account_of(account)?;
+            profiles.retain(|p| p.target.account_id() == Some(account.as_str()));
+            // Least access first, so the next role up follows the one
+            // denied. A profile without a label may be anything, so it
+            // comes last rather than first.
+            let rank = |p: &&Profile| match labels::of(&self.config, p).access {
+                Some((a, _)) => (false, Some(a)),
+                None => (true, None),
+            };
+            profiles.sort_by_key(|p| rank(p));
+            if need_sign_in {
+                for profile in &profiles {
+                    sign_ins
+                        .entry(profile.integration.as_str())
+                        .or_insert_with(|| sign_in_state(&self.config, &profile.integration));
+                }
+            }
+        } else {
+            for profile in &profiles {
+                sign_ins
+                    .entry(profile.integration.as_str())
+                    .or_insert_with(|| sign_in_state(&self.config, &profile.integration));
+            }
+            // Integrations that can be used now come first, so a long list
+            // of signed-out ones does not bury them; the sort is stable, so
+            // each keeps its alphabetical order.
+            profiles.sort_by_key(|p| sign_ins[p.integration.as_str()].order());
+        }
+        Ok((profiles, sign_ins))
     }
 
     /// The account `account` names for `fob list --account`: itself when a
@@ -1084,7 +1103,7 @@ impl Pick<'_> {
 
 /// Whether an integration's sign-in can give credentials, as `fob list`
 /// reports it for each profile.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SignInState {
     SignedIn,
     /// The token expired and renews only while a session fob cannot see
@@ -1352,5 +1371,289 @@ mod tests {
         let login = || Error::needs_login("a", "ended").into();
         let report = failures(vec![("a", login()), ("b", ui::Cancelled.into())]);
         assert!(report.result().unwrap_err().is::<ui::Cancelled>());
+    }
+
+    /// Filtering by `--account` reads zero sign-in entries for filtered-out
+    /// integrations and at most one per retained integration, while keeping
+    /// the full active view for account resolution, chained sources and
+    /// least-access-first ordering.
+    #[test]
+    fn list_account_filters_before_reading_sign_in_state() {
+        use std::any::Any;
+        use std::sync::{Arc, Mutex};
+
+        use keyring_core::api::{CredentialApi, CredentialStoreApi};
+        use keyring_core::{Credential, CredentialStore, Entry, Result as KeyringResult};
+
+        #[derive(Debug)]
+        struct CountingStore {
+            inner: Arc<keyring_core::mock::Store>,
+            reads: Arc<Mutex<BTreeMap<String, usize>>>,
+        }
+
+        #[derive(Debug)]
+        struct CountingCred {
+            inner: Entry,
+            user: String,
+            reads: Arc<Mutex<BTreeMap<String, usize>>>,
+        }
+
+        impl CredentialApi for CountingCred {
+            fn set_secret(&self, secret: &[u8]) -> KeyringResult<()> {
+                self.inner.set_secret(secret)
+            }
+
+            fn get_secret(&self) -> KeyringResult<Vec<u8>> {
+                *self
+                    .reads
+                    .lock()
+                    .unwrap()
+                    .entry(self.user.clone())
+                    .or_default() += 1;
+                self.inner.get_secret()
+            }
+
+            fn delete_credential(&self) -> KeyringResult<()> {
+                self.inner.delete_credential()
+            }
+
+            fn get_credential(&self) -> KeyringResult<Option<Arc<Credential>>> {
+                Ok(None)
+            }
+
+            fn get_specifiers(&self) -> Option<(String, String)> {
+                self.inner.get_specifiers()
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        impl CredentialStoreApi for CountingStore {
+            fn vendor(&self) -> String {
+                "counting mock".to_string()
+            }
+
+            fn id(&self) -> String {
+                self.inner.id()
+            }
+
+            fn build(
+                &self,
+                service: &str,
+                user: &str,
+                modifiers: Option<&HashMap<&str, &str>>,
+            ) -> KeyringResult<Entry> {
+                let inner = self.inner.build(service, user, modifiers)?;
+                Ok(Entry::new_with_credential(Arc::new(CountingCred {
+                    inner,
+                    user: user.to_string(),
+                    reads: self.reads.clone(),
+                })))
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            fn persistence(&self) -> keyring_core::api::CredentialPersistence {
+                self.inner.persistence()
+            }
+        }
+
+        let inner = keyring_core::mock::Store::new().unwrap();
+        let reads = Arc::new(Mutex::new(BTreeMap::new()));
+        let store: Arc<CredentialStore> = Arc::new(CountingStore {
+            inner,
+            reads: reads.clone(),
+        });
+        let cx = omnifob_core::Context::builder()
+            .keychain(omnifob_core::store::Keychain::Custom {
+                name: "counting".into(),
+                store,
+            })
+            .build();
+        let _guard = cx.enter();
+
+        // Store a valid SSO sign-in for `acme` so we can also check sorting
+        // without `--account`.
+        omnifob_core::store::set(
+            "aws-sso/acme/token",
+            &serde_json::json!({
+                "access_token": "tok",
+                "expires_at": "2100-01-01T00:00:00Z",
+                "refresh_token": null,
+                "client_id": "client-1",
+                "client_secret": "client-secret-1",
+                "client_expires_at": "2100-01-01T00:00:00Z",
+                "start_url": "https://acme.awsapps.com/start",
+                "region": "eu-west-1",
+            }),
+        )
+        .unwrap();
+
+        let mut cfg = String::from(
+            r#"[integrations.acme]
+type = "aws-sso"
+start_url = "https://acme.awsapps.com/start"
+sso_region = "eu-west-1"
+
+[integrations.acme.chained.deploy]
+via_account_id = "999999999999"
+via_role = "Jump"
+role_name = "Deploy"
+accounts = ["111111111111"]
+"#,
+        );
+        for i in 1..=20 {
+            cfg.push_str(&format!(
+                "\n[integrations.tok{i:02}]\ntype = \"token\"\npreset = \"hetzner\"\n"
+            ));
+        }
+        let config = omnifob_core::Config::parse(&cfg).unwrap();
+
+        let mut cache = ProfileCache::default();
+        cache.integrations.insert(
+            "acme".into(),
+            SyncedProfiles::now(vec![
+                Profile::new(
+                    "acme",
+                    "prod",
+                    "AdministratorAccess",
+                    Target::Aws {
+                        account_id: "111111111111".into(),
+                        account_name: "prod".into(),
+                        role_name: "AdministratorAccess".into(),
+                    },
+                ),
+                Profile::new(
+                    "acme",
+                    "prod",
+                    "ReadOnlyAccess",
+                    Target::Aws {
+                        account_id: "111111111111".into(),
+                        account_name: "prod".into(),
+                        role_name: "ReadOnlyAccess".into(),
+                    },
+                ),
+                Profile::new(
+                    "acme",
+                    "prod",
+                    "deploy",
+                    Target::AwsChained {
+                        label: "deploy".into(),
+                        account_id: "111111111111".into(),
+                    },
+                ),
+                Profile::new(
+                    "acme",
+                    "hub",
+                    "Jump",
+                    Target::Aws {
+                        account_id: "999999999999".into(),
+                        account_name: "hub".into(),
+                        role_name: "Jump".into(),
+                    },
+                ),
+            ]),
+        );
+        for i in 1..=20 {
+            let name = format!("tok{i:02}");
+            cache.integrations.insert(
+                name.clone(),
+                SyncedProfiles::now(vec![Profile::new(
+                    &name,
+                    "default",
+                    "token",
+                    Target::Token {},
+                )]),
+            );
+        }
+
+        let app = App {
+            config,
+            stored: cache.clone(),
+            cache,
+            command: "list",
+        };
+
+        let clear_reads = || reads.lock().unwrap().clear();
+        let snapshot_reads = || reads.lock().unwrap().clone();
+
+        // 1. `list --account 111111111111` (JSON/terminal): zero lookups for
+        //    all 20 filtered token integrations, at most 1 lookup for `acme`,
+        //    least-access-first order, and chained `via` still resolves from
+        //    the unfiltered account 999999999999.
+        clear_reads();
+        let (profiles, sign_ins) = app.list_profiles(None, Some("111111111111"), true).unwrap();
+        let ids: Vec<&str> = profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "acme/prod/ReadOnlyAccess",
+                "acme/prod/deploy",
+                "acme/prod/AdministratorAccess",
+            ]
+        );
+        assert_eq!(sign_ins.get("acme"), Some(&SignInState::SignedIn));
+        assert_eq!(sign_ins.len(), 1);
+        assert_eq!(
+            app.via_profile(profiles[1]).as_deref(),
+            Some("acme/hub/Jump")
+        );
+        let counts = snapshot_reads();
+        assert_eq!(counts.get("aws-sso/acme/token"), Some(&1), "{counts:?}");
+        assert!(
+            counts.keys().all(|k| !k.starts_with("token/tok")),
+            "filtered token integrations must not be read: {counts:?}"
+        );
+
+        // 2. Account resolved by profile query + fuzzy query keeps zero reads
+        //    for filtered integrations.
+        clear_reads();
+        let (profiles, _) = app
+            .list_profiles(
+                Some("ReadOnly"),
+                Some("acme/prod/AdministratorAccess"),
+                true,
+            )
+            .unwrap();
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].id, "acme/prod/ReadOnlyAccess");
+        let counts = snapshot_reads();
+        assert_eq!(counts.get("aws-sso/acme/token"), Some(&1), "{counts:?}");
+        assert_eq!(counts.len(), 1, "{counts:?}");
+
+        // 3. Plain piped output (`need_sign_in = false`) with `--account` makes
+        //    zero sign-in reads.
+        clear_reads();
+        let (profiles, sign_ins) = app
+            .list_profiles(None, Some("111111111111"), false)
+            .unwrap();
+        assert_eq!(profiles.len(), 3);
+        assert!(sign_ins.is_empty());
+        assert!(snapshot_reads().is_empty());
+
+        // 4. Unknown account fails with zero sign-in reads.
+        clear_reads();
+        assert!(app.list_profiles(None, Some("000000000000"), true).is_err());
+        assert!(snapshot_reads().is_empty());
+
+        // 5. Unfiltered `list` reads each integration once and puts signed-in
+        //    integrations first.
+        clear_reads();
+        let (profiles, _) = app.list_profiles(None, None, true).unwrap();
+        assert_eq!(profiles.len(), 24);
+        assert!(profiles[..4].iter().all(|p| p.integration == "acme"));
+        let counts = snapshot_reads();
+        assert_eq!(counts.get("aws-sso/acme/token"), Some(&1));
+        for i in 1..=20 {
+            assert_eq!(
+                counts.get(&format!("token/tok{i:02}/secrets")),
+                Some(&1),
+                "tok{i:02}: {counts:?}"
+            );
+        }
     }
 }
