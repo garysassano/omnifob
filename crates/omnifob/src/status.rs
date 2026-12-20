@@ -19,22 +19,44 @@ pub(crate) enum Output {
 }
 
 impl App {
-    /// Checks every integration's sign-in (or those named), the profiles
-    /// `ids` names in full, or the one profile `pick` names.
+    /// Checks every integration's sign-in (or those named), several profiles
+    /// named in full, or the one profile named by `profile_words` / `by`.
     pub(crate) async fn check(
         &mut self,
-        pick: crate::sync::Pick<'_>,
-        ids: &[String],
+        profile_words: &[String],
+        by: &crate::cli::ByAccount,
         integrations: &[String],
         output: Output,
     ) -> anyhow::Result<ExitCode> {
+        let words = crate::query(profile_words);
+        let pick = by.pick(&words);
         // (what, is it a profile, the result)
         let mut results: Vec<(String, bool, Result<String, Failure>)> = Vec::new();
-        if !ids.is_empty() {
-            let mut profiles = Vec::new();
-            for id in ids {
-                profiles.push(self.select(Some(id.as_str())).await?);
-            }
+        if pick.names_profile() {
+            // Fast path: when every positional word is already an exact active
+            // profile id, skip discovery so an unrelated missing integration
+            // makes zero requests. Otherwise obtain one active view before
+            // classifying whether multiple words are full ids or one search.
+            let all_exact = |cache: &omnifob_core::profile::ProfileCache| {
+                !profile_words.is_empty()
+                    && !pick.by_account()
+                    && profile_words
+                        .iter()
+                        .all(|w| cache.all().any(|p| p.id == *w))
+            };
+            let skipped = if all_exact(&self.cache) {
+                crate::sync::Skipped::default()
+            } else {
+                self.ensure_synced().await?
+            };
+            let profiles = if profile_words.len() > 1 && all_exact(&self.cache) {
+                profile_words
+                    .iter()
+                    .map(|id| self.select_prepared(Some(id.as_str()), &skipped))
+                    .collect::<anyhow::Result<Vec<_>>>()?
+            } else {
+                vec![self.select_prepared(pick, &skipped)?]
+            };
             // All at once, reported in the order given.
             let outcomes = futures_util::future::join_all(
                 profiles
@@ -45,12 +67,6 @@ impl App {
             for (profile, result) in profiles.iter().zip(outcomes) {
                 results.push((profile.id.clone(), true, result.map_err(Failure::from)));
             }
-        } else if pick.names_profile() {
-            let profile = self.select(pick).await?;
-            let result = providers::check_profile(&self.config, &profile)
-                .await
-                .map_err(Failure::from);
-            results.push((profile.id, true, result));
         } else {
             if self.config.integrations.is_empty() {
                 bail!(

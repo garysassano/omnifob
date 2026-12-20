@@ -400,3 +400,192 @@ async fn warnings_format_as_fob_warning_and_appear_in_json_output() {
         "{body}"
     );
 }
+
+fn synthetic_command_integration(name: &str, var: &str) -> String {
+    #[cfg(unix)]
+    let cmd = format!(r#"["printf", "%s", '{{"env":{{"{var}":"synthetic"}}}}']"#);
+    #[cfg(windows)]
+    let cmd = format!(r#"["cmd", "/c", "echo {{\"env\":{{\"{var}\":\"synthetic\"}}}}"]"#);
+    format!("[integrations.{name}]\ntype = \"command\"\nname = \"helper\"\ncommand = {cmd}\n")
+}
+
+/// `fob check` obtains one active discovery view before classifying multiple
+/// arguments, skips discovery on the fast path when every ID is already an
+/// exact active match, keeps integration-only checks free of profile
+/// discovery, enforces agent authorization on every checked profile, and
+/// recovers on the next invocation once a failing integration comes back.
+#[tokio::test(flavor = "multi_thread")]
+async fn check_resolves_all_arguments_against_one_discovery() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    let fob = Fob::new("check-single-discovery").with_server(&server);
+
+    // 1. Cold empty state: two command integrations checked together pass on
+    //    the first run and match the warm second run (human and agent modes).
+    let two_cmds = format!(
+        "{}\n{}",
+        synthetic_command_integration("c1", "SYNTH_ONE"),
+        synthetic_command_integration("c2", "SYNTH_TWO"),
+    );
+    fob.write_config(&two_cmds);
+
+    for (run_idx, run) in [Fob::run, Fob::run, Fob::run_as_agent]
+        .into_iter()
+        .enumerate()
+    {
+        let output = run(
+            &fob,
+            &["check", "c1/default/helper", "c2/default/helper", "--json"],
+        );
+        let (stdout, stderr) = texts(&output);
+        assert!(output.status.success(), "run {run_idx}: {stderr}");
+        let body: Value = serde_json::from_str(&stdout).unwrap();
+        let results = body["results"].as_array().unwrap();
+        assert_eq!(results.len(), 2, "run {run_idx}: {body}");
+        assert_eq!(results[0]["profile"], "c1/default/helper");
+        assert_eq!(results[0]["ok"], true);
+        assert_eq!(results[1]["profile"], "c2/default/helper");
+        assert_eq!(results[1]["ok"], true);
+    }
+
+    // Duplicates and requested output order are preserved.
+    let output = fob.run(&[
+        "check",
+        "c2/default/helper",
+        "c1/default/helper",
+        "c2/default/helper",
+        "--json",
+    ]);
+    assert!(output.status.success(), "{}", texts(&output).1);
+    let body: Value = serde_json::from_str(&texts(&output).0).unwrap();
+    let ids: Vec<&str> = body["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["profile"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "c2/default/helper",
+            "c1/default/helper",
+            "c2/default/helper"
+        ]
+    );
+
+    // 2. Warm profiles (c1..c8) plus an unrelated signed-in SSO integration
+    //    failing discovery with HTTP 400.
+    let mut eight_cmds = String::new();
+    for i in 1..=8 {
+        eight_cmds.push_str(&synthetic_command_integration(
+            &format!("c{i}"),
+            &format!("SYNTH_{i}"),
+        ));
+        eight_cmds.push('\n');
+    }
+    fob.write_config(&eight_cmds);
+    fob.ok(&["sync"]);
+
+    let with_broken = format!("{eight_cmds}\n{}", portal_config("broken"));
+    fob.write_config(&with_broken);
+    fob.sign_in("broken");
+
+    let failing_discovery = Mock::given(method("GET"))
+        .and(path("/assignment/accounts"))
+        .respond_with(ResponseTemplate::new(400).set_body_string("bad request"))
+        .mount_as_scoped(&server)
+        .await;
+
+    let discovery_requests = || async {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/assignment/accounts")
+            .count()
+    };
+
+    // Fast path: 1, 2, and 8 warm exact IDs make zero discovery requests to
+    // the unrelated failing integration, in both human and agent modes.
+    for count in [1usize, 2, 8] {
+        let mut args = vec!["check".to_string()];
+        for i in 1..=count {
+            args.push(format!("c{i}/default/helper"));
+        }
+        args.push("--json".to_string());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        for run in [Fob::run, Fob::run_as_agent] {
+            let output = run(&fob, &arg_refs);
+            let (stdout, stderr) = texts(&output);
+            assert!(output.status.success(), "count {count}: {stderr}");
+            let body: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(body["results"].as_array().unwrap().len(), count, "{body}");
+        }
+    }
+    assert_eq!(discovery_requests().await, 0);
+
+    // Integration-only path stays free of profile discovery.
+    let output = fob.run(&["check", "--integration", "c1", "--json"]);
+    assert!(output.status.success(), "{}", texts(&output).1);
+    assert_eq!(discovery_requests().await, 0);
+
+    // 3. Partly synced: adding a cold integration c9 runs discovery once per
+    //    invocation (1 request to `broken`, not 2) and succeeds for both IDs.
+    let with_c9 = format!(
+        "{with_broken}\n{}",
+        synthetic_command_integration("c9", "SYNTH_9")
+    );
+    fob.write_config(&with_c9);
+    let output = fob.run(&["check", "c1/default/helper", "c9/default/helper", "--json"]);
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(body["results"].as_array().unwrap().len(), 2, "{body}");
+    assert_eq!(body["results"][0]["profile"], "c1/default/helper");
+    assert_eq!(body["results"][1]["profile"], "c9/default/helper");
+    assert_eq!(discovery_requests().await, 1);
+
+    // 4. Removed profile: removing c9 from config makes it fail selection with
+    //    at most one discovery attempt and reports the skipped integration.
+    fob.write_config(&with_broken);
+    let output = fob.run(&["check", "c1/default/helper", "c9/default/helper", "--json"]);
+    let (stdout, stderr) = texts(&output);
+    assert!(!output.status.success());
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("no profile matches"), "{stderr}");
+    assert!(stderr.contains("skipping 'broken'"), "{stderr}");
+    assert_eq!(discovery_requests().await, 2);
+
+    // 5. Agent authorization applies to every checked profile in a multi-ID
+    //    check, even on the warm fast path.
+    let with_agent_rule = format!("{with_broken}\n[agent]\nprofiles = [\"c1/*\"]\n");
+    fob.write_config(&with_agent_rule);
+    let output = fob.run_as_agent(&["check", "c1/default/helper", "c2/default/helper", "--json"]);
+    assert!(!output.status.success());
+    let (_, stderr) = texts(&output);
+    assert!(stderr.contains("not_open_to_agents"), "{stderr}");
+    assert_eq!(discovery_requests().await, 2);
+
+    // 6. Recovery on the next invocation (no negative cache): once `broken`
+    //    succeeds, checking its profile discovers and attempts it immediately.
+    drop(failing_discovery);
+    mount_portal(&server, &[("111111111111", "prod")]).await;
+    fob.write_config(&with_broken);
+    let output = fob.run(&["check", "broken/prod/Admin", "--json"]);
+    let (stdout, _) = texts(&output);
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(body["results"][0]["profile"], "broken/prod/Admin", "{body}");
+    assert_eq!(discovery_requests().await, 3);
+    // Credential fetch happened separately from discovery.
+    let cred_requests = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/federation/credentials")
+        .count();
+    assert_eq!(cred_requests, 1);
+}
