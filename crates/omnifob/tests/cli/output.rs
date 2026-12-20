@@ -401,11 +401,18 @@ async fn warnings_format_as_fob_warning_and_appear_in_json_output() {
     );
 }
 
-fn synthetic_command_integration(name: &str, var: &str) -> String {
+fn synthetic_command_integration(root: &std::path::Path, name: &str, var: &str) -> String {
     #[cfg(unix)]
-    let cmd = format!(r#"["printf", "%s", '{{"env":{{"{var}":"synthetic"}}}}']"#);
+    let cmd = {
+        let _ = root;
+        format!(r#"["printf", "%s", '{{"env":{{"{var}":"synthetic"}}}}']"#)
+    };
     #[cfg(windows)]
-    let cmd = format!(r#"["cmd", "/c", "echo {{\"env\":{{\"{var}\":\"synthetic\"}}}}"]"#);
+    let cmd = {
+        let file = root.join(format!("{name}.json"));
+        std::fs::write(&file, format!(r#"{{"env":{{"{var}":"synthetic"}}}}"#)).unwrap();
+        format!(r#"["cmd", "/c", "type", '{}']"#, file.display())
+    };
     format!("[integrations.{name}]\ntype = \"command\"\nname = \"helper\"\ncommand = {cmd}\n")
 }
 
@@ -426,8 +433,8 @@ async fn check_resolves_all_arguments_against_one_discovery() {
     //    the first run and match the warm second run (human and agent modes).
     let two_cmds = format!(
         "{}\n{}",
-        synthetic_command_integration("c1", "SYNTH_ONE"),
-        synthetic_command_integration("c2", "SYNTH_TWO"),
+        synthetic_command_integration(&fob.root, "c1", "SYNTH_ONE"),
+        synthetic_command_integration(&fob.root, "c2", "SYNTH_TWO"),
     );
     fob.write_config(&two_cmds);
 
@@ -480,6 +487,7 @@ async fn check_resolves_all_arguments_against_one_discovery() {
     let mut eight_cmds = String::new();
     for i in 1..=8 {
         eight_cmds.push_str(&synthetic_command_integration(
+            &fob.root,
             &format!("c{i}"),
             &format!("SYNTH_{i}"),
         ));
@@ -536,7 +544,7 @@ async fn check_resolves_all_arguments_against_one_discovery() {
     //    invocation (1 request to `broken`, not 2) and succeeds for both IDs.
     let with_c9 = format!(
         "{with_broken}\n{}",
-        synthetic_command_integration("c9", "SYNTH_9")
+        synthetic_command_integration(&fob.root, "c9", "SYNTH_9")
     );
     fob.write_config(&with_c9);
     let output = fob.run(&["check", "c1/default/helper", "c9/default/helper", "--json"]);
