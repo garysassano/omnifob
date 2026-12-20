@@ -601,13 +601,25 @@ pub struct Terminal {
     person: std::fs::File,
     fob: std::fs::File,
     shown: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    stdout_reader: Option<std::thread::JoinHandle<Vec<u8>>>,
 }
 
 #[cfg(unix)]
 impl Terminal {
-    pub fn run(mut command: Command, cols: u16) -> Self {
+    pub fn run(command: Command, cols: u16) -> Self {
+        Self::spawn(command, cols, false)
+    }
+
+    /// Like [`Self::run`], but pipes stdout so callers can inspect raw output
+    /// (such as `fob add --print`) without terminal escapes from stderr.
+    pub fn run_piped_stdout(command: Command, cols: u16) -> Self {
+        Self::spawn(command, cols, true)
+    }
+
+    fn spawn(mut command: Command, cols: u16, pipe_stdout: bool) -> Self {
         use std::io::Read;
         use std::os::fd::FromRawFd;
+        use std::process::Stdio;
         let (mut person, mut fob) = (-1, -1);
         let mut size = libc::winsize {
             ws_row: 50,
@@ -633,15 +645,25 @@ impl Terminal {
                 std::fs::File::from_raw_fd(fob),
             )
         };
-        let child = command
+        command
             .env("TERM", "xterm-256color")
             // The test reads the full URL from the terminal hyperlink.
             .env_remove("NO_COLOR")
             .stdin(fob.try_clone().unwrap())
-            .stdout(fob.try_clone().unwrap())
-            .stderr(fob.try_clone().unwrap())
-            .spawn()
-            .unwrap();
+            .stderr(fob.try_clone().unwrap());
+        if pipe_stdout {
+            command.stdout(Stdio::piped());
+        } else {
+            command.stdout(fob.try_clone().unwrap());
+        }
+        let mut child = command.spawn().unwrap();
+        let stdout_reader = child.stdout.take().map(|mut out| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = out.read_to_end(&mut buf);
+                buf
+            })
+        });
         let shown = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let (mut from, to) = (person.try_clone().unwrap(), shown.clone());
         std::thread::spawn(move || {
@@ -655,7 +677,18 @@ impl Terminal {
             person,
             fob,
             shown,
+            stdout_reader,
         }
+    }
+
+    pub fn wait_stdout(&mut self) -> (std::process::ExitStatus, String) {
+        let status = self.child.wait().unwrap();
+        let out = self
+            .stdout_reader
+            .take()
+            .map(|h| String::from_utf8_lossy(&h.join().unwrap()).into_owned())
+            .unwrap_or_default();
+        (status, out)
     }
 
     pub fn text(&self) -> String {

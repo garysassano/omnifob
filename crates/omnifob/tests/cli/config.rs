@@ -6,11 +6,11 @@ use std::process::Command;
 use serde_json::Value;
 use wiremock::MockServer;
 
-#[cfg(unix)]
-use crate::support::entries;
 use crate::support::{
     Fob, error_line, exec_child, lines, mount_portal, portal_config, synced_portal, texts,
 };
+#[cfg(unix)]
+use crate::support::{Terminal, entries, mount_device_sign_in};
 
 #[test]
 fn bad_integration_names_are_refused_and_fob_rename_moves_integrations() {
@@ -604,4 +604,402 @@ fn add_writes_integrations_from_options() {
             .unwrap()
             .contains("[integrations.fly]")
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn add_aws_refuses_noninteractive_and_agent_contexts() {
+    let server = MockServer::start().await;
+    let fob = Fob::new("add-aws-noninteractive").with_server(&server);
+
+    // Non-interactive `fob add aws` names the three explicit commands and never
+    // guesses from method-specific flags, writes files or starts login.
+    for args in [
+        &["add", "aws"][..],
+        &["add", "aws", "acme"][..],
+        &[
+            "add",
+            "aws",
+            "--start-url",
+            "https://acme.awsapps.com/start",
+            "--sso-region",
+            "eu-west-1",
+        ][..],
+        &["add", "aws", "--login-region", "us-east-1"][..],
+        &[
+            "add",
+            "aws",
+            "--mfa-serial",
+            "arn:aws:iam::111111111111:mfa/me",
+        ][..],
+        &["add", "aws", "--login"][..],
+        &["add", "aws", "--print"][..],
+    ] {
+        let output = fob.run_with_stdin(args, "\n");
+        let (stdout, stderr) = texts(&output);
+        assert!(!output.status.success(), "{args:?}: {stdout}\n{stderr}");
+        assert!(stdout.is_empty(), "{args:?}: unexpected stdout: {stdout}");
+        for expected in [
+            "`fob add aws-sso`",
+            "`fob add aws-login`",
+            "`fob add aws-iam`",
+        ] {
+            assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        }
+    }
+    assert!(!fob.config_file().exists());
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    // Agent mode behaves the same way and emits a structured error line.
+    for args in [
+        &["add", "aws"][..],
+        &[
+            "add",
+            "aws",
+            "acme",
+            "--start-url",
+            "https://acme.awsapps.com/start",
+            "--sso-region",
+            "eu-west-1",
+            "--login",
+        ][..],
+    ] {
+        let output = fob.run_as_agent(args);
+        let (stdout, stderr) = texts(&output);
+        assert!(!output.status.success(), "{args:?}: {stdout}\n{stderr}");
+        assert!(stdout.is_empty(), "{args:?}: unexpected stdout: {stdout}");
+        for expected in [
+            "`fob add aws-sso`",
+            "`fob add aws-login`",
+            "`fob add aws-iam`",
+        ] {
+            assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        }
+        let err = error_line(&output);
+        assert!(
+            err["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("fob add aws-sso"),
+            "{err}"
+        );
+    }
+    assert!(!fob.config_file().exists());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn add_aws_picker_matches_direct_commands_with_print_and_scratch_config() {
+    let fob = Fob::new("add-aws-picker");
+
+    // Expected TOML from the three explicit direct commands.
+    let (direct_sso, _) = fob.ok(&[
+        "add",
+        "aws-sso",
+        "acme",
+        "--start-url",
+        "https://acme.awsapps.com/start",
+        "--sso-region",
+        "eu-west-1",
+        "--region",
+        "eu-central-1",
+        "--print",
+    ]);
+    let (direct_login, _) = fob.ok(&[
+        "add",
+        "aws-login",
+        "console",
+        "--login-region",
+        "us-east-1",
+        "--print",
+    ]);
+    let (direct_iam, _) = fob.ok(&[
+        "add",
+        "aws-iam",
+        "iam",
+        "--region",
+        "eu-west-1",
+        "--mfa-serial",
+        "arn:aws:iam::111111111111:mfa/me",
+        "--print",
+    ]);
+
+    // Drive both entry points (`fob add --print` and `fob add aws --print`)
+    // through all three AWS sign-in methods and compare byte-for-byte.
+    for via_top_level in [false, true] {
+        let base_args: &[&str] = if via_top_level {
+            &["add", "--print"]
+        } else {
+            &["add", "aws", "--print"]
+        };
+
+        // 1. IAM Identity Center -> aws-sso
+        let mut t = Terminal::run_piped_stdout(fob.command(base_args), 100);
+        if via_top_level {
+            t.wait_for("What do you want to add?", 1);
+            t.type_in("\r");
+        }
+        t.wait_for("How do you sign in to AWS?", 1);
+        t.type_in("\r");
+        t.wait_for("AWS access portal URL", 1);
+        t.type_in("https://acme.awsapps.com/start\r");
+        t.wait_for("Region IAM Identity Center runs in", 1);
+        t.type_in("eu-west-1\r");
+        t.wait_for("Region exported as AWS_REGION", 1);
+        t.type_in("eu-central-1\r");
+        t.wait_for("Name (the first part of its profile ids)", 1);
+        t.type_in("\r");
+        let (status, stdout) = t.wait_stdout();
+        assert!(
+            status.success(),
+            "sso via_top={via_top_level}: {}",
+            t.text()
+        );
+        assert_eq!(stdout, direct_sso);
+        assert!(t.is_restored());
+
+        // 2. AWS console sign-in -> aws-login
+        let mut t = Terminal::run_piped_stdout(fob.command(base_args), 100);
+        if via_top_level {
+            t.wait_for("What do you want to add?", 1);
+            t.type_in("\r");
+        }
+        t.wait_for("How do you sign in to AWS?", 1);
+        t.type_in("\x1b[B\r");
+        t.wait_for("Region to sign in through", 1);
+        t.type_in("us-east-1\r");
+        t.wait_for("Name (the first part of its profile ids)", 1);
+        t.type_in("\r");
+        let (status, stdout) = t.wait_stdout();
+        assert!(
+            status.success(),
+            "login via_top={via_top_level}: {}",
+            t.text()
+        );
+        assert_eq!(stdout, direct_login);
+        assert!(t.is_restored());
+
+        // 3. IAM user -> aws-iam
+        let mut t = Terminal::run_piped_stdout(fob.command(base_args), 100);
+        if via_top_level {
+            t.wait_for("What do you want to add?", 1);
+            t.type_in("\r");
+        }
+        t.wait_for("How do you sign in to AWS?", 1);
+        t.type_in("\x1b[B\x1b[B\r");
+        t.wait_for("Region for STS and AWS_REGION", 1);
+        t.type_in("eu-west-1\r");
+        t.wait_for("MFA device ARN", 1);
+        t.type_in("arn:aws:iam::111111111111:mfa/me\r");
+        t.wait_for("Name (the first part of its profile ids)", 1);
+        t.type_in("\r");
+        let (status, stdout) = t.wait_stdout();
+        assert!(
+            status.success(),
+            "iam via_top={via_top_level}: {}",
+            t.text()
+        );
+        assert_eq!(stdout, direct_iam);
+        assert!(t.is_restored());
+    }
+
+    // Nothing was written by any --print run.
+    assert!(!fob.config_file().exists());
+
+    // Scratch config write via `fob add aws <name>` matches direct `fob add aws-login <name>`.
+    let direct_fob = Fob::new("add-aws-direct-scratch");
+    direct_fob.ok(&["add", "aws-login", "work", "--login-region", "eu-west-1"]);
+    let mut t = Terminal::run(fob.command(&["add", "aws", "work"]), 100);
+    t.wait_for("How do you sign in to AWS?", 1);
+    t.type_in("\x1b[B\r");
+    t.wait_for("Region to sign in through", 1);
+    t.type_in("eu-west-1\r");
+    t.wait_for("Sign in to 'work' now?", 1);
+    t.type_in("n\r");
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    assert!(t.is_restored());
+    assert_eq!(
+        std::fs::read_to_string(fob.config_file()).unwrap(),
+        std::fs::read_to_string(direct_fob.config_file()).unwrap()
+    );
+
+    // Scratch config write via top-level `fob add` matches direct `fob add aws-iam`.
+    direct_fob.ok(&["add", "aws-iam", "--region", "us-east-1"]);
+    let mut t = Terminal::run(fob.command(&["add"]), 100);
+    t.wait_for("What do you want to add?", 1);
+    t.type_in("\r");
+    t.wait_for("How do you sign in to AWS?", 1);
+    t.type_in("\x1b[B\x1b[B\r");
+    t.wait_for("Region for STS and AWS_REGION", 1);
+    t.type_in("us-east-1\r");
+    t.wait_for("MFA device ARN", 1);
+    t.type_in("\r");
+    t.wait_for("Name (the first part of its profile ids)", 1);
+    t.type_in("\r");
+    t.wait_for("Sign in to 'iam' now?", 1);
+    t.type_in("n\r");
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    assert!(t.is_restored());
+    assert_eq!(
+        std::fs::read_to_string(fob.config_file()).unwrap(),
+        std::fs::read_to_string(direct_fob.config_file()).unwrap()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn add_aws_picker_cancellation_validation_search_sort_and_agent_pty() {
+    let fob = Fob::new("add-aws-edge-cases");
+    fob.write_config("[integrations.existing]\ntype = \"gcp\"\n");
+    let before = std::fs::read_to_string(fob.config_file()).unwrap();
+
+    // Cancel at the top-level picker and at the AWS sub-picker (via Esc and Ctrl+C).
+    let mut t = Terminal::run(fob.command(&["add"]), 100);
+    t.wait_for("What do you want to add?", 1);
+    t.type_in("\x1b");
+    assert!(!t.child.wait().unwrap().success());
+    t.wait_for("Cancelled; nothing was added.", 1);
+    assert!(t.is_restored());
+
+    let mut t = Terminal::run(fob.command(&["add"]), 100);
+    t.wait_for("What do you want to add?", 1);
+    t.type_in("\r");
+    t.wait_for("How do you sign in to AWS?", 1);
+    t.type_in("\x1b");
+    assert!(!t.child.wait().unwrap().success());
+    t.wait_for("Cancelled; nothing was added.", 1);
+    assert!(t.is_restored());
+
+    let mut t = Terminal::run(fob.command(&["add", "aws"]), 100);
+    t.wait_for("How do you sign in to AWS?", 1);
+    t.type_in("\x03");
+    assert!(!t.child.wait().unwrap().success());
+    t.wait_for("Cancelled; nothing was added.", 1);
+    assert!(t.is_restored());
+
+    // Duplicate and invalid explicit names fail BEFORE the AWS picker opens.
+    let mut t = Terminal::run(fob.command(&["add", "aws", "existing"]), 100);
+    assert!(!t.child.wait().unwrap().success());
+    t.wait_for("already exists", 1);
+    assert!(
+        !t.text().contains("How do you sign in to AWS?"),
+        "{}",
+        t.text()
+    );
+
+    let mut t = Terminal::run(fob.command(&["add", "aws", "bad name"]), 100);
+    assert!(!t.child.wait().unwrap().success());
+    t.wait_for("integration name", 1);
+    assert!(
+        !t.text().contains("How do you sign in to AWS?"),
+        "{}",
+        t.text()
+    );
+
+    // Mismatched flags are checked against the concrete type after picking.
+    let mut t = Terminal::run(fob.command(&["add", "aws", "--tenant", "contoso"]), 100);
+    t.wait_for("How do you sign in to AWS?", 1);
+    t.type_in("\r");
+    assert!(!t.child.wait().unwrap().success());
+    t.wait_for("--tenant applies only to azure, not aws-sso", 1);
+
+    let mut t = Terminal::run(
+        fob.command(&[
+            "add",
+            "aws",
+            "--mfa-serial",
+            "arn:aws:iam::111111111111:mfa/me",
+        ]),
+        100,
+    );
+    t.wait_for("How do you sign in to AWS?", 1);
+    t.type_in("\r");
+    assert!(!t.child.wait().unwrap().success());
+    t.wait_for("--mfa-serial applies only to aws-iam, not aws-sso", 1);
+
+    // Top-level picker is searchable by AWS method (`aws-login` selects the AWS row).
+    let mut t = Terminal::run_piped_stdout(fob.command(&["add", "--print"]), 100);
+    t.wait_for("What do you want to add?", 1);
+    t.type_in("aws-login\r");
+    t.wait_for("How do you sign in to AWS?", 1);
+    t.type_in("\x1b[B\r");
+    t.wait_for("Region to sign in through", 1);
+    t.type_in("eu-west-1\r");
+    t.wait_for("Name (the first part of its profile ids)", 1);
+    t.type_in("\r");
+    let (status, stdout) = t.wait_stdout();
+    assert!(status.success(), "{}", t.text());
+    assert_eq!(
+        stdout,
+        "[integrations.console]\ntype = \"aws-login\"\nlogin_region = \"eu-west-1\"\n"
+    );
+
+    // Sorting (`Tab`) and selecting a token preset still picks the exact right entry.
+    let mut t = Terminal::run_piped_stdout(fob.command(&["add", "--print"]), 100);
+    t.wait_for("What do you want to add?", 1);
+    t.type_in("\t");
+    t.wait_for("Sorted by name.", 1);
+    t.type_in("hetzner\r");
+    t.wait_for("Name (the first part of its profile ids)", 1);
+    t.type_in("\r");
+    let (status, stdout) = t.wait_stdout();
+    assert!(status.success(), "{}", t.text());
+    assert_eq!(
+        stdout,
+        "[integrations.hetzner]\ntype = \"token\"\npreset = \"hetzner\"\n"
+    );
+
+    // Agent mode refuses `fob add aws` even when attached to a PTY.
+    let mut cmd = fob.command(&["add", "aws"]);
+    cmd.env("CLAUDECODE", "1");
+    let mut t = Terminal::run(cmd, 100);
+    assert!(!t.child.wait().unwrap().success());
+    t.wait_for("fob add aws-sso", 1);
+    assert!(
+        !t.text().contains("How do you sign in to AWS?"),
+        "{}",
+        t.text()
+    );
+
+    // None of the failing, cancelled or --print runs modified the config file.
+    assert_eq!(std::fs::read_to_string(fob.config_file()).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn add_aws_reaches_login_path_with_mocks() {
+    let server = MockServer::start().await;
+    let fob = Fob::new("add-aws-login").with_server(&server);
+    mount_device_sign_in(&server).await;
+    mount_portal(&server, &[("111111111111", "Dev")]).await;
+
+    let mut cmd = fob.command(&[
+        "add",
+        "aws",
+        "acme",
+        "--start-url",
+        "https://acme.awsapps.com/start",
+        "--sso-region",
+        "eu-west-1",
+        "--login",
+    ]);
+    // Force device-flow sign-in so `fob login` hits the mounted mock directly
+    // without launching a browser.
+    cmd.env("SSH_CONNECTION", "1 2 3 4");
+    let mut t = Terminal::run(cmd, 100);
+    t.wait_for("How do you sign in to AWS?", 1);
+    t.type_in("\r");
+    t.wait_for("Region exported as AWS_REGION", 1);
+    t.type_in("\r");
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    assert!(t.is_restored());
+
+    let written = std::fs::read_to_string(fob.config_file()).unwrap();
+    assert!(
+        written.contains("[integrations.acme]\ntype = \"aws-sso\"\n"),
+        "{written}"
+    );
+    assert!(fob.secret("aws-sso/acme/token").exists());
+    let (stdout, _) = fob.ok(&["list"]);
+    assert!(stdout.contains("acme/dev/Admin"), "{stdout}");
 }

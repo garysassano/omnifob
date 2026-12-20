@@ -14,11 +14,34 @@ use crate::files::FileEdit;
 use crate::picker::{Choice, Picker, Sort};
 use crate::{App, interactive, ui};
 
-/// The integration types `fob add` writes, with what each signs in to.
-pub(crate) const KINDS: &[(&str, &str)] = &[
-    ("aws-sso", "AWS IAM Identity Center"),
-    ("aws-login", "AWS console sign-in, as `aws login`"),
-    ("aws-iam", "AWS IAM user with an access key"),
+/// One AWS sign-in method offered by `fob add` and `fob add aws`.
+struct AwsMethod {
+    kind: &'static str,
+    name: &'static str,
+    detail: &'static str,
+}
+
+/// The AWS sign-in methods `fob add` writes, in the order the AWS picker offers them.
+const AWS_METHODS: &[AwsMethod] = &[
+    AwsMethod {
+        kind: "aws-sso",
+        name: "IAM Identity Center",
+        detail: "access portal URL (aws-sso)",
+    },
+    AwsMethod {
+        kind: "aws-login",
+        name: "AWS console sign-in",
+        detail: "as with `aws login` (aws-login)",
+    },
+    AwsMethod {
+        kind: "aws-iam",
+        name: "IAM user",
+        detail: "access key (aws-iam)",
+    },
+];
+
+/// Non-AWS integration types `fob add` writes, with what each signs in to.
+const OTHER_KINDS: &[(&str, &str)] = &[
     ("gcp", "Google Cloud"),
     ("azure", "Azure (Entra ID)"),
     (
@@ -27,6 +50,36 @@ pub(crate) const KINDS: &[(&str, &str)] = &[
     ),
     ("github", "GitHub account, for gh, git and other tools"),
 ];
+
+/// The kind names and descriptions for shell completion of `fob add`.
+pub(crate) fn completion_kinds() -> Vec<(&'static str, &'static str)> {
+    let mut kinds = Vec::with_capacity(1 + AWS_METHODS.len() + OTHER_KINDS.len());
+    kinds.push(("aws", "AWS (pick a sign-in method)"));
+    kinds.extend(AWS_METHODS.iter().map(|m| (m.kind, m.name)));
+    kinds.extend(OTHER_KINDS.iter().copied());
+    kinds
+}
+
+fn concrete_kind_names() -> String {
+    AWS_METHODS
+        .iter()
+        .map(|m| m.kind)
+        .chain(OTHER_KINDS.iter().map(|(k, _)| *k))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn aws_commands_list() -> String {
+    let commands: Vec<String> = AWS_METHODS
+        .iter()
+        .map(|m| format!("`fob add {}`", m.kind))
+        .collect();
+    match commands.as_slice() {
+        [] => String::new(),
+        [only] => only.clone(),
+        [head @ .., last] => format!("{} or {last}", head.join(", ")),
+    }
+}
 
 /// The options of `fob add`, as the command line gave them.
 #[derive(Default)]
@@ -50,6 +103,22 @@ pub(crate) struct AddArgs {
     pub(crate) print: bool,
 }
 
+/// What `fob add <kind>` named before any interactive picker runs.
+#[derive(Clone, Copy)]
+enum RequestedKind {
+    Aws,
+    Kind(Kind),
+}
+
+impl RequestedKind {
+    fn parse(kind: &str) -> anyhow::Result<Self> {
+        if kind == "aws" {
+            return Ok(Self::Aws);
+        }
+        Kind::parse(kind).map(Self::Kind)
+    }
+}
+
 /// What is being added: an integration type, or `token` with a preset.
 #[derive(Clone, Copy)]
 enum Kind {
@@ -59,7 +128,10 @@ enum Kind {
 
 impl Kind {
     fn parse(kind: &str) -> anyhow::Result<Self> {
-        if let Some((name, _)) = KINDS.iter().find(|(k, _)| *k == kind) {
+        if let Some(method) = AWS_METHODS.iter().find(|m| m.kind == kind) {
+            return Ok(Kind::Type(method.kind));
+        }
+        if let Some((name, _)) = OTHER_KINDS.iter().find(|(k, _)| *k == kind) {
             return Ok(Kind::Type(name));
         }
         if let Some(preset) = token::PRESETS.iter().find(|p| p.name == kind) {
@@ -77,7 +149,7 @@ impl Kind {
             ),
             other => bail!(
                 "unknown type '{other}'; types: {}; token presets: {}",
-                KINDS.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", "),
+                concrete_kind_names(),
                 preset_names()
             ),
         }
@@ -533,21 +605,39 @@ impl App {
     /// (or prints it), and signs in when asked.
     pub(crate) async fn add(&mut self, mut args: AddArgs) -> anyhow::Result<()> {
         let interactive = interactive();
-        let kind = match args.kind.take() {
-            Some(kind) => Kind::parse(&kind)?,
-            None if interactive => pick_kind()?,
-            None => bail!(
-                "name the type or token preset to add, e.g. `fob add gcp` or `fob add hetzner`, \
-                 or run this in a terminal to pick one; types: {}; token presets: {}",
-                KINDS.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(", "),
-                preset_names()
-            ),
+        let requested = match args.kind.take() {
+            Some(kind) => Some(RequestedKind::parse(&kind)?),
+            None => None,
         };
-        check_options(kind, &args)?;
-        // A name given up front is checked before any question.
+        if !interactive {
+            if matches!(requested, Some(RequestedKind::Aws)) {
+                bail!(
+                    "name the AWS sign-in type directly: {}, or run `fob add aws` in a terminal to pick one",
+                    aws_commands_list()
+                );
+            }
+            if requested.is_none() {
+                bail!(
+                    "name the type or token preset to add, e.g. `fob add gcp` or `fob add hetzner`, \
+                     or run this in a terminal to pick one; types: {}; token presets: {}",
+                    concrete_kind_names(),
+                    preset_names()
+                );
+            }
+        }
+        // A name given up front is checked before any question or picker.
         if let Some(name) = &args.name {
             self.check_new_name(name)?;
         }
+        let kind = match requested {
+            Some(RequestedKind::Kind(kind)) => kind,
+            Some(RequestedKind::Aws) => pick_aws_kind()?,
+            None => match pick_kind()? {
+                PickEntry::Aws => pick_aws_kind()?,
+                PickEntry::Kind(kind) => kind,
+            },
+        };
+        check_options(kind, &args)?;
         let ask = Asker {
             interactive,
             kind: kind.type_name(),
@@ -646,21 +736,63 @@ fn ask_choice(title: &str, question: &str, answers: &[(&str, &str)]) -> anyhow::
     Ok(picked)
 }
 
-/// Lets the user pick the type or token preset to add.
-fn pick_kind() -> anyhow::Result<Kind> {
-    const QUESTION: &str = "What do you want to add?";
-    let rows: Vec<(&str, String)> = KINDS
+/// One row in the top-level `fob add` picker.
+#[derive(Clone, Copy)]
+enum PickEntry {
+    Aws,
+    Kind(Kind),
+}
+
+struct TopLevelRow {
+    entry: PickEntry,
+    label: &'static str,
+    answer: &'static str,
+    detail: String,
+}
+
+/// Builds the top-level `fob add` picker rows: one AWS row searchable by method,
+/// the other integration types, and the token presets.
+fn top_level_rows() -> Vec<TopLevelRow> {
+    let aws_detail = AWS_METHODS
         .iter()
-        .map(|(kind, title)| (*title, kind.to_string()))
-        .chain(
-            token::PRESETS
-                .iter()
-                .map(|p| (p.title, format!("token, preset {}", p.name))),
-        )
-        .collect();
+        .map(|m| m.kind)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut rows = vec![TopLevelRow {
+        entry: PickEntry::Aws,
+        label: "AWS (Identity Center, console sign-in, IAM user)",
+        answer: "AWS",
+        detail: aws_detail,
+    }];
+    rows.extend(OTHER_KINDS.iter().map(|(kind, title)| TopLevelRow {
+        entry: PickEntry::Kind(Kind::Type(kind)),
+        label: title,
+        answer: title,
+        detail: (*kind).to_string(),
+    }));
+    rows.extend(token::PRESETS.iter().map(|p| TopLevelRow {
+        entry: PickEntry::Kind(Kind::Token(p)),
+        label: p.title,
+        answer: p.title,
+        detail: format!("token, preset {}", p.name),
+    }));
+    rows
+}
+
+/// Asks which AWS sign-in method to configure and returns its concrete type.
+fn pick_aws_kind() -> anyhow::Result<Kind> {
+    let answers: Vec<(&str, &str)> = AWS_METHODS.iter().map(|m| (m.name, m.detail)).collect();
+    let picked = ask_choice("Add AWS", "How do you sign in to AWS?", &answers)?;
+    Ok(Kind::Type(AWS_METHODS[picked].kind))
+}
+
+/// Lets the user pick the provider, type or token preset to add.
+fn pick_kind() -> anyhow::Result<PickEntry> {
+    const QUESTION: &str = "What do you want to add?";
+    let rows = top_level_rows();
     let choices: Vec<Choice> = rows
         .iter()
-        .map(|(title, kind)| Choice::new(*title).detail(kind))
+        .map(|row| Choice::new(row.label).detail(&row.detail))
         .collect();
     let picked = Picker {
         title: "Add an integration",
@@ -670,16 +802,13 @@ fn pick_kind() -> anyhow::Result<Kind> {
         start: None,
         sorts: vec![
             Sort::by_key("type", &rows, |_| ()),
-            Sort::by_key("name", &rows, |(title, _)| title.to_lowercase()),
+            Sort::by_key("name", &rows, |row| row.label.to_lowercase()),
         ],
     }
     .pick(&choices)?
     .ok_or_else(|| ui::cancelled(NOTHING_ADDED))?;
-    ui::print_answer(QUESTION, rows[picked].0);
-    Ok(match KINDS.get(picked) {
-        Some((kind, _)) => Kind::Type(kind),
-        None => Kind::Token(&token::PRESETS[picked - KINDS.len()]),
-    })
+    ui::print_answer(QUESTION, rows[picked].answer);
+    Ok(rows[picked].entry)
 }
 
 #[cfg(test)]
@@ -698,21 +827,81 @@ mod tests {
     #[test]
     fn kinds_are_types_or_presets() {
         assert!(matches!(
-            Kind::parse("aws-sso").unwrap(),
-            Kind::Type("aws-sso")
+            RequestedKind::parse("aws").unwrap(),
+            RequestedKind::Aws
         ));
-        assert!(matches!(Kind::parse("hetzner").unwrap(), Kind::Token(p) if p.name == "hetzner"));
         assert!(matches!(
-            Kind::parse("github").unwrap(),
-            Kind::Type("github")
+            RequestedKind::parse("aws-sso").unwrap(),
+            RequestedKind::Kind(Kind::Type("aws-sso"))
+        ));
+        assert!(matches!(
+            RequestedKind::parse("aws-login").unwrap(),
+            RequestedKind::Kind(Kind::Type("aws-login"))
+        ));
+        assert!(matches!(
+            RequestedKind::parse("aws-iam").unwrap(),
+            RequestedKind::Kind(Kind::Type("aws-iam"))
+        ));
+        assert!(matches!(
+            RequestedKind::parse("hetzner").unwrap(),
+            RequestedKind::Kind(Kind::Token(p)) if p.name == "hetzner"
+        ));
+        assert!(matches!(
+            RequestedKind::parse("github").unwrap(),
+            RequestedKind::Kind(Kind::Type("github"))
         ));
         for (kind, hint) in [
             ("token", "name the provider's preset"),
             ("command", "by hand"),
-            ("aws", "unknown type 'aws'"),
+            ("unknown", "unknown type 'unknown'"),
         ] {
-            let err = Kind::parse(kind).err().unwrap().to_string();
+            let err = RequestedKind::parse(kind).err().unwrap().to_string();
             assert!(err.contains(hint), "{kind}: {err}");
+        }
+    }
+
+    #[test]
+    fn top_level_picker_groups_aws_and_maps_presets() {
+        let rows = top_level_rows();
+        assert_eq!(rows.len(), 1 + OTHER_KINDS.len() + token::PRESETS.len());
+        assert!(matches!(rows[0].entry, PickEntry::Aws));
+        // Searchable by each AWS method name and type.
+        let searchable = format!("{} {}", rows[0].label, rows[0].detail).to_lowercase();
+        for term in [
+            "aws",
+            "aws-sso",
+            "aws-login",
+            "aws-iam",
+            "identity center",
+            "console sign-in",
+            "iam user",
+        ] {
+            assert!(
+                searchable.contains(term),
+                "missing {term:?} in {searchable:?}"
+            );
+        }
+        // Non-AWS types and token presets sit right after the single AWS row.
+        for (offset, (kind, _)) in OTHER_KINDS.iter().enumerate() {
+            assert!(
+                matches!(rows[1 + offset].entry, PickEntry::Kind(Kind::Type(k)) if k == *kind),
+                "unexpected row at {}",
+                1 + offset
+            );
+        }
+        for (offset, preset) in token::PRESETS.iter().enumerate() {
+            let index = 1 + OTHER_KINDS.len() + offset;
+            assert!(
+                matches!(rows[index].entry, PickEntry::Kind(Kind::Token(p)) if p.name == preset.name),
+                "unexpected preset row at {index}"
+            );
+        }
+        // Completion candidates include `aws` plus all concrete types without duplicates.
+        let completion = completion_kinds();
+        assert_eq!(completion[0].0, "aws");
+        assert_eq!(completion.len(), 1 + AWS_METHODS.len() + OTHER_KINDS.len());
+        for method in AWS_METHODS {
+            assert!(completion.iter().any(|(k, _)| *k == method.kind));
         }
     }
 

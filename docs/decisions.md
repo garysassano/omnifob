@@ -1108,3 +1108,11 @@ A release used to rely on the steps in AGENTS.md being followed: the tag was che
 - Each archive is unpacked and must hold exactly one folder with `fob`, `omnifob`, `README.md` and `LICENSE`; the programs must report the version in `Cargo.toml`, or, for the Intel macOS build cross-compiled on Apple Silicon, be built for x86_64.
 - The crates step publishes each crate only if crates.io lacks its version, so rerunning a failed job finishes a publication the library got through and the CLI did not; `cargo publish --workspace` would refuse the library that is already there.
 - CI's package job builds the packaged crates (`cargo package` without `--no-verify`), the CLI against the packaged library as a crates.io user would build it. It costs about 80 seconds cold. The local pre-push check keeps `--no-verify`.
+
+## 2026-12-20: One `fob add aws` entry point, three concrete AWS types
+
+`fob add` listed `aws-sso`, `aws-login` and `aws-iam` as three separate top-level rows, while `fob import aws` and `fob discover aws` already used `aws` as a single entry point. Users setting up AWS interactively should be able to start with "AWS" and pick their sign-in method without knowing the three TOML type names up front.
+
+- `fob add aws [name]` and a single AWS row in `fob add` (searchable by each method name and type) open the same `"How do you sign in to AWS?"` picker offering IAM Identity Center (`aws-sso`), AWS console sign-in (`aws-login`) and IAM user (`aws-iam`), resolving to the concrete type before option validation and key collection.
+- The three concrete types (`aws-sso`, `aws-login`, `aws-iam`) stay separate in `config.toml`, `omnifob-core` and direct `fob add <type>` invocations. Each selects a strict configuration with its own required fields, role options and session rules; collapsing them into `type = "aws"` plus `sign_in` would add a second discriminator without removing any of the three shapes.
+- In noninteractive and agent contexts, `fob add aws` refuses to guess from flags and names the three explicit commands (`fob add aws-sso`, `fob add aws-login` or `fob add aws-iam`), matching how `fob add` requires an explicit type without a terminal.
