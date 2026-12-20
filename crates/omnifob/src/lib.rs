@@ -126,7 +126,8 @@ pub fn main() -> ExitCode {
     let is_exec = matches!(cli.command, Some(Command::Exec { .. }));
     // Boxed: `run` holds every command's future, which in a debug build is
     // large enough to matter on the main thread's stack (see `build.rs`).
-    match runtime.block_on(Box::pin(run(cli))) {
+    let mut hints = LoginHints::default();
+    match runtime.block_on(Box::pin(run(cli, &mut hints))) {
         Ok(code) => {
             #[cfg(windows)]
             if let Some(code) = exec::WHOLE_EXIT_CODE.get() {
@@ -138,10 +139,10 @@ pub fn main() -> ExitCode {
             if was_cancelled(&e) {
                 return ExitCode::from(CANCELLED);
             }
-            report(&e);
+            report(&e, &hints);
             if is_exec {
                 ExitCode::from(exec::FOB_FAILED)
-            } else if classify(&e).0 == omnifob_core::Code::LoginRequired {
+            } else if classify(&e, &hints).0 == omnifob_core::Code::LoginRequired {
                 ExitCode::from(EXIT_LOGIN_REQUIRED)
             } else {
                 ExitCode::FAILURE
@@ -162,18 +163,18 @@ fn was_cancelled(e: &anyhow::Error) -> bool {
 /// `OMNIFOB_ERROR_FORMAT=json`) a last line for programs: `fob-error: ` and
 /// JSON with the failure's `code`, its `message` and the values that go with
 /// the code, such as the command to `run`.
-fn report(e: &anyhow::Error) {
+fn report(e: &anyhow::Error, hints: &LoginHints) {
     eprintln!("fob: {e:#}");
     if agent::active()
         || std::env::var("OMNIFOB_ERROR_FORMAT").is_ok_and(|v| v.eq_ignore_ascii_case("json"))
     {
-        eprintln!("fob-error: {}", error_json(e));
+        eprintln!("fob-error: {}", error_json(e, hints));
     }
 }
 
 /// A failure as JSON: `code`, `message`, and the code's values.
-fn error_json(e: &anyhow::Error) -> serde_json::Value {
-    let (code, details) = classify(e);
+fn error_json(e: &anyhow::Error, hints: &LoginHints) -> serde_json::Value {
+    let (code, details) = classify(e, hints);
     // The values first, so `code` and `message` are always the error's own,
     // whatever an error names its values.
     let mut object = details;
@@ -182,11 +183,48 @@ fn error_json(e: &anyhow::Error) -> serde_json::Value {
     object.into()
 }
 
+/// Whether each configured integration supports two-step login (`--start` and
+/// `--wait`), derived from the command's loaded config so error reporting
+/// never reloads the config file and stays consistent with the snapshot used.
+#[derive(Default)]
+pub(crate) struct LoginHints(std::collections::HashMap<String, bool>);
+
+impl LoginHints {
+    pub(crate) fn from_config(config: &Config) -> Self {
+        let map = config
+            .integrations
+            .iter()
+            .map(|(name, integration)| (name.clone(), integration_two_step(integration)))
+            .collect();
+        Self(map)
+    }
+
+    fn two_step(&self, name: &str) -> Option<bool> {
+        self.0.get(name).copied()
+    }
+}
+
+/// Whether `fob login <name> --start` and `--wait` can sign `integration` in.
+/// A GitHub OAuth app of the account's own not registered yet is not: that
+/// takes the user's terminal.
+fn integration_two_step(integration: &omnifob_core::Integration) -> bool {
+    match integration {
+        omnifob_core::Integration::GitHub(c)
+            if c.sign_in == omnifob_core::config::GitHubSignIn::Oauth
+                && omnifob_core::providers::github::client_id(c).is_none() =>
+        {
+            false
+        }
+        integration => login::is_two_step(integration),
+    }
+}
+
 /// [`omnifob_core::classify`], with what an agent needs to act on a
 /// needed login: whether `fob login --start` and `--wait` can sign the
 /// integration in (`two_step`), and then the commands (`start`, `wait`).
 pub(crate) fn classify(
     e: &anyhow::Error,
+    hints: &LoginHints,
 ) -> (
     omnifob_core::Code,
     serde_json::Map<String, serde_json::Value>,
@@ -197,7 +235,7 @@ pub(crate) fn classify(
             .get("integration")
             .and_then(|v| v.as_str())
             .map(str::to_string)
-        && let Some(two_step) = two_step_login(&name)
+        && let Some(two_step) = hints.two_step(&name)
     {
         details.insert("two_step".into(), two_step.into());
         if two_step {
@@ -209,23 +247,6 @@ pub(crate) fn classify(
         }
     }
     (code, details)
-}
-
-/// Whether `fob login <name> --start` and `--wait` can sign `name` in, so
-/// an agent knows whether it can start the sign-in itself; `None` when the
-/// config does not name it. A GitHub OAuth app of the account's own not
-/// registered yet is not: that takes the user's terminal.
-fn two_step_login(name: &str) -> Option<bool> {
-    let config = Config::load(&paths::config_file().ok()?).ok()?;
-    Some(match config.integration(name).ok()? {
-        omnifob_core::Integration::GitHub(c)
-            if c.sign_in == omnifob_core::config::GitHubSignIn::Oauth
-                && omnifob_core::providers::github::client_id(c).is_none() =>
-        {
-            false
-        }
-        integration => login::is_two_step(integration),
-    })
 }
 
 /// The command line, named after the binary that was run (`fob` or `omnifob`),
@@ -319,7 +340,7 @@ fn context_builder() -> omnifob_core::context::ContextBuilder {
         .agent(agent::context_agent())
 }
 
-async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
+async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
     if cli.cargo_plugin {
         // Cargo owns stdin and stdout for its JSON protocol; never prompt.
         if context_builder().build().install().is_err() {
@@ -508,7 +529,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
             Err(e) if *json => {
-                let mut value = error_json(&e);
+                let mut value = error_json(&e, hints);
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert("ok".into(), false.into());
                 }
@@ -534,6 +555,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         .into());
     }
     let config = Config::load(&config_file)?;
+    *hints = LoginHints::from_config(&config);
     if config.agent.mark {
         omnifob_core::Context::current().set_agent_mark(true);
     }
@@ -769,7 +791,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 if was_cancelled(&e) {
                     return ExitCode::from(CANCELLED);
                 }
-                report(&e);
+                report(&e, hints);
                 ExitCode::from(exec::FOB_FAILED)
             }));
         }
@@ -1047,5 +1069,97 @@ impl App {
         eprintln!("fob: {reason}; signing in again");
         self.login(integration, false, false, false, false, true)
             .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn login_hints_classify_from_loaded_config_without_reloading() {
+        let config = Config::parse(
+            r#"
+[integrations.sso]
+type = "aws-sso"
+start_url = "https://acme.awsapps.com/start"
+sso_region = "eu-west-1"
+
+[integrations.tok]
+type = "token"
+preset = "hetzner"
+
+[integrations.gh_default]
+type = "github"
+username = "octocat"
+
+[integrations.gh_own_unregistered]
+type = "github"
+username = "octocat"
+oauth_app = "own"
+
+[integrations.gh_own_registered]
+type = "github"
+username = "octocat"
+oauth_app = "own"
+client_id = "app-1"
+"#,
+        )
+        .unwrap();
+        let hints = LoginHints::from_config(&config);
+
+        for name in ["sso", "gh_default", "gh_own_registered"] {
+            let err: anyhow::Error = Error::needs_login(name, "not signed in").into();
+            let (code, details) = classify(&err, &hints);
+            assert_eq!(code, omnifob_core::Code::LoginRequired);
+            assert_eq!(
+                details.get("two_step"),
+                Some(&serde_json::json!(true)),
+                "{name}"
+            );
+            assert_eq!(
+                details.get("start"),
+                Some(&serde_json::json!(format!(
+                    "fob login {name} --start --json"
+                )))
+            );
+            assert_eq!(
+                details.get("wait"),
+                Some(&serde_json::json!(format!("fob login {name} --wait")))
+            );
+            assert_eq!(
+                details.get("run"),
+                Some(&serde_json::json!(format!("fob login {name}")))
+            );
+        }
+
+        for name in ["tok", "gh_own_unregistered"] {
+            let err: anyhow::Error = Error::needs_login(name, "not signed in").into();
+            let (code, details) = classify(&err, &hints);
+            assert_eq!(code, omnifob_core::Code::LoginRequired);
+            assert_eq!(
+                details.get("two_step"),
+                Some(&serde_json::json!(false)),
+                "{name}"
+            );
+            assert!(!details.contains_key("start"), "{name}: {details:?}");
+            assert!(!details.contains_key("wait"), "{name}: {details:?}");
+            assert_eq!(
+                details.get("run"),
+                Some(&serde_json::json!(format!("fob login {name}")))
+            );
+        }
+
+        // Before config load (empty hints), LoginRequired omits two_step/start/wait.
+        let err: anyhow::Error = Error::needs_login("sso", "not signed in").into();
+        let (code, details) = classify(&err, &LoginHints::default());
+        assert_eq!(code, omnifob_core::Code::LoginRequired);
+        assert!(!details.contains_key("two_step"));
+        assert!(!details.contains_key("start"));
+        assert!(!details.contains_key("wait"));
+        assert_eq!(
+            details.get("run"),
+            Some(&serde_json::json!("fob login sso"))
+        );
     }
 }

@@ -597,3 +597,247 @@ async fn check_resolves_all_arguments_against_one_discovery() {
         .count();
     assert_eq!(cred_requests, 1);
 }
+
+/// Editing or removing the config file mid-command does not alter `two_step`,
+/// `start`, `wait`, `run`, exit code 3, or the final `fob-error:` line in
+/// `check --json`, partial `sync --json`, or alternate `--config` runs; a
+/// failure before parsing classifies cleanly without reloading.
+#[tokio::test(flavor = "multi_thread")]
+async fn error_classification_uses_the_loaded_config_snapshot() {
+    use std::path::PathBuf;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, ResponseTemplate};
+
+    struct MutateConfig {
+        config_path: PathBuf,
+        replacement: String,
+        body: Value,
+    }
+
+    impl wiremock::Respond for MutateConfig {
+        fn respond(&self, _request: &wiremock::Request) -> ResponseTemplate {
+            std::fs::write(&self.config_path, &self.replacement).unwrap();
+            ResponseTemplate::new(200).set_body_json(&self.body)
+        }
+    }
+
+    let server = MockServer::start().await;
+    let fob = Fob::new("classify-loaded-config").with_server(&server);
+    let alt_config = fob.root.join("alt-config.toml");
+
+    // Initial snapshot:
+    // - `mutator`: signed-in token whose verify call rewrites the config file
+    // - `sso`: signed-out aws-sso (two_step = true)
+    // - `tok`: signed-out token (two_step = false)
+    // - `own_gh`: signed-out GitHub own app without client_id (two_step = false)
+    let initial_check_cfg = format!(
+        r#"[integrations.mutator]
+type = "token"
+verify_url = "{}/verify"
+
+[integrations.mutator.secrets]
+token = ["MUTATOR_TOKEN"]
+
+[integrations.sso]
+type = "aws-sso"
+start_url = "https://acme.awsapps.com/start"
+sso_region = "eu-west-1"
+
+[integrations.tok]
+type = "token"
+preset = "hetzner"
+
+[integrations.own_gh]
+type = "github"
+username = "octocat"
+oauth_app = "own"
+"#,
+        server.uri()
+    );
+    // Mid-command mutation flips every integration's two-step capability.
+    let flipped_cfg = r#"
+[integrations.sso]
+type = "token"
+preset = "hetzner"
+
+[integrations.tok]
+type = "aws-sso"
+start_url = "https://acme.awsapps.com/start"
+sso_region = "eu-west-1"
+
+[integrations.own_gh]
+type = "github"
+username = "octocat"
+oauth_app = "own"
+client_id = "app-1"
+"#;
+
+    std::fs::write(&alt_config, &initial_check_cfg).unwrap();
+    let login_mock = Mock::given(method("GET"))
+        .and(path("/verify"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount_as_scoped(&server)
+        .await;
+    let login_out = fob.run_with_stdin(
+        &[
+            "--config",
+            alt_config.to_str().unwrap(),
+            "login",
+            "mutator",
+            "--token-stdin",
+        ],
+        "tok-1\n",
+    );
+    assert!(login_out.status.success(), "{}", texts(&login_out).1);
+    drop(login_mock);
+
+    let verify_mock = Mock::given(method("GET"))
+        .and(path("/verify"))
+        .respond_with(MutateConfig {
+            config_path: alt_config.clone(),
+            replacement: flipped_cfg.to_string(),
+            body: json!({ "ok": true }),
+        })
+        .mount_as_scoped(&server)
+        .await;
+
+    let output = fob.run(&[
+        "--config",
+        alt_config.to_str().unwrap(),
+        "check",
+        "--integration",
+        "mutator",
+        "--integration",
+        "sso",
+        "--integration",
+        "tok",
+        "--integration",
+        "own_gh",
+        "--json",
+    ]);
+    // Every failure is LoginRequired -> exit 3.
+    assert_eq!(output.status.code(), Some(3), "{:?}", texts(&output));
+    let body: Value = serde_json::from_str(&texts(&output).0).unwrap();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4, "{body}");
+    assert_eq!(results[0]["ok"], true);
+
+    // Every failed row reflects the ORIGINAL loaded snapshot, not flipped_cfg.
+    assert_eq!(results[1]["integration"], "sso");
+    assert_eq!(results[1]["code"], "login_required");
+    assert_eq!(results[1]["two_step"], true);
+    assert_eq!(results[1]["start"], "fob login sso --start --json");
+    assert_eq!(results[1]["wait"], "fob login sso --wait");
+    assert_eq!(results[1]["run"], "fob login sso");
+
+    assert_eq!(results[2]["integration"], "tok");
+    assert_eq!(results[2]["code"], "login_required");
+    assert_eq!(results[2]["two_step"], false);
+    assert!(results[2].get("start").is_none());
+    assert!(results[2].get("wait").is_none());
+    assert_eq!(results[2]["run"], "fob login tok");
+
+    assert_eq!(results[3]["integration"], "own_gh");
+    assert_eq!(results[3]["code"], "login_required");
+    assert_eq!(results[3]["two_step"], false);
+    assert!(results[3].get("start").is_none());
+    assert!(results[3].get("wait").is_none());
+    assert_eq!(results[3]["run"], "fob login own_gh");
+
+    // Confirm the mock actually rewrote the config file mid-command.
+    assert_eq!(std::fs::read_to_string(&alt_config).unwrap(), flipped_cfg);
+    drop(verify_mock);
+
+    // Partial sync: `sso_ok` succeeds (and its account-list mock overwrites
+    // the config file with broken TOML), while `sso_out` (two_step = true)
+    // and `gcp_out` (two_step = false) fail with LoginRequired.
+    let partial_sync_cfg = format!(
+        r#"{}
+
+[integrations.sso_out]
+type = "aws-sso"
+start_url = "https://acme.awsapps.com/start"
+sso_region = "eu-west-1"
+
+[integrations.gcp_out]
+type = "gcp"
+"#,
+        portal_config("sso_ok")
+    );
+    fob.write_config(&partial_sync_cfg);
+    fob.sign_in("sso_ok");
+
+    let accounts_mock = Mock::given(method("GET"))
+        .and(path("/assignment/accounts"))
+        .respond_with(MutateConfig {
+            config_path: fob.config_file(),
+            replacement: "not valid toml = [".to_string(),
+            body: json!({
+                "accountList": [{ "accountId": "111111111111", "accountName": "prod" }]
+            }),
+        })
+        .mount_as_scoped(&server)
+        .await;
+    let roles_mock = Mock::given(method("GET"))
+        .and(path("/assignment/roles"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "roleList": [{ "roleName": "Admin", "accountId": "111111111111" }]
+        })))
+        .mount_as_scoped(&server)
+        .await;
+
+    let output = fob.run_as_agent(&["sync", "--json"]);
+    assert_eq!(output.status.code(), Some(3), "{:?}", texts(&output));
+    let (stdout, stderr) = texts(&output);
+    let body: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(body["integrations"][0]["name"], "sso_ok", "{body}");
+    let failures = body["failures"].as_array().unwrap();
+    assert_eq!(failures.len(), 2, "{body}");
+    let gcp_row = failures
+        .iter()
+        .find(|f| f["integration"] == "gcp_out")
+        .unwrap();
+    let sso_row = failures
+        .iter()
+        .find(|f| f["integration"] == "sso_out")
+        .unwrap();
+    assert_eq!(sso_row["two_step"], true, "{sso_row}");
+    assert_eq!(sso_row["start"], "fob login sso_out --start --json");
+    assert_eq!(sso_row["wait"], "fob login sso_out --wait");
+    assert_eq!(sso_row["run"], "fob login sso_out");
+    assert_eq!(gcp_row["two_step"], false, "{gcp_row}");
+    assert!(gcp_row.get("start").is_none());
+    assert!(gcp_row.get("wait").is_none());
+    assert_eq!(gcp_row["run"], "fob login gcp_out");
+
+    // The final agent `fob-error:` line also reflects the loaded snapshot
+    // despite the config file on disk now holding invalid TOML.
+    let error_line = stderr
+        .lines()
+        .find_map(|l| l.strip_prefix("fob-error: "))
+        .expect("expected fob-error line");
+    let final_err: Value = serde_json::from_str(error_line).unwrap();
+    assert_eq!(final_err["code"], "login_required", "{final_err}");
+    let err_failures = final_err["failures"].as_array().unwrap();
+    let err_sso = err_failures
+        .iter()
+        .find(|f| f["integration"] == "sso_out")
+        .unwrap();
+    let err_gcp = err_failures
+        .iter()
+        .find(|f| f["integration"] == "gcp_out")
+        .unwrap();
+    assert_eq!(err_sso["two_step"], true, "{err_sso}");
+    assert_eq!(err_sso["start"], "fob login sso_out --start --json");
+    assert_eq!(err_gcp["two_step"], false, "{err_gcp}");
+    drop((accounts_mock, roles_mock));
+
+    // A failure before parsing (`config check --json` and normal command)
+    // classifies as `config_invalid` without two_step hints.
+    let output = fob.run_as_agent(&["config", "check", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let body: Value = serde_json::from_str(&texts(&output).0).unwrap();
+    assert_eq!(body["ok"], false);
+    assert_eq!(body["code"], "config_invalid");
+    assert!(body.get("two_step").is_none());
+}

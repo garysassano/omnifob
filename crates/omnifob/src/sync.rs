@@ -35,8 +35,8 @@ struct Failure {
 }
 
 impl Failure {
-    fn to_json(&self) -> serde_json::Value {
-        let mut row = crate::error_json(&self.error);
+    fn to_json(&self, hints: &crate::LoginHints) -> serde_json::Value {
+        let mut row = crate::error_json(&self.error, hints);
         row["integration"] = self.integration.as_str().into();
         row["stage"] = if self.found { "save" } else { "discover" }.into();
         row
@@ -65,21 +65,21 @@ impl Report {
         });
     }
 
-    fn to_json(&self) -> serde_json::Value {
+    fn to_json(&self, hints: &crate::LoginHints) -> serde_json::Value {
         let synced = self.synced.iter();
         let synced =
             synced.map(|(name, count)| serde_json::json!({ "name": name, "profiles": count }));
         serde_json::json!({
             "integrations": synced.collect::<Vec<_>>(),
             "dropped": self.dropped,
-            "failures": self.failures.iter().map(Failure::to_json).collect::<Vec<_>>(),
+            "failures": self.failures.iter().map(|f| f.to_json(hints)).collect::<Vec<_>>(),
             "warnings": crate::logging::warnings_json(),
         })
     }
 
     /// The command's result. Every failure but the one returned is printed,
     /// last, so none of them scrolls away.
-    fn result(mut self) -> anyhow::Result<()> {
+    fn result(mut self, hints: &crate::LoginHints) -> anyhow::Result<()> {
         let total = self.synced.len() + self.failures.len();
         if let Some(unsaved) = self.unsaved {
             // Said once, not for each integration.
@@ -108,7 +108,7 @@ impl Report {
             }
             _ => {
                 print_failures(self.failures.iter());
-                Err(aggregate(&self.failures, total))
+                Err(aggregate(&self.failures, total, hints))
             }
         }
     }
@@ -126,8 +126,8 @@ fn print_failures<'a>(failures: impl Iterator<Item = &'a Failure>) {
 /// Several failures as one: with their code when they share it, as when
 /// every sign-in has ended or the one vault is locked, and the values they
 /// agree on. `failures` has each with its own.
-fn aggregate(failures: &[Failure], total: usize) -> anyhow::Error {
-    let mut codes = failures.iter().map(|f| crate::classify(&f.error));
+fn aggregate(failures: &[Failure], total: usize, hints: &crate::LoginHints) -> anyhow::Error {
+    let mut codes = failures.iter().map(|f| crate::classify(&f.error, hints));
     let (mut code, mut common) = codes.next().unwrap_or((Code::Other, Default::default()));
     for (other, details) in codes {
         if other != code {
@@ -137,7 +137,7 @@ fn aggregate(failures: &[Failure], total: usize) -> anyhow::Error {
         common.retain(|key, value| details.get(key) == Some(value));
     }
     let message = format!("{} of {total} integrations did not sync", failures.len());
-    let rows: Vec<_> = failures.iter().map(Failure::to_json).collect();
+    let rows: Vec<_> = failures.iter().map(|f| f.to_json(hints)).collect();
     let mut error = Coded::new(code, message);
     for (key, value) in common {
         error = error.with(&key, value);
@@ -233,14 +233,15 @@ impl App {
             );
         }
         self.publish(found, everything, &mut report).await?;
+        let hints = crate::LoginHints::from_config(&self.config);
         if json {
-            println!("{}", serde_json::to_string_pretty(&report.to_json())?);
+            println!("{}", serde_json::to_string_pretty(&report.to_json(&hints))?);
         } else {
             for (name, count) in &report.synced {
                 crate::login_ui::print_synced(name, *count);
             }
         }
-        report.result()
+        report.result(&hints)
     }
 
     /// The synced integrations a full sync drops, as the config no longer
@@ -1331,19 +1332,20 @@ mod tests {
             }
             error.with("integration", "clash").into()
         };
+        let hints = crate::LoginHints::default();
         let row = Failure {
             integration: "a".into(),
             found: true,
             error: clash(),
         }
-        .to_json();
+        .to_json(&hints);
         assert_eq!(row["code"], "vault_locked");
         assert_eq!(row["message"], "locked");
         assert_eq!(row["integration"], "a");
         assert_eq!(row["stage"], "save");
 
         let report = failures(vec![("a", clash()), ("b", clash())]);
-        let error = crate::error_json(&report.result().unwrap_err());
+        let error = crate::error_json(&report.result(&hints).unwrap_err(), &hints);
         assert_eq!(error["code"], "vault_locked");
         assert_eq!(error["message"], "2 of 2 integrations did not sync");
         assert_eq!(error["failures"].as_array().unwrap().len(), 2);
@@ -1352,13 +1354,15 @@ mod tests {
 
     #[test]
     fn several_failures_keep_the_code_and_values_they_share() {
+        let hints = crate::LoginHints::default();
         let login = |name: &str| (Error::needs_login(name, "ended")).into();
         let locked = || {
             Coded::new(Code::VaultLocked, "locked")
                 .with("vault", "/v")
                 .into()
         };
-        let classified = |errors| crate::classify(&failures(errors).result().unwrap_err());
+        let classified =
+            |errors| crate::classify(&failures(errors).result(&hints).unwrap_err(), &hints);
 
         let (code, details) = classified(vec![("a", login("a")), ("b", login("b"))]);
         assert_eq!(code, Code::LoginRequired);
@@ -1379,9 +1383,10 @@ mod tests {
 
     #[test]
     fn leaving_a_sign_in_ends_the_sync_as_cancelled() {
+        let hints = crate::LoginHints::default();
         let login = || Error::needs_login("a", "ended").into();
         let report = failures(vec![("a", login()), ("b", ui::Cancelled.into())]);
-        assert!(report.result().unwrap_err().is::<ui::Cancelled>());
+        assert!(report.result(&hints).unwrap_err().is::<ui::Cancelled>());
     }
 
     /// Filtering by `--account` reads zero sign-in entries for filtered-out
