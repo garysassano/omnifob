@@ -834,6 +834,17 @@ impl App {
     ) -> anyhow::Result<Profile> {
         let pick = pick.into();
         let skipped = self.ensure_synced().await?;
+        self.select_prepared(pick, &skipped)
+    }
+
+    /// Resolves a profile query against the already-synced active cache,
+    /// without calling [`App::ensure_synced`] again.
+    pub(crate) fn select_prepared<'a>(
+        &self,
+        pick: impl Into<Pick<'a>>,
+        skipped: &Skipped,
+    ) -> anyhow::Result<Profile> {
+        let pick = pick.into();
         let mut query = pick.query;
         let mut from_directory = None;
         if query.is_none() && !pick.by_account() && pick.directory_default {
@@ -1059,7 +1070,7 @@ impl<'a> From<Option<&'a str>> for Pick<'a> {
 }
 
 impl Pick<'_> {
-    fn by_account(&self) -> bool {
+    pub(crate) fn by_account(&self) -> bool {
         self.account_id.is_some() || self.role.is_some()
     }
 
@@ -1186,9 +1197,9 @@ pub(crate) struct Skipped(Vec<SkippedEntry>);
 
 impl Skipped {
     /// Emits each skipped integration as a warning.
-    pub(crate) fn report(self) {
-        for entry in self.0 {
-            if let Some(run) = entry.run {
+    pub(crate) fn report(&self) {
+        for entry in &self.0 {
+            if let Some(run) = &entry.run {
                 tracing::warn!(
                     integration = entry.integration.as_str(),
                     run = run.as_str(),
