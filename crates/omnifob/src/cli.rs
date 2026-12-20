@@ -202,6 +202,16 @@ pub(crate) enum Command {
         /// Its new name: letters, digits, `.`, `_` and `-`
         new: String,
     },
+    /// Sign out of an integration and remove it from the config and local state
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// The integration; without it, pick one from a list
+        #[arg(add = ArgValueCandidates::new(integration_candidates))]
+        integration: Option<String>,
+        /// Skip the confirmation prompt (required without a terminal)
+        #[arg(short = 'y', long)]
+        yes: bool,
+    },
     /// Discover profiles (every integration when none is given)
     Sync {
         /// The integrations to discover; without them, every one

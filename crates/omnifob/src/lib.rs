@@ -21,6 +21,7 @@ mod login;
 mod login_ui;
 mod passphrase;
 mod picker;
+mod remove;
 mod rename;
 mod renew;
 mod shell;
@@ -678,6 +679,10 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
             .await?
         }
         Command::Rename { old, new } => app.rename(&old, &new).await?,
+        Command::Remove { integration, yes } => {
+            let integration = app.pick_integration(integration.as_deref(), "remove")?;
+            app.remove(&integration, yes).await?;
+        }
         Command::Sync {
             integrations,
             dry_run,
@@ -1001,9 +1006,10 @@ fn load_profiles(command: &Command) -> anyhow::Result<ProfileCache> {
         | Command::Status { .. }
         | Command::Logout { .. }
         | Command::Gh { .. }
-        // Renaming rewrites the cache; a damaged one is only discovered
-        // profiles, which the next sync finds again.
+        // Renaming or removing updates the cache; a damaged one is only
+        // discovered profiles, which the next sync finds again.
         | Command::Rename { .. }
+        | Command::Remove { .. }
         | Command::Revoke { all: true, .. } => true,
         _ => false,
     };

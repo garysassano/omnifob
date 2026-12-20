@@ -566,6 +566,23 @@ pub(crate) fn print_sign_out_failed(name: &str, err: &anyhow::Error) {
     }
 }
 
+/// Prints the integration removal confirmation cleanly at an interactive
+/// terminal, or a plain `fob:` line for scripts and agents.
+pub(crate) fn print_removed(name: &str, path: &std::path::Path) {
+    if interactive() {
+        let p = Palette::detect();
+        eprintln!(
+            "{}✓{} Removed integration {}{name}{}",
+            p.ok(),
+            p.reset(),
+            p.bold(),
+            p.reset(),
+        );
+    } else {
+        eprintln!("fob: removed integration '{name}' from {}", path.display());
+    }
+}
+
 /// Runs `fut` while animating a subtle single-line spinner on stderr when
 /// running interactively, then clears the spinner line cleanly when done.
 pub(crate) async fn with_spinner<T, Fut>(label: &str, fut: Fut) -> T

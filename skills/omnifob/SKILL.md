@@ -39,7 +39,7 @@ fob writes its errors and warnings to stderr, so leave `fob`'s stderr alone: no 
 ## Never
 
 - Print credentials: no `fob creds` (except `--format credential-process`, `fnox`, `k8s-exec` or `gcp-executable` inside the config of a tool that reads it), `fob env`, `fob use`, `fob console --print` or (over SSH, where copying goes through the terminal) `fob console --copy`, and no `env`, `printenv` or `echo $AWS_SECRET_ACCESS_KEY` inside `fob exec`. Under an agent, fob refuses the first ones; that refusal is not something to work around.
-- Change the user's setup unprompted: `fob login --force`, `fob logout`, `fob revoke`, `fob rename`, `fob add`, `fob shim`, `fob import ... --write`, `fob discover ... --write`, `fob export ... --write`, `fob cf add-template`, or edits to `~/.config/omnifob/config.toml` (including its `[agent]` section).
+- Change the user's setup unprompted: `fob login --force`, `fob logout`, `fob revoke`, `fob rename`, `fob remove`, `fob add`, `fob shim`, `fob import ... --write`, `fob discover ... --write`, `fob export ... --write`, `fob cf add-template`, or edits to `~/.config/omnifob/config.toml` (including its `[agent]` section).
 
 ## When fob says no
 

@@ -21,6 +21,7 @@ jiff = { version = "1.1.1", default-features = false, features = ["std"] }
 keyring-core = "1.1.0"
 serde_json = "1.0.157"
 tokio = "1.54.2"
+toml_edit = "0.25.22"
 tracing = "0.1.45"
 wiremock = "0.6.5"
 

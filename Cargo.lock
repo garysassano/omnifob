@@ -1986,6 +1986,7 @@ dependencies = [
  "open",
  "serde_json",
  "tokio",
+ "toml_edit",
  "tracing",
  "tracing-subscriber",
  "wiremock",
