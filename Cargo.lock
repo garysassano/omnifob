@@ -1980,6 +1980,7 @@ dependencies = [
  "dialoguer",
  "futures-util",
  "jiff",
+ "keyring-core",
  "libc",
  "omnifob-core",
  "open",
