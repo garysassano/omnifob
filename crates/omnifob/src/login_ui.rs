@@ -607,11 +607,11 @@ pub(crate) fn print_sign_out_failed(name: &str, err: &anyhow::Error) {
 
 /// Prints the integration addition confirmation cleanly at an interactive
 /// terminal, or a plain `fob:` line for scripts and agents.
-pub(crate) fn print_added(name: &str, kind: &str, path: &std::path::Path) {
+pub(crate) fn print_added(name: &str, provider: &str, kind: &str, path: &std::path::Path) {
     if interactive() {
         let p = Palette::detect();
         eprintln!(
-            "{}✓{} Added integration {}{name}{} {}— {kind}{}",
+            "{}✓{} Added integration {}{name}{} {}— {provider}{}",
             p.ok(),
             p.reset(),
             p.bold(),

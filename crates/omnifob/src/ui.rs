@@ -129,7 +129,7 @@ impl Palette {
     pub(crate) fn dot(self, tone: Tone) -> (&'static str, &'static str) {
         match tone {
             Tone::Good => ("●", self.ok()),
-            Tone::Warn => ("●", self.code()),
+            Tone::Warn => ("!", self.code()),
             Tone::Off => ("○", self.muted()),
         }
     }

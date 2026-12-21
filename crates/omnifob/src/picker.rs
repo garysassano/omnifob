@@ -25,6 +25,14 @@ pub(crate) enum Tone {
     Off,
 }
 
+/// A choice's state marker and optional trailing text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChoiceState {
+    tone: Tone,
+    text: String,
+    compact: Option<String>,
+}
+
 /// One row of a [`Picker`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Choice {
@@ -32,7 +40,7 @@ pub(crate) struct Choice {
     detail: String,
     keywords: String,
     tint: Option<Tint>,
-    state: Option<(Tone, String)>,
+    state: Option<ChoiceState>,
 }
 
 impl Choice {
@@ -64,9 +72,22 @@ impl Choice {
         self
     }
 
-    /// A last column with a coloured dot.
+    /// A left-side state marker with optional full text on the right.
     pub(crate) fn state(mut self, tone: Tone, text: impl Into<String>) -> Self {
-        self.state = Some((tone, text.into()));
+        self.state = Some(ChoiceState {
+            tone,
+            text: text.into(),
+            compact: None,
+        });
+        self
+    }
+
+    /// Shorter trailing state text used when the full text does not fit the
+    /// terminal width (an empty string shows only the left marker).
+    pub(crate) fn state_compact(mut self, compact: impl Into<String>) -> Self {
+        if let Some(state) = &mut self.state {
+            state.compact = Some(compact.into());
+        }
         self
     }
 }
@@ -342,8 +363,21 @@ impl Picker<'_> {
         page: usize,
         cols: usize,
     ) -> Vec<String> {
+        #[derive(Clone, Copy)]
+        enum StateMode {
+            Full,
+            Compact,
+            MarkerOnly,
+        }
+
+        let has_marker = choices.iter().any(|c| c.state.is_some());
+        let visible: Vec<&Choice> = if state.found.is_empty() {
+            choices.iter().collect()
+        } else {
+            state.found.iter().map(|&i| &choices[i]).collect()
+        };
         let width = |text: fn(&Choice) -> &str| {
-            choices
+            visible
                 .iter()
                 .map(|c| measure_text_width(text(c)))
                 .max()
@@ -351,19 +385,50 @@ impl Picker<'_> {
         };
         let name_width = width(|c| &c.name);
         let detail_width = width(|c| &c.detail);
-        // The dot alone where a state's text would be cut.
-        let state_width = choices
+        let full_state_width = visible
             .iter()
             .filter_map(|c| c.state.as_ref())
-            .map(|(_, text)| measure_text_width(text))
+            .map(|s| measure_text_width(&s.text))
             .max()
             .unwrap_or(0);
-        let detail_column = if detail_width > 0 {
-            3 + detail_width
-        } else {
-            0
+        let compact_state_width = visible
+            .iter()
+            .filter_map(|c| c.state.as_ref())
+            .map(|s| measure_text_width(s.compact.as_deref().unwrap_or(&s.text)))
+            .max()
+            .unwrap_or(0);
+        let has_compact_variant = visible
+            .iter()
+            .filter_map(|c| c.state.as_ref())
+            .any(|s| s.compact.is_some());
+
+        let prefix_width = 4 + if has_marker { 2 } else { 0 };
+        let row_width = |gap: usize, st_width: usize| {
+            let detail_col = if detail_width > 0 {
+                gap + detail_width
+            } else {
+                0
+            };
+            let state_col = if st_width > 0 { gap + st_width } else { 0 };
+            prefix_width + name_width + detail_col + state_col
         };
-        let state_fits = 4 + name_width + detail_column + 5 + state_width <= cols;
+
+        let (gap_width, state_mode) = if full_state_width == 0 {
+            let gap = if row_width(3, 0) <= cols { 3 } else { 2 };
+            (gap, StateMode::MarkerOnly)
+        } else if row_width(3, full_state_width) <= cols {
+            (3, StateMode::Full)
+        } else if row_width(2, full_state_width) <= cols {
+            (2, StateMode::Full)
+        } else if has_compact_variant && row_width(3, compact_state_width) <= cols {
+            (3, StateMode::Compact)
+        } else if has_compact_variant && row_width(2, compact_state_width) <= cols {
+            (2, StateMode::Compact)
+        } else {
+            let gap = if row_width(3, 0) <= cols { 3 } else { 2 };
+            (gap, StateMode::MarkerOnly)
+        };
+        let col_gap = " ".repeat(gap_width);
         let pad = |text: &str, to: usize| " ".repeat(to.saturating_sub(measure_text_width(text)));
         let divider = format!(
             "  {}{}{}",
@@ -410,32 +475,46 @@ impl Picker<'_> {
             } else {
                 (" ".to_string(), "")
             };
+            let marker = if has_marker {
+                match &choice.state {
+                    Some(st) => {
+                        let (dot, colour) = p.dot(st.tone);
+                        format!("{colour}{dot}{} ", p.reset())
+                    }
+                    None => "  ".to_string(),
+                }
+            } else {
+                String::new()
+            };
             let mut line = format!(
-                "  {arrow} {}",
+                "  {arrow} {marker}{}",
                 highlight(p, &choice.name, name_style, |i| marks.contains(&i))
             );
-            if detail_width > 0 {
+            let trailing_state = choice.state.as_ref().and_then(|st| {
+                let text = match state_mode {
+                    StateMode::Full => st.text.as_str(),
+                    StateMode::Compact => st.compact.as_deref().unwrap_or(st.text.as_str()),
+                    StateMode::MarkerOnly => "",
+                };
+                (!text.is_empty()).then_some((st.tone, text))
+            });
+            if detail_width > 0 && (!choice.detail.is_empty() || trailing_state.is_some()) {
                 let offset = choice.name.chars().count() + 1;
                 let tint = p.tint(choice.tint);
                 line.push_str(&format!(
-                    "{}   {}",
+                    "{}{col_gap}{}",
                     pad(&choice.name, name_width),
                     highlight(p, &choice.detail, &tint, |i| marks.contains(&(i + offset)))
                 ));
             }
-            if let Some((tone, text)) = &choice.state {
-                let (dot, colour) = p.dot(*tone);
+            if let Some((tone, text)) = trailing_state {
+                let (_, colour) = p.dot(tone);
                 let gap = if detail_width > 0 {
                     pad(&choice.detail, detail_width)
                 } else {
                     pad(&choice.name, name_width)
                 };
-                let text = if state_fits {
-                    format!(" {text}")
-                } else {
-                    String::new()
-                };
-                line.push_str(&format!("{gap}   {colour}{dot}{text}{}", p.reset()));
+                line.push_str(&format!("{gap}{col_gap}{colour}{text}{}", p.reset()));
             }
             lines.push(line);
         }
@@ -542,13 +621,16 @@ mod tests {
         vec![
             Choice::new("gh-work")
                 .detail("GitHub · octocat")
-                .state(Tone::Good, "signed in"),
+                .state(Tone::Good, "signed in")
+                .state_compact(""),
             Choice::new("acme")
                 .detail("AWS IAM Identity Center")
-                .state(Tone::Warn, "sign-in may have ended"),
+                .state(Tone::Warn, "sign-in may have ended")
+                .state_compact("check"),
             Choice::new("cf")
                 .detail("Cloudflare")
-                .state(Tone::Off, "signed out"),
+                .state(Tone::Off, "signed out")
+                .state_compact(""),
         ]
     }
 
@@ -572,18 +654,73 @@ mod tests {
         assert_eq!(
             lines[6..9],
             [
-                "    gh-work   GitHub · octocat          ● signed in",
-                "  › acme      AWS IAM Identity Center   ● sign-in may have ended",
-                "    cf        Cloudflare                ○ signed out",
+                "    ● gh-work   GitHub · octocat          signed in",
+                "  › ! acme      AWS IAM Identity Center   sign-in may have ended",
+                "    ○ cf        Cloudflare                signed out",
             ]
         );
     }
 
     #[test]
-    fn a_narrow_list_keeps_the_dot_of_each_state() {
+    fn a_narrow_list_keeps_the_left_marker_and_uses_compact_warning_text() {
         let choices = choices();
+        // At 50 cols full state text does not fit, so warnings compact to `check` while
+        // healthy and signed-out rows keep their left marker without trailing text.
         let lines = picker(true).lines(PLAIN, &choices, &State::new(&choices, &[], None), 3, 50);
-        assert_eq!(lines[7], "    acme      AWS IAM Identity Center   ●");
+        assert_eq!(
+            lines[6..9],
+            [
+                "  › ● gh-work   GitHub · octocat",
+                "    ! acme      AWS IAM Identity Center   check",
+                "    ○ cf        Cloudflare",
+            ]
+        );
+        // Even at 40 cols the left marker stays visible and never gets clipped.
+        let narrow = picker(true).lines(PLAIN, &choices, &State::new(&choices, &[], None), 3, 40);
+        assert!(narrow[6].starts_with("  › ● gh-work"), "{:?}", narrow[6]);
+        assert!(narrow[7].starts_with("    ! acme"), "{:?}", narrow[7]);
+        assert!(narrow[8].starts_with("    ○ cf"), "{:?}", narrow[8]);
+    }
+
+    #[test]
+    fn mixed_and_stateless_pickers_handle_marker_column_cleanly() {
+        // Mixed rows (like Cloudflare template permissions): blank marker cell for Done.
+        let mixed = vec![
+            Choice::new("Done").detail("save 1 permission"),
+            Choice::new("DNS")
+                .detail("zone")
+                .state(Tone::Good, "Zone DNS Edit"),
+            Choice::new("Workers").detail("account"),
+        ];
+        let lines = picker(true).lines(PLAIN, &mixed, &State::new(&mixed, &[], Some(0)), 3, 80);
+        assert_eq!(
+            lines[6..9],
+            [
+                "  ›   Done      save 1 permission",
+                "    ● DNS       zone                Zone DNS Edit",
+                "      Workers   account",
+            ]
+        );
+
+        // No state anywhere (like `fob add`): no blank marker column is reserved.
+        let stateless = vec![
+            Choice::new("AWS").detail("Identity Center · console · IAM user"),
+            Choice::new("Azure").detail("Entra ID"),
+        ];
+        let lines = picker(true).lines(
+            PLAIN,
+            &stateless,
+            &State::new(&stateless, &[], Some(0)),
+            2,
+            80,
+        );
+        assert_eq!(
+            lines[6..8],
+            [
+                "  › AWS     Identity Center · console · IAM user",
+                "    Azure   Entra ID",
+            ]
+        );
     }
 
     #[test]

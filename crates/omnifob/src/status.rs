@@ -9,8 +9,9 @@ use omnifob_core::{Integration, paths};
 use serde_json::json;
 
 use crate::App;
-use crate::login::provider_tint;
+use crate::login::{provider_name, provider_tint};
 use crate::picker::{Tint, Tone};
+use crate::ui::{Palette, pad, terminal_cols, width};
 
 /// How `fob check` reports.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -202,9 +203,11 @@ impl App {
                 synced.is_some(),
                 now,
             );
+            let provider = status_provider_label(integration, account.as_deref());
             rows.push(Row {
                 name,
                 kind: integration.kind(),
+                provider,
                 tint: provider_tint(integration),
                 state,
                 sign_in,
@@ -397,12 +400,25 @@ fn check_json(result: &Result<String, Failure>) -> serde_json::Value {
 struct Row<'a> {
     name: &'a str,
     kind: &'static str,
+    provider: String,
     tint: Option<Tint>,
     state: String,
     sign_in: SignIn,
     account: Option<String>,
     profiles: usize,
     synced_at: Option<Timestamp>,
+}
+
+/// Terminal provider label for `fob status`. Drops the configured GitHub
+/// username only when the observed signed-in account matches it so the
+/// username is not shown twice in the same entry.
+fn status_provider_label(integration: &Integration, observed_account: Option<&str>) -> String {
+    if let Integration::GitHub(config) = integration
+        && observed_account.is_some_and(|obs| obs.eq_ignore_ascii_case(&config.username))
+    {
+        return "GitHub".to_string();
+    }
+    provider_name(integration)
 }
 
 fn print_status_interactive(
@@ -412,15 +428,74 @@ fn print_status_interactive(
     rows: &[Row<'_>],
     now: Timestamp,
 ) -> anyhow::Result<()> {
-    let p = crate::ui::Palette::detect_stdout();
-    println!("{}Secrets{}  {secrets}", p.muted(), p.reset());
+    let config_path = paths::config_file()?;
+    let problems: Vec<String> = skills
+        .iter()
+        .filter_map(crate::skill::Copy::problem)
+        .collect();
+    let rendered = format_status_interactive(
+        secrets,
+        active,
+        &problems,
+        rows,
+        now,
+        &config_path,
+        Palette::detect_stdout(),
+        terminal_cols(),
+    );
+    print!("{rendered}");
+    Ok(())
+}
+
+/// Word-wraps `text` so each line fits within `max_cols` display cells when
+/// possible; an individual word wider than `max_cols` stays intact on its own
+/// line rather than splitting mid-token.
+fn wrap_words(text: &str, max_cols: usize) -> Vec<String> {
+    if max_cols == 0 || width(text) <= max_cols {
+        return vec![text.to_string()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        if current.is_empty() {
+            current.push_str(word);
+        } else if width(&current) + 1 + width(word) <= max_cols {
+            current.push(' ');
+            current.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+#[allow(clippy::too_many_arguments)]
+fn format_status_interactive(
+    secrets: &str,
+    active: Option<&(String, Option<Timestamp>)>,
+    problems: &[String],
+    rows: &[Row<'_>],
+    now: Timestamp,
+    config_path: &std::path::Path,
+    p: Palette,
+    cols: usize,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{}Secrets{}  {secrets}", p.muted(), p.reset());
     if let Some((id, expires_at)) = active {
         let until = match expires_at {
             Some(at) if *at <= now => " (expired)".to_string(),
             Some(at) => format!(" (expires in {})", age(at.duration_since(now))),
             None => String::new(),
         };
-        println!(
+        let _ = writeln!(
+            out,
             "{}Active{}   {}{id}{}{}{until}{}",
             p.muted(),
             p.reset(),
@@ -430,8 +505,9 @@ fn print_status_interactive(
             p.reset(),
         );
     }
-    for problem in skills.iter().filter_map(crate::skill::Copy::problem) {
-        println!(
+    for problem in problems {
+        let _ = writeln!(
+            out,
             "{}·{} {}{problem}{}",
             p.warn(),
             p.reset(),
@@ -440,32 +516,47 @@ fn print_status_interactive(
         );
     }
     if rows.is_empty() {
-        println!(
+        let _ = writeln!(
+            out,
             "\n{}· No integrations configured in {}{}",
             p.muted(),
-            paths::config_file()?.display(),
+            config_path.display(),
             p.reset(),
         );
-        return Ok(());
+        return out;
     }
-    println!();
-    let name_width = rows
-        .iter()
-        .map(|r| crate::ui::width(r.name))
-        .max()
-        .unwrap_or(0);
-    let kind_width = rows.iter().map(|r| r.kind.len()).max().unwrap_or(0);
-    let state_width = rows
-        .iter()
-        .map(|r| crate::ui::width(&r.state))
-        .max()
-        .unwrap_or(0);
+    out.push('\n');
+
+    let name_width = rows.iter().map(|r| width(r.name)).max().unwrap_or(0);
+    let provider_width = rows.iter().map(|r| width(&r.provider)).max().unwrap_or(0);
+    let state_width = rows.iter().map(|r| width(&r.state)).max().unwrap_or(0);
     let profiles_labels: Vec<String> = rows
         .iter()
         .map(|r| crate::profiles_count(r.profiles))
         .collect();
-    let profiles_width = profiles_labels.iter().map(|s| s.len()).max().unwrap_or(0);
-    for (row, profiles) in rows.iter().zip(&profiles_labels) {
+    let profiles_width = profiles_labels.iter().map(|s| width(s)).max().unwrap_or(0);
+    let synced_labels: Vec<String> = rows
+        .iter()
+        .map(|r| match r.synced_at {
+            Some(at) => format!("synced {} ago", age(now.duration_since(at))),
+            None => "not synced".to_string(),
+        })
+        .collect();
+    let meta_labels: Vec<String> = profiles_labels
+        .iter()
+        .zip(&synced_labels)
+        .map(|(profiles, synced)| format!("{} · {synced}", pad(profiles, profiles_width)))
+        .collect();
+    let meta_width = meta_labels.iter().map(|s| width(s)).max().unwrap_or(0);
+
+    // One aligned row per integration when the whole table fits; otherwise
+    // move diagnostic state onto indented continuation lines for every row.
+    let single_line_fits =
+        2 + name_width + 2 + provider_width + 2 + state_width + 2 + meta_width <= cols;
+    let heading_with_meta_fits = 2 + name_width + 2 + provider_width + 2 + meta_width <= cols;
+    let wrap_limit = cols.saturating_sub(4).max(16);
+
+    for (row, meta) in rows.iter().zip(&meta_labels) {
         let tone = match row.sign_in.standing(now) {
             Standing::SignedIn => Tone::Good,
             Standing::NeedsCheck => Tone::Warn,
@@ -473,38 +564,64 @@ fn print_status_interactive(
         };
         let (dot, dot_color) = p.dot(tone);
         let signed_out = tone == Tone::Off;
-        let name = crate::ui::pad(row.name, name_width);
-        let kind = crate::ui::pad(row.kind, kind_width);
-        let state = crate::ui::pad(&row.state, state_width);
-        let profiles = crate::ui::pad(profiles, profiles_width);
-        let synced = match row.synced_at {
-            Some(at) => format!("synced {} ago", age(now.duration_since(at))),
-            None => "not synced".to_string(),
-        };
+        let name = pad(row.name, name_width);
+        let provider = pad(&row.provider, provider_width);
         let name_color = if signed_out { p.muted() } else { p.bold() };
-        let kind_color = p.tint(row.tint);
+        let provider_color = p.tint(row.tint);
         let state_color = if signed_out { p.muted() } else { "" };
         let state_reset = if signed_out { p.reset() } else { "" };
-        println!(
-            "{dot_color}{dot}{} {name_color}{name}{}  {kind_color}{kind}{}  {state_color}{state}{state_reset}  {}{profiles} · {synced}{}",
-            p.reset(),
-            p.reset(),
-            p.reset(),
-            p.muted(),
-            p.reset(),
-        );
+
+        if single_line_fits {
+            let state = pad(&row.state, state_width);
+            let _ = writeln!(
+                out,
+                "{dot_color}{dot}{} {name_color}{name}{}  {provider_color}{provider}{}  {state_color}{state}{state_reset}  {}{meta}{}",
+                p.reset(),
+                p.reset(),
+                p.reset(),
+                p.muted(),
+                p.reset(),
+            );
+        } else if heading_with_meta_fits {
+            let _ = writeln!(
+                out,
+                "{dot_color}{dot}{} {name_color}{name}{}  {provider_color}{provider}{}  {}{meta}{}",
+                p.reset(),
+                p.reset(),
+                p.reset(),
+                p.muted(),
+                p.reset(),
+            );
+            for line in wrap_words(&row.state, wrap_limit) {
+                let _ = writeln!(out, "    {state_color}{line}{state_reset}");
+            }
+        } else {
+            let _ = writeln!(
+                out,
+                "{dot_color}{dot}{} {name_color}{name}{}  {provider_color}{}{}",
+                p.reset(),
+                p.reset(),
+                row.provider,
+                p.reset(),
+            );
+            let _ = writeln!(out, "    {}{}{}", p.muted(), meta.trim(), p.reset());
+            for line in wrap_words(&row.state, wrap_limit) {
+                let _ = writeln!(out, "    {state_color}{line}{state_reset}");
+            }
+        }
     }
     if rows
         .iter()
         .any(|row| row.sign_in.standing(now) == Standing::NeedsCheck)
     {
-        println!(
-            "\n{}· Sign-ins that renew \"if still open\" may have ended since; `fob check` asks the providers.{}",
+        let _ = writeln!(
+            out,
+            "\n{}· Run `fob check` to see whether these sessions can still renew.{}",
             p.muted(),
             p.reset(),
         );
     }
-    Ok(())
+    out
 }
 
 /// The profile `fob use` made active in this shell, and when its
@@ -652,5 +769,84 @@ mod tests {
         assert_eq!(age(s(61)), "1m");
         assert_eq!(age(s(3 * 3600 + 5)), "3h");
         assert_eq!(age(s(2 * 86400 + 7)), "2d");
+    }
+
+    #[test]
+    fn status_provider_label_deduplicates_matching_github_username_only() {
+        let config = omnifob_core::Config::parse(
+            "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n",
+        )
+        .unwrap();
+        let gh = &config.integrations["gh"];
+        assert_eq!(status_provider_label(gh, Some("octocat")), "GitHub");
+        assert_eq!(status_provider_label(gh, Some("OctoCat")), "GitHub");
+        assert_eq!(status_provider_label(gh, Some("other")), "GitHub · octocat");
+        assert_eq!(status_provider_label(gh, None), "GitHub · octocat");
+    }
+
+    #[test]
+    fn format_status_interactive_adapts_to_width_and_uses_warning_marker() {
+        let now: Timestamp = "2026-12-21T12:00:00Z".parse().unwrap();
+        let plain = Palette {
+            styled: false,
+            truecolor: false,
+        };
+        let rows = vec![
+            Row {
+                name: "cf",
+                kind: "cloudflare",
+                provider: "Cloudflare".into(),
+                tint: None,
+                state: "signed out (run `fob login cf`)".into(),
+                sign_in: SignIn::SignedOut(SignedOutReason::NotSignedIn),
+                account: None,
+                profiles: 20,
+                synced_at: Some(now - jiff::SignedDuration::from_hours(48)),
+            },
+            Row {
+                name: "work",
+                kind: "aws-sso",
+                provider: "AWS IAM Identity Center".into(),
+                tint: None,
+                state:
+                    "token expired 2h ago; renews on next use if the portal session is still open"
+                        .into(),
+                sign_in: SignIn::Session {
+                    expires_at: now - jiff::SignedDuration::from_hours(2),
+                    refreshable: true,
+                },
+                account: None,
+                profiles: 3,
+                synced_at: Some(now - jiff::SignedDuration::from_hours(4)),
+            },
+        ];
+        let path = std::path::Path::new("/tmp/config.toml");
+
+        // 80 columns: moves long diagnostics onto indented continuation lines and shows `!` warning.
+        let at_80 = format_status_interactive("keyutils", None, &[], &rows, now, path, plain, 80);
+        assert!(at_80.contains("○ cf"), "{at_80}");
+        assert!(at_80.contains("! work  AWS IAM Identity Center"), "{at_80}");
+        assert!(at_80.contains("\n    token expired 2h ago;"), "{at_80}");
+        assert!(at_80.contains("· Run `fob check`"), "{at_80}");
+        for line in at_80.lines() {
+            assert!(width(line) <= 80, "overflow at 80: {line:?}");
+        }
+
+        // 40 columns: splits metadata onto its own continuation line too.
+        let at_40 = format_status_interactive("keyutils", None, &[], &rows, now, path, plain, 40);
+        assert!(
+            at_40.contains("\n    20 profiles · synced 2d ago\n"),
+            "{at_40}"
+        );
+        assert!(at_40.contains("\n    signed out"), "{at_40}");
+
+        // 160 columns: fits every integration onto one aligned line.
+        let at_160 = format_status_interactive("keyutils", None, &[], &rows, now, path, plain, 160);
+        assert!(
+            at_160.lines().any(|l| l.starts_with("! work")
+                && l.contains("token expired 2h ago")
+                && l.contains("3 profiles")),
+            "{at_160}"
+        );
     }
 }

@@ -1183,25 +1183,48 @@ impl App {
                         .map(|p| p.id.split('/').map(str::to_string).collect())
                         .collect(),
                 );
-                let details = aligned(
-                    candidates
-                        .iter()
-                        .map(|p| {
-                            let found = labels::of(&self.config, p);
+                let mut per_integration_details: HashMap<&str, Vec<(usize, Vec<String>)>> =
+                    HashMap::new();
+                for (i, p) in candidates.iter().enumerate() {
+                    let found = labels::of(&self.config, p);
+                    let mark = |source: labels::Source| {
+                        if source == labels::Source::Name {
+                            "?"
+                        } else {
+                            ""
+                        }
+                    };
+                    per_integration_details
+                        .entry(p.integration.as_str())
+                        .or_default()
+                        .push((
+                            i,
                             vec![
                                 p.target.account_id().unwrap_or_default().to_string(),
-                                found.env.map(|(env, _)| env).unwrap_or_default(),
+                                found
+                                    .env
+                                    .map(|(env, src)| format!("{env}{}", mark(src)))
+                                    .unwrap_or_default(),
                                 found
                                     .access
-                                    .map(|(access, _)| access.as_str().to_string())
+                                    .map(|(access, src)| {
+                                        format!("{}{}", access.as_str(), mark(src))
+                                    })
                                     .unwrap_or_default(),
                                 self.via_profile(p)
                                     .map(|via| format!("via {via}"))
                                     .unwrap_or_default(),
-                            ]
-                        })
-                        .collect(),
-                );
+                            ],
+                        ));
+                }
+                let mut details = vec![String::new(); candidates.len()];
+                for group in per_integration_details.into_values() {
+                    let indices: Vec<usize> = group.iter().map(|(i, _)| *i).collect();
+                    let cols: Vec<Vec<String>> = group.into_iter().map(|(_, c)| c).collect();
+                    for (i, line) in indices.into_iter().zip(aligned(cols)) {
+                        details[i] = line;
+                    }
+                }
                 let choices: Vec<Choice> = candidates
                     .iter()
                     .zip(names.into_iter().zip(details))
@@ -1216,6 +1239,7 @@ impl App {
                                     .and_then(provider_tint),
                             )
                             .state(state.tone(), state.describe())
+                            .state_compact(state.short_describe())
                     })
                     .collect();
                 let picked = Picker {
@@ -1381,6 +1405,14 @@ impl SignInState {
             SignInState::NeedsCheck => "sign-in may have ended",
             SignInState::SignedOut => "signed out",
             SignInState::Unknown => "sign-in unreadable",
+        }
+    }
+
+    pub(crate) fn short_describe(self) -> &'static str {
+        match self {
+            SignInState::SignedIn | SignInState::SignedOut => "",
+            SignInState::NeedsCheck => "check",
+            SignInState::Unknown => "unreadable",
         }
     }
 }
