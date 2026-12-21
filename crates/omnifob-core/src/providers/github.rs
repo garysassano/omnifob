@@ -43,6 +43,20 @@ fn scopes(config: &GitHubConfig) -> Vec<&str> {
     scopes
 }
 
+// Keep account key enrollment separate from credentials handed to tools.
+// Check the reported grants too: removing extra_scopes leaves a token intact.
+fn check_agent_scopes(scopes: &[String]) -> anyhow::Result<()> {
+    if crate::Context::current().agent().is_some()
+        && ["write:ssh_signing_key", "write:public_key", "write:gpg_key"]
+            .iter()
+            .any(|wanted| scope_granted(scopes, wanted))
+    {
+        return Err(crate::Coded::new(crate::Code::NotOpenToAgents,
+            "GitHub key management is not open to agents. Ask the user to replace the token with one without write or admin access to SSH or GPG keys").into());
+    }
+    Ok(())
+}
+
 /// The hosts whose git credentials are a github.com account's: gists are
 /// git repositories too.
 const GIT_HOSTS: &[&str] = &["github.com", "gist.github.com"];
@@ -251,6 +265,7 @@ async fn start_device(
         #[serde(default)]
         interval: Option<u64>,
     }
+    check_agent_scopes(&config.extra_scopes)?;
     let mut scope = scopes(config);
     // Not a scope GitHub lists on the token: it asks for one that expires
     // and comes with a refresh token.
@@ -761,6 +776,7 @@ async fn keep_token(
             account.login
         );
     }
+    check_agent_scopes(account.scopes.as_deref().unwrap_or_default())?;
     account.expires_at = expires_at.or(account.expires_at);
     if config.sign_in == GitHubSignIn::Oauth && config.expiring_tokens {
         let missing = match (account.expires_at.is_some(), refresh.is_some()) {
@@ -943,8 +959,22 @@ pub async fn discover(integration: &str, config: &GitHubConfig) -> Result<Vec<Pr
     )])
 }
 
-pub async fn credentials(integration: &str, config: &GitHubConfig) -> Result<Credentials> {
+async fn for_tool(integration: &str, config: &GitHubConfig) -> Result<Stored> {
     let stored = fresh(integration, config).await?;
+    if let Some(scopes) = &stored.scopes {
+        check_agent_scopes(scopes)?;
+    } else if crate::Context::current().agent().is_some()
+        && !(config.token_kind() == GitHubTokenKind::FineGrained
+            && token_kind(&stored.token) == "fine-grained token")
+    {
+        return Err(anyhow::Error::from(crate::Coded::new(crate::Code::NotOpenToAgents,
+            format!("GitHub did not report scopes for '{integration}'. Ask the user to check the token and sign in again")).with("integration", integration)).into());
+    }
+    Ok(stored)
+}
+
+pub async fn credentials(integration: &str, config: &GitHubConfig) -> Result<Credentials> {
+    let stored = for_tool(integration, config).await?;
     let env: BTreeMap<String, String> = TOKEN_VARS
         .iter()
         .map(|var| (var.to_string(), stored.token.clone()))
@@ -1008,6 +1038,7 @@ fn from_now(seconds: Option<i64>) -> Option<jiff::Timestamp> {
 async fn renew(integration: &str, config: &GitHubConfig) -> Result<Stored> {
     #[derive(Deserialize)]
     struct RefreshResponse {
+        scope: Option<String>,
         #[serde(default)]
         access_token: Option<String>,
         #[serde(default)]
@@ -1046,10 +1077,7 @@ async fn renew(integration: &str, config: &GitHubConfig) -> Result<Stored> {
         ));
     };
     let refresh = current.refresh_token.clone().unwrap_or_default();
-    let renewed: std::result::Result<
-        (String, Option<jiff::Timestamp>, Option<Refresh>),
-        RefreshError,
-    > = async {
+    let renewed: std::result::Result<_, RefreshError> = async {
         let response = crate::http::client()
             .post(format!("{}/login/oauth/access_token", web_base()))
             .header("Accept", "application/json")
@@ -1101,11 +1129,17 @@ async fn renew(integration: &str, config: &GitHubConfig) -> Result<Stored> {
                 token,
                 expires_at: from_now(tokens.refresh_token_expires_in),
             });
-        Ok((token, from_now(tokens.expires_in), next_refresh))
+        let scopes = tokens.scope.map(|s| {
+            s.split([',', ' '])
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        });
+        Ok((token, from_now(tokens.expires_in), next_refresh, scopes))
     }
     .await;
     match renewed {
-        Ok((token, expires_at, next_refresh)) => {
+        Ok((token, expires_at, next_refresh, scopes)) => {
             let (refresh_token, refresh_expires_at) = match next_refresh {
                 Some(r) => (Some(r.token), r.expires_at),
                 None => (current.refresh_token, current.refresh_expires_at),
@@ -1113,7 +1147,7 @@ async fn renew(integration: &str, config: &GitHubConfig) -> Result<Stored> {
             let updated = Stored {
                 token,
                 login: current.login,
-                scopes: current.scopes,
+                scopes: scopes.or(current.scopes),
                 expires_at: expires_at.or(current.expires_at),
                 refresh_token,
                 refresh_expires_at,
@@ -1310,7 +1344,7 @@ pub async fn git_credential(
     integration: &str,
     config: &GitHubConfig,
 ) -> Result<(String, Option<jiff::Timestamp>)> {
-    let stored = fresh(integration, config).await?;
+    let stored = for_tool(integration, config).await?;
     Ok((stored.token, stored.expires_at))
 }
 

@@ -155,6 +155,37 @@ async fn git_gets_each_github_accounts_token_from_fob() {
         stderr.contains("client/jdoe-client/github is not open to agents"),
         "{stderr}"
     );
+    // A previous sign-in can still have more scopes than the config asks for.
+    for grant in [
+        "admin:ssh_signing_key",
+        "write:ssh_signing_key",
+        "write:gpg_key",
+        "admin:public_key",
+    ] {
+        fob.put_secret(
+            "github/me/token",
+            &json!({
+                "token":"dummy", "login":"octocat", "sign_in":"token", "scopes":["repo",grant]
+            }),
+        );
+        let (stdout, stderr) = as_agent("protocol=https\nhost=github.com\nusername=octocat\n\n");
+        assert_eq!(stdout, "quit=1\n");
+        assert!(
+            stderr.contains("key management is not open to agents"),
+            "{stderr}"
+        );
+        let result = fob.run_as_agent(&["exec", "me/octocat/github", "--", "never-run"]);
+        assert!(
+            texts(&result).1.contains("not_open_to_agents"),
+            "{:?}",
+            texts(&result)
+        );
+        assert!(
+            ask("protocol=https\nhost=github.com\nusername=octocat\n\n")
+                .0
+                .contains("password=")
+        );
+    }
 }
 
 /// `fob gh` runs gh as the account for the repository the command acts on:
@@ -175,7 +206,11 @@ async fn gh_runs_as_the_account_for_the_repository_it_acts_on() {
         Mock::given(method("GET"))
             .and(path("/user"))
             .and(wiremock::matchers::header("Authorization", auth.as_str()))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "login": login })))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("X-OAuth-Scopes", "repo, read:ssh_signing_key")
+                    .set_body_json(json!({ "login": login })),
+            )
             .mount(&server)
             .await;
         Mock::given(method("GET"))
@@ -1360,4 +1395,17 @@ async fn expiring_tokens_switches_on_next_two_step_login() {
         .filter(|r| r.url.path() == "/login/device/code")
         .count();
     assert_eq!(starts_after, 4);
+}
+
+#[test]
+fn an_agent_cannot_start_a_device_login_for_key_management() {
+    let fob = Fob::new("github-key-grant").with_var("OMNIFOB_GITHUB_WEB", "http://127.0.0.1:1");
+    fob.write_config("[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\nextra_scopes = [\"write:ssh_signing_key\"]\n");
+    let output = fob.run_as_agent(&["login", "gh", "--start", "--no-browser"]);
+    assert!(!output.status.success());
+    assert!(
+        texts(&output)
+            .1
+            .contains("key management is not open to agents")
+    );
 }
