@@ -112,3 +112,9 @@ Its Azure Repos provider gets a Microsoft Entra ID token for the Azure DevOps re
 ## Git over HTTPS
 
 GitHub ignores the username when the password is a token: `x-access-token`, the account's login and an empty URL username all authenticated a dry-run push with an OAuth token (checked live on 2026-10-09).
+
+### Account key grants under agents
+
+The [SSH signing key endpoints](https://docs.github.com/en/rest/users/ssh-signing-keys) document the `read:ssh_signing_key`, `write:ssh_signing_key` and `admin:ssh_signing_key` scopes missing from the general scope table. The CLI's [key upload](https://cli.github.com/manual/gh_ssh-key_add) distinguishes signing from authentication. Neither kind of upload belongs in the credentials used for routine repository work. The same applies to GPG enrollment.
+
+For agents, fob checks requested device grants, grants reported by GitHub at sign-in and the stored scopes before giving credentials to git, gh or other tools. Renewal updates scopes when the server reports them. Removing a request from configuration cannot narrow an existing token. Fine-grained token permissions cannot be inferred from OAuth scopes. Review those permissions on GitHub before granting an agent access.

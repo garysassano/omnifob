@@ -33,6 +33,8 @@ The skill names the fob release it describes (`metadata.fob-version`). `fob stat
 
 ## What changes under an agent
 
+GitHub credentials with SSH authentication, SSH signing or GPG key write or admin scopes are refused, even after removing those scopes from `extra_scopes`. Replace the credential in a trusted terminal. Tokens without reported scopes are refused too, except for an explicitly configured fine-grained personal access token. Review its account permissions on GitHub and leave key management disabled. GitHub does not report those permissions in its scope header.
+
 fob recognises agents by the variables they set: `AI_AGENT`, which several agents set, and `CLAUDECODE`, `CODEX_SANDBOX`, `CODEX_THREAD_ID`, `GEMINI_CLI`, `CURSOR_AGENT`, `COPILOT_AGENT_SESSION_ID`, `COPILOT_CLI`, `OPENCODE`, `CRUSH`, `QWEN_CODE`, `CLINE_ACTIVE`, `GOOSE_TERMINAL`, `PI_CODING_AGENT`, `ANTIGRAVITY_AGENT`. Set `OMNIFOB_AGENT=1` for another agent, such as Aider or Windsurf, which set none, or `OMNIFOB_AGENT=0` to turn this off. Under an agent, fob:
 
 - **Does not print credentials**: `fob creds` (JSON), `fob env` and `fob console --print` refuse and point to `fob exec`. `--format credential-process`, `fnox`, `k8s-exec` and `gcp-executable` still work, because the AWS SDKs, fnox, kubectl and Google's libraries run them inside the agent's commands and read the output themselves.

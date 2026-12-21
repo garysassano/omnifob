@@ -234,6 +234,10 @@ pub const OAUTH_SCOPES: &[(&str, Option<&str>)] = &[
     ("admin:public_key", None),
     ("write:public_key", Some("admin:public_key")),
     ("read:public_key", Some("write:public_key")),
+    // Documented on the SSH signing keys REST endpoints.
+    ("admin:ssh_signing_key", None),
+    ("write:ssh_signing_key", Some("admin:ssh_signing_key")),
+    ("read:ssh_signing_key", Some("write:ssh_signing_key")),
     ("admin:org_hook", None),
     ("gist", None),
     ("notifications", None),
@@ -380,6 +384,15 @@ mod tests {
         let error = github("host = \"ghe.example.com\"").unwrap_err();
         assert!(error.contains("unknown field `host`"), "{error}");
         assert!(github("extra_scopes = [\"user\", \"read:project\"]").is_ok());
+        assert!(github("extra_scopes = [\"write:ssh_signing_key\"]").is_ok());
+        assert!(scope_granted(
+            &["admin:ssh_signing_key".into()],
+            "read:ssh_signing_key"
+        ));
+        assert!(!scope_granted(
+            &["admin:public_key".into()],
+            "write:ssh_signing_key"
+        ));
         assert!(github("sign_in = \"token\"\nextra_scopes = [\"user\"]").is_ok());
         let error = github("extra_scopes = [\"users\"]").unwrap_err();
         assert!(
