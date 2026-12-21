@@ -738,7 +738,7 @@ fn add_aws_picker_matches_direct_commands_with_print_and_scratch_config() {
         let mut t = Terminal::run_piped_stdout(fob.command(base_args), 100);
         if via_top_level {
             t.wait_for("What do you want to add?", 1);
-            t.type_in("\r");
+            t.type_in("aws\r");
         }
         t.wait_for("How do you sign in to AWS?", 1);
         t.type_in("\r");
@@ -763,7 +763,7 @@ fn add_aws_picker_matches_direct_commands_with_print_and_scratch_config() {
         let mut t = Terminal::run_piped_stdout(fob.command(base_args), 100);
         if via_top_level {
             t.wait_for("What do you want to add?", 1);
-            t.type_in("\r");
+            t.type_in("aws\r");
         }
         t.wait_for("How do you sign in to AWS?", 1);
         t.type_in("\x1b[B\r");
@@ -784,7 +784,7 @@ fn add_aws_picker_matches_direct_commands_with_print_and_scratch_config() {
         let mut t = Terminal::run_piped_stdout(fob.command(base_args), 100);
         if via_top_level {
             t.wait_for("What do you want to add?", 1);
-            t.type_in("\r");
+            t.type_in("aws\r");
         }
         t.wait_for("How do you sign in to AWS?", 1);
         t.type_in("\x1b[B\x1b[B\r");
@@ -828,7 +828,7 @@ fn add_aws_picker_matches_direct_commands_with_print_and_scratch_config() {
     direct_fob.ok(&["add", "aws-iam", "--region", "us-east-1"]);
     let mut t = Terminal::run(fob.command(&["add"]), 100);
     t.wait_for("What do you want to add?", 1);
-    t.type_in("\r");
+    t.type_in("aws\r");
     t.wait_for("How do you sign in to AWS?", 1);
     t.type_in("\x1b[B\x1b[B\r");
     t.wait_for("Region for STS and AWS_REGION", 1);
@@ -864,7 +864,7 @@ fn add_aws_picker_cancellation_validation_search_sort_and_agent_pty() {
 
     let mut t = Terminal::run(fob.command(&["add"]), 100);
     t.wait_for("What do you want to add?", 1);
-    t.type_in("\r");
+    t.type_in("aws\r");
     t.wait_for("How do you sign in to AWS?", 1);
     t.type_in("\x1b");
     assert!(!t.child.wait().unwrap().success());
@@ -935,11 +935,11 @@ fn add_aws_picker_cancellation_validation_search_sort_and_agent_pty() {
         "[integrations.console]\ntype = \"aws-login\"\nlogin_region = \"eu-west-1\"\n"
     );
 
-    // Sorting (`Tab`) and selecting a token preset still picks the exact right entry.
+    // Sorting (`Tab`) switches to type order and selecting a token preset still picks the exact right entry.
     let mut t = Terminal::run_piped_stdout(fob.command(&["add", "--print"]), 100);
     t.wait_for("What do you want to add?", 1);
     t.type_in("\t");
-    t.wait_for("Sorted by name.", 1);
+    t.wait_for("Sorted by type.", 1);
     t.type_in("hetzner\r");
     t.wait_for("Name (the first part of its profile ids)", 1);
     t.type_in("\r");
@@ -1156,4 +1156,37 @@ async fn remove_interactive_picker_and_confirmation() {
             .contains("[integrations.acme]")
     );
     assert!(!fob.secret("aws-sso/acme/token").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn add_interactive_picker_is_sorted_and_uses_login_ui_styling() {
+    let fob = Fob::new("add-tty");
+    let mut t = Terminal::run(fob.command(&["add"]), 110);
+    t.wait_for("What do you want to add?", 1);
+    let picker_text = dialoguer::console::strip_ansi_codes(&t.text()).into_owned();
+    assert!(
+        picker_text.contains("Sorted by name.")
+            && picker_text.contains("AWS")
+            && picker_text.contains("Identity Center · console · IAM user")
+            && !picker_text.contains("Cloudflare, in the browser"),
+        "{picker_text}"
+    );
+    // Filter by preset name, pick Hetzner Cloud, accept default name, decline sign-in now.
+    t.type_in("hetzner");
+    t.wait_for("token · hetzner", 1);
+    t.type_in("\r");
+    t.wait_for("Name (the first part of its profile ids)", 1);
+    t.type_in("\r");
+    t.wait_for("Sign in to 'hetzner' now?", 1);
+    t.type_in("n\r");
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    t.wait_for("when ready to sign in", 1);
+    let shown = dialoguer::console::strip_ansi_codes(&t.text()).into_owned();
+    assert!(
+        shown.contains("✓ Added integration hetzner — token")
+            && shown.contains("  Run `fob login hetzner` when ready to sign in")
+            && !shown.contains("fob: added 'hetzner'"),
+        "{shown}"
+    );
 }

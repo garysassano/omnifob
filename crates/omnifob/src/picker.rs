@@ -30,6 +30,7 @@ pub(crate) enum Tone {
 pub(crate) struct Choice {
     name: String,
     detail: String,
+    keywords: String,
     tint: Option<Tint>,
     state: Option<(Tone, String)>,
 }
@@ -39,6 +40,7 @@ impl Choice {
         Self {
             name: name.into(),
             detail: String::new(),
+            keywords: String::new(),
             tint: None,
             state: None,
         }
@@ -47,6 +49,12 @@ impl Choice {
     /// A second column, which typing filters by too.
     pub(crate) fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = detail.into();
+        self
+    }
+
+    /// Extra search terms that match when typing without cluttering the row.
+    pub(crate) fn keywords(mut self, keywords: impl Into<String>) -> Self {
+        self.keywords = keywords.into();
         self
     }
 
@@ -180,9 +188,13 @@ impl State {
 /// one (1), which beats text anywhere (2). Capitals start words too, as in
 /// `ReadOnly`.
 fn matches(choice: &Choice, query: &str) -> Option<(u8, Vec<usize>)> {
-    let text: Vec<char> = format!("{} {}", choice.name, choice.detail)
-        .chars()
-        .collect();
+    let text: Vec<char> = if choice.keywords.is_empty() {
+        format!("{} {}", choice.name, choice.detail)
+    } else {
+        format!("{} {} {}", choice.name, choice.detail, choice.keywords)
+    }
+    .chars()
+    .collect();
     let lower = |c: char| c.to_lowercase().next().unwrap_or(c);
     let boundary = |at: usize| {
         at == 0
@@ -608,6 +620,20 @@ mod tests {
         assert_eq!(found("octocat"), [0]);
         assert!(found("acme octocat").is_empty());
         assert!(found("acemc").is_empty());
+
+        let with_kw = [
+            Choice::new("AWS")
+                .detail("Identity Center")
+                .keywords("aws-sso aws-login"),
+            Choice::new("GitHub").detail("OAuth").keywords("gh git"),
+        ];
+        let mut state = State::new(&with_kw, &[], None);
+        state.query = "aws-sso".to_string();
+        state.filter(&with_kw, &[]);
+        assert_eq!(state.found, [0]);
+        state.query = "gh".to_string();
+        state.filter(&with_kw, &[]);
+        assert_eq!(state.found, [1]);
     }
 
     #[test]

@@ -11,8 +11,9 @@ use omnifob_core::providers::token::{self, AuthScheme, Preset};
 
 use crate::cli::{AddOauthApp, AddSignIn};
 use crate::files::FileEdit;
-use crate::picker::{Choice, Picker, Sort};
-use crate::{App, interactive, ui};
+use crate::login::kind_tint;
+use crate::picker::{Choice, Picker, Sort, Tint};
+use crate::{App, interactive, login_ui, ui};
 
 /// One AWS sign-in method offered by `fob add` and `fob add aws`.
 struct AwsMethod {
@@ -26,29 +27,54 @@ const AWS_METHODS: &[AwsMethod] = &[
     AwsMethod {
         kind: "aws-sso",
         name: "IAM Identity Center",
-        detail: "access portal URL (aws-sso)",
+        detail: "access portal URL · aws-sso",
     },
     AwsMethod {
         kind: "aws-login",
         name: "AWS console sign-in",
-        detail: "as with `aws login` (aws-login)",
+        detail: "browser session · aws-login",
     },
     AwsMethod {
         kind: "aws-iam",
         name: "IAM user",
-        detail: "access key (aws-iam)",
+        detail: "access key · aws-iam",
     },
 ];
 
-/// Non-AWS integration types `fob add` writes, with what each signs in to.
-const OTHER_KINDS: &[(&str, &str)] = &[
-    ("gcp", "Google Cloud"),
-    ("azure", "Azure (Entra ID)"),
-    (
-        "cloudflare",
-        "Cloudflare, in the browser or with a bootstrap token",
-    ),
-    ("github", "GitHub account, for gh, git and other tools"),
+struct OtherKind {
+    kind: &'static str,
+    label: &'static str,
+    detail: &'static str,
+    keywords: &'static str,
+}
+
+/// Non-AWS integration types `fob add` writes, with clean picker copy and
+/// hidden search keywords.
+const OTHER_KINDS: &[OtherKind] = &[
+    OtherKind {
+        kind: "gcp",
+        label: "Google Cloud",
+        detail: "OAuth",
+        keywords: "gcp",
+    },
+    OtherKind {
+        kind: "azure",
+        label: "Azure",
+        detail: "Entra ID",
+        keywords: "azure",
+    },
+    OtherKind {
+        kind: "cloudflare",
+        label: "Cloudflare",
+        detail: "OAuth · bootstrap token",
+        keywords: "cloudflare",
+    },
+    OtherKind {
+        kind: "github",
+        label: "GitHub",
+        detail: "OAuth · personal token",
+        keywords: "github gh git",
+    },
 ];
 
 /// The kind names and descriptions for shell completion of `fob add`.
@@ -56,7 +82,7 @@ pub(crate) fn completion_kinds() -> Vec<(&'static str, &'static str)> {
     let mut kinds = Vec::with_capacity(1 + AWS_METHODS.len() + OTHER_KINDS.len());
     kinds.push(("aws", "AWS (pick a sign-in method)"));
     kinds.extend(AWS_METHODS.iter().map(|m| (m.kind, m.name)));
-    kinds.extend(OTHER_KINDS.iter().copied());
+    kinds.extend(OTHER_KINDS.iter().map(|k| (k.kind, k.label)));
     kinds
 }
 
@@ -64,7 +90,7 @@ fn concrete_kind_names() -> String {
     AWS_METHODS
         .iter()
         .map(|m| m.kind)
-        .chain(OTHER_KINDS.iter().map(|(k, _)| *k))
+        .chain(OTHER_KINDS.iter().map(|k| k.kind))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -131,8 +157,8 @@ impl Kind {
         if let Some(method) = AWS_METHODS.iter().find(|m| m.kind == kind) {
             return Ok(Kind::Type(method.kind));
         }
-        if let Some((name, _)) = OTHER_KINDS.iter().find(|(k, _)| *k == kind) {
-            return Ok(Kind::Type(name));
+        if let Some(other) = OTHER_KINDS.iter().find(|k| k.kind == kind) {
+            return Ok(Kind::Type(other.kind));
         }
         if let Some(preset) = token::PRESETS.iter().find(|p| p.name == kind) {
             return Ok(Kind::Token(preset));
@@ -544,9 +570,12 @@ fn keys(
                 }
             } else {
                 if args.client_id.is_none() && ask.interactive {
+                    let p = ui::Palette::detect();
                     eprintln!(
-                        "fob: a browser sign-in needs an OAuth client registered in your Cloudflare \
-                         account once; docs/guides/cloudflare.md#the-oauth-client shows how"
+                        "  {}A browser sign-in needs an OAuth client registered in your Cloudflare \
+                         account once; docs/guides/cloudflare.md#the-oauth-client shows how{}",
+                        p.muted(),
+                        p.reset(),
                     );
                 }
                 push(
@@ -658,11 +687,7 @@ impl App {
         let path = edit.path().to_path_buf();
         let text = add_integration(edit.text(), &name, kind.type_name(), &keys)?;
         self.config = edit.save_config(&text)?;
-        eprintln!(
-            "fob: added '{name}' ({}) to {}",
-            kind.type_name(),
-            path.display()
-        );
+        login_ui::print_added(&name, kind.type_name(), &path);
 
         let sign_in = args.login
             || (interactive
@@ -674,7 +699,7 @@ impl App {
             self.login(&name, false, false, false, false, false).await?;
             self.sync(std::slice::from_ref(&name), false, false).await?;
         } else {
-            eprintln!("fob: run `fob login {name}` to sign in");
+            login_ui::print_login_hint(&name);
         }
         Ok(())
     }
@@ -718,9 +743,18 @@ const NOTHING_ADDED: &str = "Cancelled; nothing was added.";
 /// Asks `question` with a few fixed answers, each a name and what it means,
 /// and returns the index of the one picked. The answer stays on screen.
 fn ask_choice(title: &str, question: &str, answers: &[(&str, &str)]) -> anyhow::Result<usize> {
+    ask_tinted_choice(title, question, answers, None)
+}
+
+fn ask_tinted_choice(
+    title: &str,
+    question: &str,
+    answers: &[(&str, &str)],
+    tint: Option<Tint>,
+) -> anyhow::Result<usize> {
     let choices: Vec<Choice> = answers
         .iter()
-        .map(|(name, meaning)| Choice::new(*name).detail(*meaning))
+        .map(|(name, meaning)| Choice::new(*name).detail(*meaning).tint(tint))
         .collect();
     let picked = Picker {
         title,
@@ -746,43 +780,70 @@ enum PickEntry {
 struct TopLevelRow {
     entry: PickEntry,
     label: &'static str,
-    answer: &'static str,
     detail: String,
+    keywords: String,
+    tint: Option<Tint>,
+}
+
+impl TopLevelRow {
+    fn is_token(&self) -> bool {
+        matches!(self.entry, PickEntry::Kind(Kind::Token(_)))
+    }
 }
 
 /// Builds the top-level `fob add` picker rows: one AWS row searchable by method,
 /// the other integration types, and the token presets.
 fn top_level_rows() -> Vec<TopLevelRow> {
-    let aws_detail = AWS_METHODS
-        .iter()
-        .map(|m| m.kind)
-        .collect::<Vec<_>>()
-        .join(", ");
+    let aws_keywords = format!(
+        "console sign-in {}",
+        AWS_METHODS
+            .iter()
+            .map(|m| m.kind)
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
     let mut rows = vec![TopLevelRow {
         entry: PickEntry::Aws,
-        label: "AWS (Identity Center, console sign-in, IAM user)",
-        answer: "AWS",
-        detail: aws_detail,
+        label: "AWS",
+        detail: "Identity Center · console · IAM user".to_string(),
+        keywords: aws_keywords,
+        tint: kind_tint("aws"),
     }];
-    rows.extend(OTHER_KINDS.iter().map(|(kind, title)| TopLevelRow {
-        entry: PickEntry::Kind(Kind::Type(kind)),
-        label: title,
-        answer: title,
-        detail: (*kind).to_string(),
+    rows.extend(OTHER_KINDS.iter().map(|other| TopLevelRow {
+        entry: PickEntry::Kind(Kind::Type(other.kind)),
+        label: other.label,
+        detail: other.detail.to_string(),
+        keywords: other.keywords.to_string(),
+        tint: kind_tint(other.kind),
     }));
     rows.extend(token::PRESETS.iter().map(|p| TopLevelRow {
         entry: PickEntry::Kind(Kind::Token(p)),
         label: p.title,
-        answer: p.title,
-        detail: format!("token, preset {}", p.name),
+        detail: format!("token · {}", p.name),
+        keywords: format!("preset {}", p.name),
+        tint: None,
     }));
     rows
+}
+
+fn top_level_sorts(rows: &[TopLevelRow]) -> Vec<Sort> {
+    vec![
+        Sort::by_key("name", rows, |row| row.label.to_lowercase()),
+        Sort::by_key("type", rows, |row| {
+            (row.is_token(), row.label.to_lowercase())
+        }),
+    ]
 }
 
 /// Asks which AWS sign-in method to configure and returns its concrete type.
 fn pick_aws_kind() -> anyhow::Result<Kind> {
     let answers: Vec<(&str, &str)> = AWS_METHODS.iter().map(|m| (m.name, m.detail)).collect();
-    let picked = ask_choice("Add AWS", "How do you sign in to AWS?", &answers)?;
+    let picked = ask_tinted_choice(
+        "Add AWS",
+        "How do you sign in to AWS?",
+        &answers,
+        kind_tint("aws"),
+    )?;
     Ok(Kind::Type(AWS_METHODS[picked].kind))
 }
 
@@ -792,7 +853,12 @@ fn pick_kind() -> anyhow::Result<PickEntry> {
     let rows = top_level_rows();
     let choices: Vec<Choice> = rows
         .iter()
-        .map(|row| Choice::new(row.label).detail(&row.detail))
+        .map(|row| {
+            Choice::new(row.label)
+                .detail(&row.detail)
+                .keywords(&row.keywords)
+                .tint(row.tint)
+        })
         .collect();
     let picked = Picker {
         title: "Add an integration",
@@ -800,14 +866,11 @@ fn pick_kind() -> anyhow::Result<PickEntry> {
         enter: "add",
         search: true,
         start: None,
-        sorts: vec![
-            Sort::by_key("type", &rows, |_| ()),
-            Sort::by_key("name", &rows, |row| row.label.to_lowercase()),
-        ],
+        sorts: top_level_sorts(&rows),
     }
     .pick(&choices)?
     .ok_or_else(|| ui::cancelled(NOTHING_ADDED))?;
-    ui::print_answer(QUESTION, rows[picked].answer);
+    ui::print_answer(QUESTION, rows[picked].label);
     Ok(rows[picked].entry)
 }
 
@@ -866,7 +929,8 @@ mod tests {
         assert_eq!(rows.len(), 1 + OTHER_KINDS.len() + token::PRESETS.len());
         assert!(matches!(rows[0].entry, PickEntry::Aws));
         // Searchable by each AWS method name and type.
-        let searchable = format!("{} {}", rows[0].label, rows[0].detail).to_lowercase();
+        let searchable =
+            format!("{} {} {}", rows[0].label, rows[0].detail, rows[0].keywords).to_lowercase();
         for term in [
             "aws",
             "aws-sso",
@@ -881,13 +945,15 @@ mod tests {
                 "missing {term:?} in {searchable:?}"
             );
         }
+        assert!(rows[0].tint.is_some());
         // Non-AWS types and token presets sit right after the single AWS row.
-        for (offset, (kind, _)) in OTHER_KINDS.iter().enumerate() {
+        for (offset, other) in OTHER_KINDS.iter().enumerate() {
             assert!(
-                matches!(rows[1 + offset].entry, PickEntry::Kind(Kind::Type(k)) if k == *kind),
+                matches!(rows[1 + offset].entry, PickEntry::Kind(Kind::Type(k)) if k == other.kind),
                 "unexpected row at {}",
                 1 + offset
             );
+            assert!(rows[1 + offset].tint.is_some());
         }
         for (offset, preset) in token::PRESETS.iter().enumerate() {
             let index = 1 + OTHER_KINDS.len() + offset;
@@ -896,6 +962,9 @@ mod tests {
                 "unexpected preset row at {index}"
             );
         }
+        // Default sort is alphabetical by name; Tab switches to type (cloud providers A-Z, then tokens A-Z).
+        let sorts = top_level_sorts(&rows);
+        assert_eq!(sorts.len(), 2);
         // Completion candidates include `aws` plus all concrete types without duplicates.
         let completion = completion_kinds();
         assert_eq!(completion[0].0, "aws");

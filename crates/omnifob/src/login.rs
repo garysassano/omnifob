@@ -56,15 +56,18 @@ pub(crate) fn provider_name(integration: &Integration) -> String {
 
 /// A colour per provider, so that types stand out in a list.
 pub(crate) fn provider_tint(integration: &Integration) -> Option<Tint> {
-    match integration {
-        Integration::AwsSso(_) | Integration::AwsLogin(_) | Integration::AwsIam(_) => {
-            Some((255, 178, 89))
-        }
-        Integration::Gcp(_) => Some((116, 170, 255)),
-        Integration::Azure(_) => Some((86, 204, 242)),
-        Integration::Cloudflare(_) => Some((255, 138, 101)),
-        Integration::GitHub(_) => Some((188, 150, 255)),
-        Integration::Token(_) | Integration::Command(_) => None,
+    kind_tint(integration.kind())
+}
+
+/// The colour of an integration type name (`aws-sso`, `gcp`, `azure`, …).
+pub(crate) fn kind_tint(kind: &str) -> Option<Tint> {
+    match kind {
+        "aws" | "aws-sso" | "aws-login" | "aws-iam" => Some((255, 178, 89)),
+        "gcp" => Some((116, 170, 255)),
+        "azure" => Some((86, 204, 242)),
+        "cloudflare" => Some((255, 138, 101)),
+        "github" => Some((188, 150, 255)),
+        _ => None,
     }
 }
 
