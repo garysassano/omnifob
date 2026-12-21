@@ -5,6 +5,8 @@ use std::path::Path;
 use serde_json::{Value, json};
 use wiremock::MockServer;
 
+#[cfg(unix)]
+use crate::support::Terminal;
 use crate::support::{Fob, error_line, lines, mount_portal, portal_config, synced_portal, texts};
 
 /// The crates ship their own copy of the licence, since a symbolic link
@@ -840,4 +842,70 @@ type = "gcp"
     assert_eq!(body["ok"], false);
     assert_eq!(body["code"], "config_invalid");
     assert!(body.get("two_step").is_none());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn list_status_check_and_config_check_use_unified_styling_in_a_terminal() {
+    let (fob, _server) = synced_portal("unified-tty").await;
+    let mut config = portal_config("acme");
+    config.push_str(&portal_config("other"));
+    fob.write_config(&config);
+    fob.sign_in("other");
+    fob.ok(&["sync", "other"]);
+    std::fs::remove_file(fob.secret("aws-sso/other/token")).unwrap();
+
+    // 1. `fob list` groups profiles by integration with provider header, state dots, and `·` footer.
+    let mut t = Terminal::run(fob.command(&["list"]), 120);
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    t.wait_for("other/prod/Admin", 1);
+    let shown = dialoguer::console::strip_ansi_codes(&t.text()).into_owned();
+    assert!(
+        shown.contains("● acme  AWS IAM Identity Center")
+            && shown.contains("○ other  AWS IAM Identity Center  — signed out")
+            && shown.contains("  acme/dev/Admin")
+            && shown.contains("  other/prod/Admin")
+            && shown.contains("· ? marks a guess from the profile's name")
+            && !shown.contains("(signed out)")
+            && !shown.contains("fob: ? marks"),
+        "{shown}"
+    );
+
+    // 2. `fob status` uses aligned `Secrets` header, state dots, and `· synced` metadata.
+    let mut t = Terminal::run(fob.command(&["status"]), 120);
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    t.wait_for("other", 1);
+    let shown = dialoguer::console::strip_ansi_codes(&t.text()).into_owned();
+    assert!(
+        shown.contains("Secrets  ")
+            && shown.contains("● acme")
+            && shown.contains("○ other")
+            && shown.contains("2 profiles · synced ")
+            && !shown.contains("Secrets:"),
+        "{shown}"
+    );
+
+    // 3. `fob check` uses `✓` / `✗` markers with em-dash details instead of `ok   ` / `FAIL `.
+    let mut t = Terminal::run(fob.command(&["check"]), 120);
+    let status = t.child.wait().unwrap();
+    assert_eq!(status.code(), Some(3), "{}", t.text());
+    t.wait_for("other", 1);
+    let shown = dialoguer::console::strip_ansi_codes(&t.text()).into_owned();
+    assert!(
+        shown.contains("✓ acme — session valid for")
+            && shown.contains("✗ other — ")
+            && !shown.contains("ok   acme")
+            && !shown.contains("FAIL other"),
+        "{shown}"
+    );
+
+    // 4. `fob config check` uses `✓ <path> — <count> integrations`.
+    let mut t = Terminal::run(fob.command(&["config", "check"]), 120);
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    t.wait_for("2 integrations", 1);
+    let shown = dialoguer::console::strip_ansi_codes(&t.text()).into_owned();
+    assert!(
+        shown.contains("✓ ") && shown.contains(" — 2 integrations") && !shown.contains("ok   "),
+        "{shown}"
+    );
 }

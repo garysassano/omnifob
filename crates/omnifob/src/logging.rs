@@ -197,6 +197,15 @@ pub(crate) fn colors_on_stderr() -> bool {
         && !crate::agent::active()
 }
 
+/// Whether stdout takes colour: a terminal, without `NO_COLOR`, and not a
+/// coding agent's, whose transcript would keep the escape codes.
+pub(crate) fn colors_on_stdout() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal()
+        && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+        && !crate::agent::active()
+}
+
 /// Whether a log event may hold whole HTTP requests or responses: the AWS
 /// SDK's orchestrator logs them, bodies and headers included, at trace
 /// level, and SigV4 logs the request it signs.

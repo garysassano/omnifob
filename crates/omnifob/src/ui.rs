@@ -4,6 +4,7 @@
 use crossterm::terminal;
 use dialoguer::console::{measure_text_width, truncate_str};
 
+use crate::picker::{Tint, Tone};
 use crate::{interactive, logging};
 
 /// Palette abstraction supporting truecolor terminals, 16-color terminals, and `NO_COLOR`.
@@ -16,6 +17,12 @@ pub(crate) struct Palette {
 impl Palette {
     pub(crate) fn detect() -> Self {
         let styled = logging::colors_on_stderr();
+        let truecolor = styled && supports_truecolor();
+        Self { styled, truecolor }
+    }
+
+    pub(crate) fn detect_stdout() -> Self {
+        let styled = logging::colors_on_stdout();
         let truecolor = styled && supports_truecolor();
         Self { styled, truecolor }
     }
@@ -99,6 +106,31 @@ impl Palette {
             "\x1b[38;2;251;146;60m"
         } else {
             "\x1b[91m"
+        }
+    }
+
+    pub(crate) fn danger(self) -> &'static str {
+        if !self.styled {
+            ""
+        } else if self.truecolor {
+            "\x1b[38;2;248;113;113m"
+        } else {
+            "\x1b[91m"
+        }
+    }
+
+    pub(crate) fn tint(self, rgb: Option<Tint>) -> String {
+        match rgb {
+            Some((r, g, b)) if self.truecolor => format!("\x1b[38;2;{r};{g};{b}m"),
+            _ => self.muted().to_string(),
+        }
+    }
+
+    pub(crate) fn dot(self, tone: Tone) -> (&'static str, &'static str) {
+        match tone {
+            Tone::Good => ("●", self.ok()),
+            Tone::Warn => ("●", self.code()),
+            Tone::Off => ("○", self.muted()),
         }
     }
 

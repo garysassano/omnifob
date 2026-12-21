@@ -33,7 +33,7 @@ fn header(name: &str, provider: impl Into<String>, step: Option<&str>) -> Screen
 
 /// The provider of `integration` as the sign-in screens call it, with the
 /// account where the config names one.
-fn provider_name(integration: &Integration) -> String {
+pub(crate) fn provider_name(integration: &Integration) -> String {
     match integration {
         Integration::AwsSso(_) => "AWS IAM Identity Center".to_string(),
         Integration::AwsLogin(_) => "AWS console sign-in".to_string(),
