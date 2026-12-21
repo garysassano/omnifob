@@ -360,3 +360,81 @@ async fn logout_uses_login_ui_styling_in_a_terminal() {
         "{shown}"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn login_kept_sign_in_uses_login_ui_styling_in_a_terminal() {
+    let server = MockServer::start().await;
+    let fob = Fob::new("login-kept-tty").with_server(&server);
+    fob.write_config(&portal_config("acme"));
+    fob.sign_in("acme");
+    mount_portal(&server, &[("111111111111", "Dev")]).await;
+
+    // Ordinary interactive login prints muted `· Already signed in to acme — ...`,
+    // the indented `--force` hint, and the styled sync confirmation.
+    let mut t = Terminal::run(
+        fob.command(&["login", "acme", "--device-code", "--no-browser"]),
+        120,
+    );
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    t.wait_for("Synced", 1);
+    let shown = dialoguer::console::strip_ansi_codes(&t.text()).into_owned();
+    assert!(
+        shown.contains("· Already signed in to acme — session valid for")
+            && shown.contains("  Use --force to sign in again")
+            && shown.contains("✓ Synced 1 profile for 'acme'")
+            && !shown.contains("fob: kept the sign-in"),
+        "{shown}"
+    );
+
+    // Two-step `--start` keeps the same styling when already signed in.
+    let mut t = Terminal::run(fob.command(&["login", "acme", "--start"]), 120);
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    t.wait_for("Use --force to sign in again", 1);
+    let shown = dialoguer::console::strip_ansi_codes(&t.text()).into_owned();
+    assert!(
+        shown.contains("· Already signed in to acme — session valid for")
+            && shown.contains("  Use --force to sign in again")
+            && !shown.contains("fob: kept the sign-in"),
+        "{shown}"
+    );
+
+    // Providers whose check starts with `signed in as ` drop the redundant prefix.
+    let gh_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("x-oauth-scopes", "gist, read:org, repo, workflow")
+                .set_body_json(json!({ "login": "octocat" })),
+        )
+        .mount(&gh_server)
+        .await;
+    let gh_fob = Fob::new("login-kept-gh-tty")
+        .with_var("OMNIFOB_GITHUB_API", &gh_server.uri())
+        .with_var("OMNIFOB_GITHUB_WEB", &gh_server.uri());
+    gh_fob.write_config(
+        "[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\noauth_app = \"own\"\nclient_id = \"Ov23liTestClientId01\"\n",
+    );
+    gh_fob.put_secret(
+        "github/gh/token",
+        &json!({
+            "token": "gho_valid",
+            "login": "octocat",
+            "sign_in": "oauth",
+            "client_id": "Ov23liTestClientId01"
+        }),
+    );
+    let mut t = Terminal::run(gh_fob.command(&["login", "gh", "--no-browser"]), 120);
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    t.wait_for("Synced", 1);
+    let shown = dialoguer::console::strip_ansi_codes(&t.text()).into_owned();
+    assert!(
+        shown.contains(
+            "· Already signed in to gh — octocat with scopes gist, read:org, repo, workflow"
+        ) && shown.contains("  Use --force to sign in again")
+            && shown.contains("✓ Synced 1 profile for 'gh'")
+            && !shown.contains("signed in as "),
+        "{shown}"
+    );
+}

@@ -1106,7 +1106,7 @@ impl App {
         if !is_two_step(integration) {
             bail!(two_step_only(name, integration));
         }
-        if !force && self.keeps_sign_in(name, integration).await {
+        if !force && self.keeps_sign_in_with(name, integration, !json).await {
             providers::forget_started_sign_in(name, integration).await?;
             if json {
                 let kept = serde_json::json!({ "integration": name, "status": "kept" });
@@ -1212,9 +1212,24 @@ impl App {
     /// Keeps a browser sign-in that still works instead of opening the
     /// browser again; returns whether it did.
     async fn keeps_sign_in(&self, name: &str, integration: &Integration) -> bool {
-        match providers::keepable_sign_in(name, integration).await {
+        self.keeps_sign_in_with(name, integration, true).await
+    }
+
+    async fn keeps_sign_in_with(
+        &self,
+        name: &str,
+        integration: &Integration,
+        spinner: bool,
+    ) -> bool {
+        let check = providers::keepable_sign_in(name, integration);
+        let detail = if spinner {
+            login_ui::with_spinner(&format!("Checking sign-in for '{name}'..."), check).await
+        } else {
+            check.await
+        };
+        match detail {
             Some(detail) => {
-                eprintln!("fob: kept the sign-in of '{name}' ({detail}); --force signs in again");
+                login_ui::print_kept_sign_in(name, &detail);
                 true
             }
             None => false,
