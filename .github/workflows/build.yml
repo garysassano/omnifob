@@ -26,18 +26,31 @@ env:
 
 jobs:
   build:
-    name: ${{ matrix.target }}
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, target: x86_64-unknown-linux-musl }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          # Cross-compiled on Apple Silicon, so it is not run here.
-          - { os: macos-latest, target: x86_64-apple-darwin, cross: true }
-          - { os: windows-latest, target: x86_64-pc-windows-msvc }
-          - { os: windows-11-arm, target: aarch64-pc-windows-msvc }
+          - {
+              os: ubuntu-latest,
+              name: x86_64-unknown-linux-musl,
+              targets: x86_64-unknown-linux-musl,
+            }
+          - {
+              os: ubuntu-24.04-arm,
+              name: aarch64-unknown-linux-musl,
+              targets: aarch64-unknown-linux-musl,
+            }
+          # Both macOS architectures share one Apple Silicon runner; x86_64 is
+          # cross-compiled there and checked with `lipo` instead of run.
+          - {
+              os: macos-latest,
+              name: apple-darwin,
+              targets: "aarch64-apple-darwin,x86_64-apple-darwin",
+              cross: x86_64-apple-darwin,
+            }
+          - { os: windows-latest, name: x86_64-pc-windows-msvc, targets: x86_64-pc-windows-msvc }
+          - { os: windows-11-arm, name: aarch64-pc-windows-msvc, targets: aarch64-pc-windows-msvc }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -54,73 +67,86 @@ jobs:
           mise_dir: ${{ runner.temp }}/mise
           mise_toml: |
             [tools]
-            rust = { version = "stable", profile = "minimal", targets = "${{ matrix.target }}" }
+            rust = { version = "stable", profile = "minimal", targets = "${{ matrix.targets }}" }
             zig = { version = "0.17.1", os = ["linux"] }
             "github:rust-cross/cargo-zigbuild" = { version = "0.24.1", os = ["linux"] }
       - name: Build
         shell: bash
         env:
-          TARGET: ${{ matrix.target }}
-          BUILD: ${{ contains(matrix.target, 'musl') && 'zigbuild' || 'build' }}
+          TARGETS: ${{ matrix.targets }}
         # `omnifob` is the same program under its long name, so it is a copy
         # of `fob` rather than a second link-time-optimised build.
         run: |
           set -euo pipefail
-          cargo "$BUILD" --locked --release --bin fob --target "$TARGET"
-          ext=""
-          [[ "$TARGET" == *windows* ]] && ext=".exe"
-          cp "target/$TARGET/release/fob$ext" "target/$TARGET/release/omnifob$ext"
+          IFS=',' read -ra targets <<<"$TARGETS"
+          for target in "${targets[@]}"; do
+            build="build"
+            [[ "$target" == *musl* ]] && build="zigbuild"
+            cargo "$build" --locked --release --bin fob --target "$target"
+            ext=""
+            [[ "$target" == *windows* ]] && ext=".exe"
+            cp "target/$target/release/fob$ext" "target/$target/release/omnifob$ext"
+          done
       - name: Check the binaries
-        if: ${{ !matrix.cross }}
         shell: bash
         env:
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ matrix.targets }}
+          CROSS: ${{ matrix.cross || '' }}
         run: |
           set -euo pipefail
-          dir="target/$TARGET/release"
-          ext=""
-          [[ "$TARGET" == *windows* ]] && ext=".exe"
-          # Only test builds may have the store that keeps secrets unencrypted.
-          scratch=$(mktemp -d)
-          plain="$scratch/plain"
-          [[ "$TARGET" == *windows* ]] && plain=$(cygpath -m "$plain")
-          touch "$scratch/config.toml"
-          for bin in fob omnifob; do
-            "$dir/$bin$ext" --version
-            if output=$(OMNIFOB_CONFIG="$scratch/config.toml" XDG_STATE_HOME="$scratch/state" \
-              OMNIFOB_KEYRING="test-plaintext-files:$plain" "$dir/$bin$ext" status 2>&1) ||
-              [[ "$output" != *"only omnifob's own test builds have it"* || -e "$scratch/plain" ]]; then
-              echo "::error::$TARGET $bin does not refuse the plaintext test store: $output"
-              exit 1
-            fi
-            if [[ "$TARGET" == *musl* ]]; then
-              # Captured first, so a readelf failure stops the step.
-              headers=$(readelf -l "$dir/$bin")
-              if [[ "$headers" == *INTERP* ]]; then
-                echo "::error::$TARGET $bin is dynamically linked"
+          IFS=',' read -ra targets <<<"$TARGETS"
+          for target in "${targets[@]}"; do
+            [[ "$target" == "$CROSS" ]] && continue
+            dir="target/$target/release"
+            ext=""
+            [[ "$target" == *windows* ]] && ext=".exe"
+            # Only test builds may have the store that keeps secrets unencrypted.
+            scratch=$(mktemp -d)
+            plain="$scratch/plain"
+            [[ "$target" == *windows* ]] && plain=$(cygpath -m "$plain")
+            touch "$scratch/config.toml"
+            for bin in fob omnifob; do
+              "$dir/$bin$ext" --version
+              if output=$(OMNIFOB_CONFIG="$scratch/config.toml" XDG_STATE_HOME="$scratch/state" \
+                OMNIFOB_KEYRING="test-plaintext-files:$plain" "$dir/$bin$ext" status 2>&1) ||
+                [[ "$output" != *"only omnifob's own test builds have it"* || -e "$scratch/plain" ]]; then
+                echo "::error::$target $bin does not refuse the plaintext test store: $output"
                 exit 1
               fi
-            fi
+              if [[ "$target" == *musl* ]]; then
+                # Captured first, so a readelf failure stops the step.
+                headers=$(readelf -l "$dir/$bin")
+                if [[ "$headers" == *INTERP* ]]; then
+                  echo "::error::$target $bin is dynamically linked"
+                  exit 1
+                fi
+              fi
+            done
           done
       - name: Package
         shell: bash
         env:
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ matrix.targets }}
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          name="omnifob-${VERSION}-${TARGET}"
-          mkdir -p "dist/$name"
-          ext=""
-          [[ "$TARGET" == *windows* ]] && ext=".exe"
-          cp "target/$TARGET/release/fob$ext" "target/$TARGET/release/omnifob$ext" README.md LICENSE "dist/$name/"
-          cd dist
-          if [[ "$TARGET" == *windows* ]]; then
-            7z a -bd "$name.zip" "$name" >/dev/null
-          else
-            tar -czf "$name.tar.gz" "$name"
-          fi
-          rm -r "$name"
+          IFS=',' read -ra targets <<<"$TARGETS"
+          for target in "${targets[@]}"; do
+            name="omnifob-${VERSION}-${target}"
+            mkdir -p "dist/$name"
+            ext=""
+            [[ "$target" == *windows* ]] && ext=".exe"
+            cp "target/$target/release/fob$ext" "target/$target/release/omnifob$ext" README.md LICENSE "dist/$name/"
+            (
+              cd dist
+              if [[ "$target" == *windows* ]]; then
+                7z a -bd "$name.zip" "$name" >/dev/null
+              else
+                tar -czf "$name.tar.gz" "$name"
+              fi
+              rm -r "$name"
+            )
+          done
       # The archive as a user unpacks it: one folder named like the archive,
       # holding both programs, the README and the license and nothing else,
       # and programs that run and report the version in Cargo.toml. The
@@ -129,51 +155,55 @@ jobs:
       - name: Check the archive
         shell: bash
         env:
-          TARGET: ${{ matrix.target }}
+          TARGETS: ${{ matrix.targets }}
           VERSION: ${{ inputs.version }}
-          CROSS: ${{ matrix.cross || false }}
+          CROSS: ${{ matrix.cross || '' }}
         run: |
           set -euo pipefail
-          name="omnifob-${VERSION}-${TARGET}"
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
           if [[ "$VERSION" != dev && "$VERSION" != "v$version" ]]; then
             echo "::error::archive version $VERSION is not v$version from Cargo.toml"
             exit 1
           fi
-          ext=""
-          [[ "$TARGET" == *windows* ]] && ext=".exe"
-          mkdir unpacked
-          if [[ "$TARGET" == *windows* ]]; then
-            7z x -bd -ounpacked "dist/$name.zip" >/dev/null
-          else
-            tar -xzf "dist/$name.tar.gz" -C unpacked
-          fi
-          found=$(cd unpacked && find . -mindepth 1 | sed 's|^\./||' | sort)
-          expected=$(printf '%s\n' "$name" "$name/LICENSE" "$name/README.md" "$name/fob$ext" "$name/omnifob$ext" | sort)
-          if [[ "$found" != "$expected" ]]; then
-            echo "::error::$name's archive holds something else than expected:"
-            diff <(echo "$expected") <(echo "$found") || true
-            exit 1
-          fi
-          for bin in fob omnifob; do
-            program="unpacked/$name/$bin$ext"
-            if [[ "$CROSS" == true ]]; then
-              arch=$(lipo -archs "$program")
-              if [[ "$arch" != x86_64 ]]; then
-                echo "::error::$bin in $name is built for $arch"
-                exit 1
-              fi
+          IFS=',' read -ra targets <<<"$TARGETS"
+          for target in "${targets[@]}"; do
+            name="omnifob-${VERSION}-${target}"
+            ext=""
+            [[ "$target" == *windows* ]] && ext=".exe"
+            unpacked="unpacked/$target"
+            mkdir -p "$unpacked"
+            if [[ "$target" == *windows* ]]; then
+              7z x -bd "-o$unpacked" "dist/$name.zip" >/dev/null
             else
-              reported=$("$program" --version)
-              if [[ "$reported" != "$bin $version" ]]; then
-                echo "::error::$bin in $name reports '$reported', not '$bin $version'"
-                exit 1
-              fi
+              tar -xzf "dist/$name.tar.gz" -C "$unpacked"
             fi
+            found=$(cd "$unpacked" && find . -mindepth 1 | sed 's|^\./||' | sort)
+            expected=$(printf '%s\n' "$name" "$name/LICENSE" "$name/README.md" "$name/fob$ext" "$name/omnifob$ext" | sort)
+            if [[ "$found" != "$expected" ]]; then
+              echo "::error::$name's archive holds something else than expected:"
+              diff <(echo "$expected") <(echo "$found") || true
+              exit 1
+            fi
+            for bin in fob omnifob; do
+              program="$unpacked/$name/$bin$ext"
+              if [[ "$target" == "$CROSS" ]]; then
+                arch=$(lipo -archs "$program")
+                if [[ "$arch" != x86_64 ]]; then
+                  echo "::error::$bin in $name is built for $arch"
+                  exit 1
+                fi
+              else
+                reported=$("$program" --version)
+                if [[ "$reported" != "$bin $version" ]]; then
+                  echo "::error::$bin in $name reports '$reported', not '$bin $version'"
+                  exit 1
+                fi
+              fi
+            done
           done
       - uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.target }}
+          name: ${{ matrix.name }}
           path: dist/*
           if-no-files-found: error
           retention-days: 7

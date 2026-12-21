@@ -64,6 +64,44 @@ jobs:
           # always requires.
           OMNIFOB_TEST_SHELLS: ${{ runner.os == 'Linux' && 'fish pwsh' || runner.os == 'macOS' && 'pwsh' || '' }}
         run: mbx test --locked
+      # Run macOS MSRV on this same runner to halve Apple Silicon runner
+      # demand while keeping its toolchain, workspace and mbx cache separate.
+      - name: Read MSRV
+        if: runner.os == 'macOS'
+        id: msrv
+        shell: bash
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+          test -n "$msrv" || { echo "::error::no rust-version in Cargo.toml"; exit 1; }
+          echo "version=$msrv" >> "$GITHUB_OUTPUT"
+      - name: Install MSRV toolchain
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: rustup toolchain install "$MSRV" --profile minimal --no-self-update
+      - name: Check out workspace for MSRV
+        if: runner.os == 'macOS'
+        uses: actions/checkout@v7
+        with:
+          path: .msrv-workspace
+          persist-credentials: false
+      - name: Cache Cargo for MSRV with mbx
+        if: runner.os == 'macOS'
+        uses: jdx/mr-boxington-action@v1
+        with:
+          working-directory: .msrv-workspace
+          toolchain: ${{ steps.msrv.outputs.version }}
+          cache-key-suffix: msrv
+      - name: MSRV check
+        if: runner.os == 'macOS'
+        working-directory: .msrv-workspace
+        env:
+          RUSTUP_TOOLCHAIN: ${{ steps.msrv.outputs.version }}
+          MBX_CACHE_DIR: ${{ runner.temp }}/msrv-mbx-cache
+          MBX_EAGER_INCREMENTAL: "0"
+          MBX_SHARED_INCREMENTAL: "0"
+        run: mbx check --locked --all-targets
 
   # The library's documentation, and both crates as crates.io would get them,
   # built from the packages as a user of crates.io would build them: the
@@ -105,6 +143,7 @@ jobs:
               CARGO_TARGET_DIR: ${{ runner.temp }}/package-target
             run: cargo package --workspace --locked
 
+  # macOS runs MSRV inside `check` so CI requests fewer Apple Silicon runners.
   msrv:
     name: MSRV (${{ matrix.os }})
     if: >-
@@ -114,7 +153,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
