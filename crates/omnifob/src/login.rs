@@ -129,6 +129,7 @@ impl App {
                     .detail(provider)
                     .tint(provider_tint(&self.config.integrations[*name]))
                     .state(state.tone(), state.describe())
+                    .state_compact(state.short_describe())
             })
             .collect();
         // What the command acts on comes first.

@@ -1184,7 +1184,7 @@ fn add_interactive_picker_is_sorted_and_uses_login_ui_styling() {
     t.wait_for("when ready to sign in", 1);
     let shown = dialoguer::console::strip_ansi_codes(&t.text()).into_owned();
     assert!(
-        shown.contains("✓ Added integration hetzner — token")
+        shown.contains("✓ Added integration hetzner — Token · Hetzner Cloud")
             && shown.contains("  Run `fob login hetzner` when ready to sign in")
             && !shown.contains("fob: added 'hetzner'"),
         "{shown}"

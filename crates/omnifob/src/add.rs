@@ -11,7 +11,7 @@ use omnifob_core::providers::token::{self, AuthScheme, Preset};
 
 use crate::cli::{AddOauthApp, AddSignIn};
 use crate::files::FileEdit;
-use crate::login::kind_tint;
+use crate::login::{kind_tint, provider_name};
 use crate::picker::{Choice, Picker, Sort, Tint};
 use crate::{App, interactive, login_ui, ui};
 
@@ -687,7 +687,13 @@ impl App {
         let path = edit.path().to_path_buf();
         let text = add_integration(edit.text(), &name, kind.type_name(), &keys)?;
         self.config = edit.save_config(&text)?;
-        login_ui::print_added(&name, kind.type_name(), &path);
+        let provider = self
+            .config
+            .integrations
+            .get(&name)
+            .map(provider_name)
+            .unwrap_or_else(|| kind.type_name().to_string());
+        login_ui::print_added(&name, &provider, kind.type_name(), &path);
 
         let sign_in = args.login
             || (interactive

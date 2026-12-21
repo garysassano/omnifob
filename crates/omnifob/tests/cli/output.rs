@@ -871,7 +871,7 @@ async fn list_status_check_and_config_check_use_unified_styling_in_a_terminal() 
         "{shown}"
     );
 
-    // 2. `fob status` uses aligned `Secrets` header, state dots, and `· synced` metadata.
+    // 2. `fob status` uses aligned `Secrets` header, provider display names, state dots, and `· synced` metadata.
     let mut t = Terminal::run(fob.command(&["status"]), 120);
     assert!(t.child.wait().unwrap().success(), "{}", t.text());
     t.wait_for("other", 1);
@@ -880,6 +880,7 @@ async fn list_status_check_and_config_check_use_unified_styling_in_a_terminal() 
         shown.contains("Secrets  ")
             && shown.contains("● acme")
             && shown.contains("○ other")
+            && shown.contains("AWS IAM Identity Center")
             && shown.contains("2 profiles · synced ")
             && !shown.contains("Secrets:"),
         "{shown}"
