@@ -605,6 +605,39 @@ pub(crate) fn print_sign_out_failed(name: &str, err: &anyhow::Error) {
     }
 }
 
+/// Prints the integration addition confirmation cleanly at an interactive
+/// terminal, or a plain `fob:` line for scripts and agents.
+pub(crate) fn print_added(name: &str, kind: &str, path: &std::path::Path) {
+    if interactive() {
+        let p = Palette::detect();
+        eprintln!(
+            "{}✓{} Added integration {}{name}{} {}— {kind}{}",
+            p.ok(),
+            p.reset(),
+            p.bold(),
+            p.reset(),
+            p.muted(),
+            p.reset(),
+        );
+    } else {
+        eprintln!("fob: added '{name}' ({kind}) to {}", path.display());
+    }
+}
+
+/// Prints the follow-up sign-in hint after `fob add` when not signing in now.
+pub(crate) fn print_login_hint(name: &str) {
+    if interactive() {
+        let p = Palette::detect();
+        eprintln!(
+            "  {}Run `fob login {name}` when ready to sign in{}",
+            p.muted(),
+            p.reset(),
+        );
+    } else {
+        eprintln!("fob: run `fob login {name}` to sign in");
+    }
+}
+
 /// Prints the integration removal confirmation cleanly at an interactive
 /// terminal, or a plain `fob:` line for scripts and agents.
 pub(crate) fn print_removed(name: &str, path: &std::path::Path) {
