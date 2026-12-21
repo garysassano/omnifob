@@ -35,6 +35,7 @@ fn signing_is_interactive_and_respects_agent_access() {
 #[tokio::test(flavor = "multi_thread")]
 async fn signing_setup_pins_the_agent_key_and_checks_repository_overrides() {
     use crate::support::Terminal;
+    use std::os::unix::fs::PermissionsExt;
     let server = MockServer::start().await;
     let fob = Fob::new("signing").with_var("OMNIFOB_GITHUB_API", &server.uri());
     let opened = fob.root.join("opened");
@@ -97,9 +98,16 @@ browser = "work"
         "--public-key",
         public.to_str().unwrap(),
     ]);
-    // Start a private agent for this process only. No access to the user's keys.
+    // macOS runner homes under TMPDIR can exceed the Unix socket path limit.
+    // Keep only the socket in a short, private directory for this test.
+    let sockets = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
     let mut isolated = Command::new("ssh-agent");
     isolated
+        .arg("-a")
+        .arg(sockets.path().join("agent"))
         .args(["sh", "-ec", r#"ssh-add -q "$1"; shift; exec "$@""#, "test"])
         .arg(&path)
         .arg(setup.get_program())
