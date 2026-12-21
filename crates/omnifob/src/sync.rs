@@ -542,6 +542,7 @@ impl App {
         &mut self,
         query: Option<&str>,
         json: bool,
+        expand: bool,
         account: Option<&str>,
     ) -> anyhow::Result<()> {
         self.ensure_synced().await?.report();
@@ -600,7 +601,15 @@ impl App {
             return Ok(());
         }
         if crate::stdout_interactive() {
-            self.print_list_interactive(&profiles, &sign_ins, closed, via);
+            self.print_list_interactive(
+                &profiles,
+                &sign_ins,
+                account.is_some(),
+                query.is_some(),
+                expand,
+                closed,
+                via,
+            );
             return Ok(());
         }
         let mut guessed = false;
@@ -671,38 +680,29 @@ impl App {
         Ok(())
     }
 
-    /// Renders `fob list` in an interactive terminal grouped by integration,
-    /// using the shared `ui::Palette`, `picker` state dots and provider tints.
+    /// Renders `fob list` in an interactive terminal using the shared
+    /// `ui::Palette`, left state markers and provider display names.
+    #[allow(clippy::too_many_arguments)]
     fn print_list_interactive<'a>(
         &self,
         profiles: &[&'a Profile],
         sign_ins: &HashMap<&str, SignInState>,
+        by_account: bool,
+        has_query: bool,
+        expand: bool,
         closed: impl Fn(&Profile) -> bool,
         via: impl Fn(&Profile) -> Option<String>,
     ) {
-        struct ListRow<'a> {
-            integration: &'a str,
-            id: &'a str,
-            env: Option<(String, bool)>,
-            access: Option<(Access, bool)>,
-            extra: String,
-        }
-
-        let mut guessed = false;
-        let rows: Vec<ListRow<'a>> = profiles
+        let rows: Vec<InteractiveListRow<'a>> = profiles
             .iter()
             .map(|p| {
                 let found = labels::of(&self.config, p);
-                let env = found.env.map(|(env, source)| {
-                    let g = source == labels::Source::Name;
-                    guessed |= g;
-                    (env, g)
-                });
-                let access = found.access.map(|(access, source)| {
-                    let g = source == labels::Source::Name;
-                    guessed |= g;
-                    (access, g)
-                });
+                let env = found
+                    .env
+                    .map(|(env, source)| (env, source == labels::Source::Name));
+                let access = found
+                    .access
+                    .map(|(access, source)| (access, source == labels::Source::Name));
                 let mut notes = Vec::new();
                 if closed(p) {
                     notes.push("not open to agents".to_string());
@@ -710,8 +710,12 @@ impl App {
                 if let Some(via) = via(p) {
                     notes.push(format!("via {via}"));
                 }
-                ListRow {
+                let integration = self.config.integrations.get(&p.integration);
+                InteractiveListRow {
                     integration: &p.integration,
+                    provider: integration.map(provider_name).unwrap_or_default(),
+                    tint: integration.and_then(provider_tint),
+                    state: sign_ins[p.integration.as_str()],
                     id: &p.id,
                     env,
                     access,
@@ -720,171 +724,20 @@ impl App {
             })
             .collect();
 
-        let id_width = rows
-            .iter()
-            .map(|r| crate::ui::width(r.id))
-            .max()
-            .unwrap_or(0);
-        let env_width = rows
-            .iter()
-            .map(|r| match &r.env {
-                Some((text, g)) => crate::ui::width(text) + usize::from(*g),
-                None => 0,
-            })
-            .max()
-            .unwrap_or(0);
-        let access_width = rows
-            .iter()
-            .map(|r| match r.access {
-                Some((access, g)) => access.as_str().len() + usize::from(g),
-                None => 0,
-            })
-            .max()
-            .unwrap_or(0);
-
-        let p = crate::ui::Palette::detect_stdout();
-        for (group_idx, group) in rows
-            .chunk_by(|a, b| a.integration == b.integration)
-            .enumerate()
-        {
-            if group_idx > 0 {
-                println!();
-            }
-            let name = group[0].integration;
-            let state = sign_ins[name];
-            let (dot, dot_color) = p.dot(state.tone());
-            let integration = self.config.integrations.get(name);
-            let provider = integration.map(provider_name).unwrap_or_default();
-            let tint = p.tint(integration.and_then(provider_tint));
-            let state_suffix = if state == SignInState::SignedIn {
-                String::new()
-            } else {
-                format!("  {}— {}{}", p.muted(), state.describe(), p.reset())
-            };
-            if provider.is_empty() {
-                println!(
-                    "{dot_color}{dot}{} {}{name}{}{state_suffix}",
-                    p.reset(),
-                    p.bold(),
-                    p.reset(),
-                );
-            } else {
-                println!(
-                    "{dot_color}{dot}{} {}{name}{}  {tint}{provider}{}{state_suffix}",
-                    p.reset(),
-                    p.bold(),
-                    p.reset(),
-                    p.reset(),
-                );
-            }
-
-            let signed_out = state == SignInState::SignedOut;
-            for row in group {
-                let has_after_id =
-                    row.env.is_some() || row.access.is_some() || !row.extra.is_empty();
-                let mut line = String::from("  ");
-                let id_text = if has_after_id {
-                    crate::ui::pad(row.id, id_width)
-                } else {
-                    row.id.to_string()
-                };
-                if signed_out {
-                    line.push_str(&format!("{}{id_text}{}", p.muted(), p.reset()));
-                } else {
-                    line.push_str(&id_text);
-                }
-
-                if env_width > 0 && has_after_id {
-                    line.push_str("  ");
-                    let has_after_env = row.access.is_some() || !row.extra.is_empty();
-                    match &row.env {
-                        Some((text, is_guess)) => {
-                            let visible = crate::ui::width(text) + usize::from(*is_guess);
-                            let pad_len = if has_after_env {
-                                env_width.saturating_sub(visible)
-                            } else {
-                                0
-                            };
-                            let q = if *is_guess {
-                                format!("{}?{}", p.muted(), p.reset())
-                            } else {
-                                String::new()
-                            };
-                            if !signed_out && is_production(text) {
-                                line.push_str(&format!(
-                                    "{}{}{text}{}{q}",
-                                    p.bold(),
-                                    p.danger(),
-                                    p.reset()
-                                ));
-                            } else {
-                                line.push_str(&format!("{}{text}{}{q}", p.muted(), p.reset()));
-                            }
-                            line.push_str(&" ".repeat(pad_len));
-                        }
-                        None if has_after_env => {
-                            line.push_str(&" ".repeat(env_width));
-                        }
-                        None => {}
-                    }
-                }
-
-                if access_width > 0 && (row.access.is_some() || !row.extra.is_empty()) {
-                    line.push_str("  ");
-                    let has_after_access = !row.extra.is_empty();
-                    match row.access {
-                        Some((access, is_guess)) => {
-                            let text = access.as_str();
-                            let visible = text.len() + usize::from(is_guess);
-                            let pad_len = if has_after_access {
-                                access_width.saturating_sub(visible)
-                            } else {
-                                0
-                            };
-                            let q = if is_guess {
-                                format!("{}?{}", p.muted(), p.reset())
-                            } else {
-                                String::new()
-                            };
-                            if signed_out {
-                                line.push_str(&format!("{}{text}{}{q}", p.muted(), p.reset()));
-                            } else {
-                                match access {
-                                    Access::Admin => line.push_str(&format!(
-                                        "{}{text}{}{q}",
-                                        p.code(),
-                                        p.reset()
-                                    )),
-                                    Access::Write => line.push_str(&format!("{text}{q}")),
-                                    Access::Read => line.push_str(&format!(
-                                        "{}{text}{}{q}",
-                                        p.muted(),
-                                        p.reset()
-                                    )),
-                                }
-                            }
-                            line.push_str(&" ".repeat(pad_len));
-                        }
-                        None if has_after_access => {
-                            line.push_str(&" ".repeat(access_width));
-                        }
-                        None => {}
-                    }
-                }
-
-                if !row.extra.is_empty() {
-                    line.push_str(&format!("  {}{}{}", p.muted(), row.extra, p.reset()));
-                }
-
-                println!("{line}");
-            }
-        }
+        let (rendered, guessed) = format_list_interactive(
+            &rows,
+            by_account,
+            has_query,
+            expand,
+            crate::ui::Palette::detect_stdout(),
+        );
+        print!("{rendered}");
 
         if guessed {
             let _ = std::io::stdout().flush();
             let p_err = crate::ui::Palette::detect();
             eprintln!(
-                "\n{}· ? marks a guess from the profile's name; [[labels]] in the config states them{}",
+                "\n{}· ? marks a guess from the profile's name. Set [[labels]] in the config.{}",
                 p_err.muted(),
                 p_err.reset(),
             );
@@ -1518,6 +1371,429 @@ fn listing(profiles: &[&Profile]) -> String {
     text
 }
 
+struct InteractiveListRow<'a> {
+    integration: &'a str,
+    provider: String,
+    tint: Option<crate::picker::Tint>,
+    state: SignInState,
+    id: &'a str,
+    env: Option<(String, bool)>,
+    access: Option<(Access, bool)>,
+    extra: String,
+}
+
+impl InteractiveListRow<'_> {
+    fn has_guess(&self) -> bool {
+        self.env.as_ref().is_some_and(|(_, g)| *g) || self.access.is_some_and(|(_, g)| g)
+    }
+
+    fn env_width(&self) -> usize {
+        self.env
+            .as_ref()
+            .map_or(0, |(text, g)| crate::ui::width(text) + usize::from(*g))
+    }
+
+    fn access_width(&self) -> usize {
+        self.access
+            .map_or(0, |(access, g)| access.as_str().len() + usize::from(g))
+    }
+}
+
+fn push_env_cell(
+    out: &mut String,
+    env: Option<&(String, bool)>,
+    col_width: usize,
+    has_after: bool,
+    signed_out: bool,
+    p: ui::Palette,
+) {
+    match env {
+        Some((text, is_guess)) => {
+            let visible = crate::ui::width(text) + usize::from(*is_guess);
+            let pad_len = if has_after {
+                col_width.saturating_sub(visible)
+            } else {
+                0
+            };
+            let q = if *is_guess {
+                format!("{}?{}", p.muted(), p.reset())
+            } else {
+                String::new()
+            };
+            if !signed_out && is_production(text) {
+                out.push_str(&format!("{}{}{text}{}{q}", p.bold(), p.danger(), p.reset()));
+            } else {
+                out.push_str(&format!("{}{text}{}{q}", p.muted(), p.reset()));
+            }
+            out.push_str(&" ".repeat(pad_len));
+        }
+        None if has_after => out.push_str(&" ".repeat(col_width)),
+        None => {}
+    }
+}
+
+fn push_access_cell(
+    out: &mut String,
+    access: Option<(Access, bool)>,
+    col_width: usize,
+    has_after: bool,
+    signed_out: bool,
+    p: ui::Palette,
+) {
+    match access {
+        Some((access, is_guess)) => {
+            let text = access.as_str();
+            let visible = text.len() + usize::from(is_guess);
+            let pad_len = if has_after {
+                col_width.saturating_sub(visible)
+            } else {
+                0
+            };
+            let q = if is_guess {
+                format!("{}?{}", p.muted(), p.reset())
+            } else {
+                String::new()
+            };
+            if signed_out {
+                out.push_str(&format!("{}{text}{}{q}", p.muted(), p.reset()));
+            } else {
+                match access {
+                    Access::Admin => out.push_str(&format!("{}{text}{}{q}", p.code(), p.reset())),
+                    Access::Write => out.push_str(&format!("{text}{q}")),
+                    Access::Read => out.push_str(&format!("{}{text}{}{q}", p.muted(), p.reset())),
+                }
+            }
+            out.push_str(&" ".repeat(pad_len));
+        }
+        None if has_after => out.push_str(&" ".repeat(col_width)),
+        None => {}
+    }
+}
+
+/// Pure formatter for interactive `fob list` stdout, returning `(output, has_visible_guess)`.
+fn format_list_interactive(
+    rows: &[InteractiveListRow<'_>],
+    by_account: bool,
+    has_query: bool,
+    expand: bool,
+    p: ui::Palette,
+) -> (String, bool) {
+    use std::fmt::Write as _;
+
+    if rows.is_empty() {
+        return (String::new(), false);
+    }
+    let mut out = String::new();
+    let mut guessed = false;
+
+    // `--account` preserves access ranking across integrations without regrouping or collapsing.
+    if by_account {
+        let id_width = rows.iter().map(|r| ui::width(r.id)).max().unwrap_or(0);
+        let env_width = rows
+            .iter()
+            .map(InteractiveListRow::env_width)
+            .max()
+            .unwrap_or(0);
+        let access_width = rows
+            .iter()
+            .map(InteractiveListRow::access_width)
+            .max()
+            .unwrap_or(0);
+        for row in rows {
+            guessed |= row.has_guess();
+            let (dot, dot_color) = p.dot(row.state.tone());
+            let signed_out = row.state == SignInState::SignedOut;
+            let mut notes = Vec::new();
+            if !row.extra.is_empty() {
+                notes.push(row.extra.as_str());
+            }
+            if row.state != SignInState::SignedIn {
+                notes.push(row.state.describe());
+            }
+            let notes = notes.join(", ");
+            let has_after_id = row.env.is_some() || row.access.is_some() || !notes.is_empty();
+            let mut line = format!("{dot_color}{dot}{} ", p.reset());
+            let id_text = if has_after_id {
+                ui::pad(row.id, id_width)
+            } else {
+                row.id.to_string()
+            };
+            if signed_out {
+                line.push_str(&format!("{}{id_text}{}", p.muted(), p.reset()));
+            } else {
+                line.push_str(&id_text);
+            }
+            if env_width > 0 && has_after_id {
+                line.push_str("  ");
+                let has_after_env = row.access.is_some() || !notes.is_empty();
+                push_env_cell(
+                    &mut line,
+                    row.env.as_ref(),
+                    env_width,
+                    has_after_env,
+                    signed_out,
+                    p,
+                );
+            }
+            if access_width > 0 && (row.access.is_some() || !notes.is_empty()) {
+                line.push_str("  ");
+                push_access_cell(
+                    &mut line,
+                    row.access,
+                    access_width,
+                    !notes.is_empty(),
+                    signed_out,
+                    p,
+                );
+            }
+            if !notes.is_empty() {
+                line.push_str(&format!("  {}{notes}{}", p.muted(), p.reset()));
+            }
+            let _ = writeln!(out, "{line}");
+        }
+        return (out, guessed);
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BlockKind {
+        Singleton,
+        Collapsed,
+        Expanded,
+    }
+
+    let chunks: Vec<&[InteractiveListRow<'_>]> = rows
+        .chunk_by(|a, b| a.integration == b.integration)
+        .collect();
+    let kind_of = |group: &[InteractiveListRow<'_>]| {
+        if group.len() == 1 {
+            BlockKind::Singleton
+        } else if !has_query && !expand && group[0].state == SignInState::SignedOut {
+            BlockKind::Collapsed
+        } else {
+            BlockKind::Expanded
+        }
+    };
+
+    let mut prev_kind: Option<BlockKind> = None;
+    let mut i = 0;
+    while i < chunks.len() {
+        let cur_kind = kind_of(chunks[i]);
+        if let Some(prev) = prev_kind
+            && (prev == BlockKind::Expanded || cur_kind == BlockKind::Expanded || prev != cur_kind)
+        {
+            out.push('\n');
+        }
+
+        match cur_kind {
+            BlockKind::Singleton => {
+                // Collect consecutive single-profile integrations so their columns align.
+                let start = i;
+                while i < chunks.len() && kind_of(chunks[i]) == BlockKind::Singleton {
+                    i += 1;
+                }
+                let singletons: Vec<&InteractiveListRow<'_>> =
+                    chunks[start..i].iter().map(|c| &c[0]).collect();
+                let id_width = singletons
+                    .iter()
+                    .map(|r| ui::width(r.id))
+                    .max()
+                    .unwrap_or(0);
+                let env_width = singletons.iter().map(|r| r.env_width()).max().unwrap_or(0);
+                let access_width = singletons
+                    .iter()
+                    .map(|r| r.access_width())
+                    .max()
+                    .unwrap_or(0);
+                for row in singletons {
+                    guessed |= row.has_guess();
+                    let (dot, dot_color) = p.dot(row.state.tone());
+                    let signed_out = row.state == SignInState::SignedOut;
+                    let has_tail = !row.provider.is_empty()
+                        || row.state != SignInState::SignedIn
+                        || !row.extra.is_empty();
+                    let has_after_id = row.env.is_some() || row.access.is_some() || has_tail;
+                    let mut line = format!("{dot_color}{dot}{} ", p.reset());
+                    let id_text = if has_after_id {
+                        ui::pad(row.id, id_width)
+                    } else {
+                        row.id.to_string()
+                    };
+                    if signed_out {
+                        line.push_str(&format!("{}{id_text}{}", p.muted(), p.reset()));
+                    } else {
+                        line.push_str(&id_text);
+                    }
+                    if env_width > 0 && has_after_id {
+                        line.push_str("  ");
+                        let has_after_env = row.access.is_some() || has_tail;
+                        push_env_cell(
+                            &mut line,
+                            row.env.as_ref(),
+                            env_width,
+                            has_after_env,
+                            signed_out,
+                            p,
+                        );
+                    }
+                    if access_width > 0 && (row.access.is_some() || has_tail) {
+                        line.push_str("  ");
+                        push_access_cell(
+                            &mut line,
+                            row.access,
+                            access_width,
+                            has_tail,
+                            signed_out,
+                            p,
+                        );
+                    }
+                    if !row.provider.is_empty() {
+                        let tint = p.tint(row.tint);
+                        line.push_str(&format!("  {tint}{}{}", row.provider, p.reset()));
+                    }
+                    if row.state != SignInState::SignedIn {
+                        line.push_str(&format!(
+                            "  {}— {}{}",
+                            p.muted(),
+                            row.state.describe(),
+                            p.reset()
+                        ));
+                    }
+                    if !row.extra.is_empty() {
+                        line.push_str(&format!("  {}{}{}", p.muted(), row.extra, p.reset()));
+                    }
+                    let _ = writeln!(out, "{line}");
+                }
+            }
+            BlockKind::Collapsed => {
+                let group = chunks[i];
+                i += 1;
+                let first = &group[0];
+                let (dot, dot_color) = p.dot(first.state.tone());
+                let count = crate::profiles_count(group.len());
+                if first.provider.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "{dot_color}{dot}{} {}{}{}  {}— {} · {count} · fob list --expand{}",
+                        p.reset(),
+                        p.bold(),
+                        first.integration,
+                        p.reset(),
+                        p.muted(),
+                        first.state.describe(),
+                        p.reset(),
+                    );
+                } else {
+                    let tint = p.tint(first.tint);
+                    let _ = writeln!(
+                        out,
+                        "{dot_color}{dot}{} {}{}{}  {tint}{}{}  {}— {} · {count} · fob list --expand{}",
+                        p.reset(),
+                        p.bold(),
+                        first.integration,
+                        p.reset(),
+                        first.provider,
+                        p.reset(),
+                        p.muted(),
+                        first.state.describe(),
+                        p.reset(),
+                    );
+                }
+            }
+            BlockKind::Expanded => {
+                let group = chunks[i];
+                i += 1;
+                let first = &group[0];
+                let (dot, dot_color) = p.dot(first.state.tone());
+                let state_suffix = if first.state == SignInState::SignedIn {
+                    String::new()
+                } else {
+                    format!("  {}— {}{}", p.muted(), first.state.describe(), p.reset())
+                };
+                if first.provider.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "{dot_color}{dot}{} {}{}{}{state_suffix}",
+                        p.reset(),
+                        p.bold(),
+                        first.integration,
+                        p.reset(),
+                    );
+                } else {
+                    let tint = p.tint(first.tint);
+                    let _ = writeln!(
+                        out,
+                        "{dot_color}{dot}{} {}{}{}  {tint}{}{}{state_suffix}",
+                        p.reset(),
+                        p.bold(),
+                        first.integration,
+                        p.reset(),
+                        first.provider,
+                        p.reset(),
+                    );
+                }
+                let id_width = group.iter().map(|r| ui::width(r.id)).max().unwrap_or(0);
+                let env_width = group
+                    .iter()
+                    .map(InteractiveListRow::env_width)
+                    .max()
+                    .unwrap_or(0);
+                let access_width = group
+                    .iter()
+                    .map(InteractiveListRow::access_width)
+                    .max()
+                    .unwrap_or(0);
+                let signed_out = first.state == SignInState::SignedOut;
+                for row in group {
+                    guessed |= row.has_guess();
+                    let has_after_id =
+                        row.env.is_some() || row.access.is_some() || !row.extra.is_empty();
+                    let mut line = String::from("  ");
+                    let id_text = if has_after_id {
+                        ui::pad(row.id, id_width)
+                    } else {
+                        row.id.to_string()
+                    };
+                    if signed_out {
+                        line.push_str(&format!("{}{id_text}{}", p.muted(), p.reset()));
+                    } else {
+                        line.push_str(&id_text);
+                    }
+                    if env_width > 0 && has_after_id {
+                        line.push_str("  ");
+                        let has_after_env = row.access.is_some() || !row.extra.is_empty();
+                        push_env_cell(
+                            &mut line,
+                            row.env.as_ref(),
+                            env_width,
+                            has_after_env,
+                            signed_out,
+                            p,
+                        );
+                    }
+                    if access_width > 0 && (row.access.is_some() || !row.extra.is_empty()) {
+                        line.push_str("  ");
+                        push_access_cell(
+                            &mut line,
+                            row.access,
+                            access_width,
+                            !row.extra.is_empty(),
+                            signed_out,
+                            p,
+                        );
+                    }
+                    if !row.extra.is_empty() {
+                        line.push_str(&format!("  {}{}{}", p.muted(), row.extra, p.reset()));
+                    }
+                    let _ = writeln!(out, "{line}");
+                }
+            }
+        }
+        prev_kind = Some(cur_kind);
+    }
+
+    (out, guessed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1921,5 +2197,196 @@ accounts = ["111111111111"]
                 "tok{i:02}: {counts:?}"
             );
         }
+    }
+
+    #[test]
+    fn format_list_interactive_handles_singletons_collapse_expand_account_and_orphan_guesses() {
+        let plain = ui::Palette {
+            styled: false,
+            truecolor: false,
+        };
+        let row = |integration: &'static str,
+                   provider: &str,
+                   state: SignInState,
+                   id: &'static str,
+                   env: Option<(&str, bool)>,
+                   access: Option<(Access, bool)>,
+                   extra: &str| InteractiveListRow {
+            integration,
+            provider: provider.to_string(),
+            tint: None,
+            state,
+            id,
+            env: env.map(|(s, g)| (s.to_string(), g)),
+            access,
+            extra: extra.to_string(),
+        };
+
+        let fixture = vec![
+            row(
+                "crates-io",
+                "Token · crates.io",
+                SignInState::SignedIn,
+                "crates-io/default/crates-io",
+                None,
+                None,
+                "",
+            ),
+            row(
+                "gh-one",
+                "GitHub · user-a",
+                SignInState::SignedIn,
+                "gh-one/user-a/github",
+                None,
+                None,
+                "",
+            ),
+            row(
+                "work",
+                "AWS IAM Identity Center",
+                SignInState::NeedsCheck,
+                "work/management/AdministratorAccess",
+                None,
+                Some((Access::Admin, true)),
+                "",
+            ),
+            row(
+                "work",
+                "AWS IAM Identity Center",
+                SignInState::NeedsCheck,
+                "work/test/AdministratorAccess",
+                Some(("test", true)),
+                Some((Access::Admin, true)),
+                "",
+            ),
+            row(
+                "cf",
+                "Cloudflare",
+                SignInState::SignedOut,
+                "cf/acct1/dns-edit",
+                None,
+                Some((Access::Write, false)),
+                "",
+            ),
+            row(
+                "cf",
+                "Cloudflare",
+                SignInState::SignedOut,
+                "cf/acct1/read",
+                None,
+                Some((Access::Read, false)),
+                "",
+            ),
+        ];
+
+        // Bare unfiltered listing: aligned singletons, expanded `!` group, collapsed `cf` summary.
+        let (bare, guessed) = format_list_interactive(&fixture, false, false, false, plain);
+        assert!(guessed);
+        assert_eq!(
+            bare,
+            "\
+● crates-io/default/crates-io  Token · crates.io
+● gh-one/user-a/github         GitHub · user-a
+
+! work  AWS IAM Identity Center  — sign-in may have ended
+  work/management/AdministratorAccess         admin?
+  work/test/AdministratorAccess        test?  admin?
+
+○ cf  Cloudflare  — signed out · 2 profiles · fob list --expand
+"
+        );
+
+        // `--expand` expands the signed-out Cloudflare group with per-group column alignment.
+        let (expanded, guessed) = format_list_interactive(&fixture, false, false, true, plain);
+        assert!(guessed);
+        assert!(
+            expanded.contains(
+                "\n○ cf  Cloudflare  — signed out\n  cf/acct1/dns-edit  write\n  cf/acct1/read      read\n"
+            ),
+            "{expanded}"
+        );
+
+        // Filtered query expands signed-out groups without `--expand`.
+        let (filtered, guessed) = format_list_interactive(&fixture[4..], false, true, false, plain);
+        assert!(!guessed);
+        assert_eq!(
+            filtered,
+            "\
+○ cf  Cloudflare  — signed out
+  cf/acct1/dns-edit  write
+  cf/acct1/read      read
+"
+        );
+
+        // Guesses only inside a collapsed signed-out group produce no orphan guess note.
+        let collapsed_guesses = vec![
+            row(
+                "cf",
+                "Cloudflare",
+                SignInState::SignedOut,
+                "cf/prod/admin",
+                Some(("prod", true)),
+                Some((Access::Admin, true)),
+                "",
+            ),
+            row(
+                "cf",
+                "Cloudflare",
+                SignInState::SignedOut,
+                "cf/dev/admin",
+                Some(("dev", true)),
+                Some((Access::Admin, true)),
+                "",
+            ),
+        ];
+        let (collapsed, guessed) =
+            format_list_interactive(&collapsed_guesses, false, false, false, plain);
+        assert!(!guessed, "{collapsed}");
+        assert_eq!(
+            collapsed,
+            "○ cf  Cloudflare  — signed out · 2 profiles · fob list --expand\n"
+        );
+        let (_, expanded_guessed) =
+            format_list_interactive(&collapsed_guesses, false, false, true, plain);
+        assert!(expanded_guessed);
+
+        // Signed-out singleton stays a literal copyable ID (never collapsed).
+        let (singleton_out, _) =
+            format_list_interactive(&collapsed_guesses[..1], false, false, false, plain);
+        assert_eq!(
+            singleton_out,
+            "○ cf/prod/admin  prod?  admin?  Cloudflare  — signed out\n"
+        );
+
+        // `--account` renders one flat table in existing access order without regrouping.
+        let account_rows = vec![
+            row(
+                "cf",
+                "Cloudflare",
+                SignInState::SignedOut,
+                "cf/acct1/read",
+                None,
+                Some((Access::Read, false)),
+                "",
+            ),
+            row(
+                "work",
+                "AWS IAM Identity Center",
+                SignInState::NeedsCheck,
+                "work/acct1/Admin",
+                None,
+                Some((Access::Admin, true)),
+                "via work/hub/Admin",
+            ),
+        ];
+        let (by_acct, guessed) = format_list_interactive(&account_rows, true, false, false, plain);
+        assert!(guessed);
+        assert_eq!(
+            by_acct,
+            "\
+○ cf/acct1/read     read    signed out
+! work/acct1/Admin  admin?  via work/hub/Admin, sign-in may have ended
+"
+        );
     }
 }

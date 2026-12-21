@@ -855,19 +855,45 @@ async fn list_status_check_and_config_check_use_unified_styling_in_a_terminal() 
     fob.ok(&["sync", "other"]);
     std::fs::remove_file(fob.secret("aws-sso/other/token")).unwrap();
 
-    // 1. `fob list` groups profiles by integration with provider header, state dots, and `·` footer.
+    // 1. `fob list` collapses signed-out multi-profile groups by default, while
+    //    `--expand` and filtered queries show every matching literal ID.
     let mut t = Terminal::run(fob.command(&["list"]), 120);
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    t.wait_for("fob list --expand", 1);
+    let shown = dialoguer::console::strip_ansi_codes(&t.text()).into_owned();
+    assert!(
+        shown.contains("● acme  AWS IAM Identity Center")
+            && shown.contains("  acme/dev/Admin")
+            && shown.contains(
+                "○ other  AWS IAM Identity Center  — signed out · 2 profiles · fob list --expand"
+            )
+            && !shown.contains("other/prod/Admin")
+            && shown.contains("· ? marks a guess from the profile's name")
+            && !shown.contains("fob: ? marks"),
+        "{shown}"
+    );
+
+    let mut t = Terminal::run(fob.command(&["list", "--expand"]), 120);
     assert!(t.child.wait().unwrap().success(), "{}", t.text());
     t.wait_for("other/prod/Admin", 1);
     let shown = dialoguer::console::strip_ansi_codes(&t.text()).into_owned();
     assert!(
-        shown.contains("● acme  AWS IAM Identity Center")
-            && shown.contains("○ other  AWS IAM Identity Center  — signed out")
-            && shown.contains("  acme/dev/Admin")
-            && shown.contains("  other/prod/Admin")
-            && shown.contains("· ? marks a guess from the profile's name")
-            && !shown.contains("(signed out)")
-            && !shown.contains("fob: ? marks"),
+        shown.contains("○ other  AWS IAM Identity Center  — signed out")
+            && !shown.contains("fob list --expand")
+            && shown.contains("  other/dev/Admin")
+            && shown.contains("  other/prod/Admin"),
+        "{shown}"
+    );
+
+    let mut t = Terminal::run(fob.command(&["list", "other"]), 120);
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    t.wait_for("other/prod/Admin", 1);
+    let shown = dialoguer::console::strip_ansi_codes(&t.text()).into_owned();
+    assert!(
+        shown.contains("○ other  AWS IAM Identity Center  — signed out")
+            && !shown.contains("fob list --expand")
+            && shown.contains("  other/dev/Admin")
+            && shown.contains("  other/prod/Admin"),
         "{shown}"
     );
 

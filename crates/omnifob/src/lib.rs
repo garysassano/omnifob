@@ -712,9 +712,10 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
         Command::List {
             query: words,
             json,
+            expand,
             account,
         } => {
-            app.list(query(&words).as_deref(), json, account.as_deref())
+            app.list(query(&words).as_deref(), json, expand, account.as_deref())
                 .await?
         }
         Command::Env {

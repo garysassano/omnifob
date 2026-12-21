@@ -65,7 +65,7 @@ Under a coding agent, fob never guesses and takes only full ids; see [Coding age
 
 ## Listing profiles
 
-`fob list` shows each profile with its environment and access level ([how they are worked out](configuration.md#environments-and-access-levels)). Piped into another program, plain `fob list` prints only the ids.
+`fob list` (alias `fob ls`) shows each profile with its environment and access level ([how they are worked out](configuration.md#environments-and-access-levels)). At an interactive terminal, single-profile integrations appear on one line, multi-profile integrations group under a provider heading, and signed-out multi-profile integrations are summarized by count (`--expand` or a filter query shows every literal ID); `--account` keeps a flat access-ordered table. Piped into another program, plain `fob list` prints only the ids.
 
 Edits to the config (a role, a template, an integration removed) apply to the synced profiles at once. `fob sync` is for what only the provider knows: new accounts and roles, and accounts a filter in the config left out before. `fob sync <integration>` touches that integration only; `fob sync` also drops those the config no longer has, unless they came from another config file (`--config`) that still exists.
 
