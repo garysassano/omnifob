@@ -235,6 +235,9 @@ pub(crate) enum Command {
         /// Print JSON with each profile's account and role, for scripts and agents
         #[arg(long)]
         json: bool,
+        /// Show every matching profile ID, including signed-out groups in terminal output
+        #[arg(long)]
+        expand: bool,
         /// Only the profiles in one account (an account ID, or a profile in it),
         /// from least to most access: where to look when a role is denied
         #[arg(
