@@ -322,6 +322,10 @@ fn interactive() -> bool {
     !agent::active() && std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
 }
 
+pub(crate) fn stdout_interactive() -> bool {
+    !agent::active() && std::io::stdout().is_terminal()
+}
+
 struct App {
     config: Config,
     /// The profiles there are: what was synced, as the config has it now.
@@ -519,12 +523,29 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
                     } else {
                         "integrations"
                     };
-                    println!("ok   {} ({count} {noun})", config_file.display());
-                    if let Some(hint) = std::fs::read_to_string(&config_file)
+                    let hint = std::fs::read_to_string(&config_file)
                         .ok()
-                        .and_then(|text| omnifob_core::config::schema_line_hint(&text))
-                    {
-                        println!("hint {hint}");
+                        .and_then(|text| omnifob_core::config::schema_line_hint(&text));
+                    if stdout_interactive() {
+                        let p = ui::Palette::detect_stdout();
+                        println!(
+                            "{}✓{} {}{}{} {}— {count} {noun}{}",
+                            p.ok(),
+                            p.reset(),
+                            p.bold(),
+                            config_file.display(),
+                            p.reset(),
+                            p.muted(),
+                            p.reset(),
+                        );
+                        if let Some(hint) = hint {
+                            println!("  {}{hint}{}", p.muted(), p.reset());
+                        }
+                    } else {
+                        println!("ok   {} ({count} {noun})", config_file.display());
+                        if let Some(hint) = hint {
+                            println!("hint {hint}");
+                        }
                     }
                 }
                 Ok(ExitCode::SUCCESS)

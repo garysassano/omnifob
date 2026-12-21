@@ -2,17 +2,17 @@
 //! one (`fob exec`, `fob use` and the rest).
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
-use dialoguer::console::style;
 use jiff::Timestamp;
 use omnifob_core::history::{self, History};
+use omnifob_core::labels::{self, Access};
 use omnifob_core::profile::{ProfileCache, SyncedProfiles};
-use omnifob_core::{Code, Coded, Error, Integration, Profile, Target, labels, paths, providers};
+use omnifob_core::{Code, Coded, Error, Integration, Profile, Target, paths, providers};
 
-use crate::login::provider_tint;
+use crate::login::{provider_name, provider_tint};
 use crate::picker::{Choice, Picker, Sort, Tone};
 use crate::{App, agent, interactive, profiles_file, ui};
 
@@ -599,6 +599,10 @@ impl App {
             }
             return Ok(());
         }
+        if crate::stdout_interactive() {
+            self.print_list_interactive(&profiles, &sign_ins, closed, via);
+            return Ok(());
+        }
         let mut guessed = false;
         let rows: Vec<[String; 4]> = profiles
             .iter()
@@ -655,13 +659,7 @@ impl App {
                 if widths[i] == 0 {
                     continue;
                 }
-                let padded = format!("{}  ", crate::ui::pad(cell, widths[i]));
-                let styled = match i {
-                    1 if is_production(cell) => style(padded).red().bold().to_string(),
-                    3 => style(padded).dim().to_string(),
-                    _ => padded,
-                };
-                line.push_str(&styled);
+                line.push_str(&format!("{}  ", crate::ui::pad(cell, widths[i])));
             }
             println!("{}", line.trim_end());
         }
@@ -671,6 +669,226 @@ impl App {
             );
         }
         Ok(())
+    }
+
+    /// Renders `fob list` in an interactive terminal grouped by integration,
+    /// using the shared `ui::Palette`, `picker` state dots and provider tints.
+    fn print_list_interactive<'a>(
+        &self,
+        profiles: &[&'a Profile],
+        sign_ins: &HashMap<&str, SignInState>,
+        closed: impl Fn(&Profile) -> bool,
+        via: impl Fn(&Profile) -> Option<String>,
+    ) {
+        struct ListRow<'a> {
+            integration: &'a str,
+            id: &'a str,
+            env: Option<(String, bool)>,
+            access: Option<(Access, bool)>,
+            extra: String,
+        }
+
+        let mut guessed = false;
+        let rows: Vec<ListRow<'a>> = profiles
+            .iter()
+            .map(|p| {
+                let found = labels::of(&self.config, p);
+                let env = found.env.map(|(env, source)| {
+                    let g = source == labels::Source::Name;
+                    guessed |= g;
+                    (env, g)
+                });
+                let access = found.access.map(|(access, source)| {
+                    let g = source == labels::Source::Name;
+                    guessed |= g;
+                    (access, g)
+                });
+                let mut notes = Vec::new();
+                if closed(p) {
+                    notes.push("not open to agents".to_string());
+                }
+                if let Some(via) = via(p) {
+                    notes.push(format!("via {via}"));
+                }
+                ListRow {
+                    integration: &p.integration,
+                    id: &p.id,
+                    env,
+                    access,
+                    extra: notes.join(", "),
+                }
+            })
+            .collect();
+
+        let id_width = rows
+            .iter()
+            .map(|r| crate::ui::width(r.id))
+            .max()
+            .unwrap_or(0);
+        let env_width = rows
+            .iter()
+            .map(|r| match &r.env {
+                Some((text, g)) => crate::ui::width(text) + usize::from(*g),
+                None => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        let access_width = rows
+            .iter()
+            .map(|r| match r.access {
+                Some((access, g)) => access.as_str().len() + usize::from(g),
+                None => 0,
+            })
+            .max()
+            .unwrap_or(0);
+
+        let p = crate::ui::Palette::detect_stdout();
+        for (group_idx, group) in rows
+            .chunk_by(|a, b| a.integration == b.integration)
+            .enumerate()
+        {
+            if group_idx > 0 {
+                println!();
+            }
+            let name = group[0].integration;
+            let state = sign_ins[name];
+            let (dot, dot_color) = p.dot(state.tone());
+            let integration = self.config.integrations.get(name);
+            let provider = integration.map(provider_name).unwrap_or_default();
+            let tint = p.tint(integration.and_then(provider_tint));
+            let state_suffix = if state == SignInState::SignedIn {
+                String::new()
+            } else {
+                format!("  {}— {}{}", p.muted(), state.describe(), p.reset())
+            };
+            if provider.is_empty() {
+                println!(
+                    "{dot_color}{dot}{} {}{name}{}{state_suffix}",
+                    p.reset(),
+                    p.bold(),
+                    p.reset(),
+                );
+            } else {
+                println!(
+                    "{dot_color}{dot}{} {}{name}{}  {tint}{provider}{}{state_suffix}",
+                    p.reset(),
+                    p.bold(),
+                    p.reset(),
+                    p.reset(),
+                );
+            }
+
+            let signed_out = state == SignInState::SignedOut;
+            for row in group {
+                let has_after_id =
+                    row.env.is_some() || row.access.is_some() || !row.extra.is_empty();
+                let mut line = String::from("  ");
+                let id_text = if has_after_id {
+                    crate::ui::pad(row.id, id_width)
+                } else {
+                    row.id.to_string()
+                };
+                if signed_out {
+                    line.push_str(&format!("{}{id_text}{}", p.muted(), p.reset()));
+                } else {
+                    line.push_str(&id_text);
+                }
+
+                if env_width > 0 && has_after_id {
+                    line.push_str("  ");
+                    let has_after_env = row.access.is_some() || !row.extra.is_empty();
+                    match &row.env {
+                        Some((text, is_guess)) => {
+                            let visible = crate::ui::width(text) + usize::from(*is_guess);
+                            let pad_len = if has_after_env {
+                                env_width.saturating_sub(visible)
+                            } else {
+                                0
+                            };
+                            let q = if *is_guess {
+                                format!("{}?{}", p.muted(), p.reset())
+                            } else {
+                                String::new()
+                            };
+                            if !signed_out && is_production(text) {
+                                line.push_str(&format!(
+                                    "{}{}{text}{}{q}",
+                                    p.bold(),
+                                    p.danger(),
+                                    p.reset()
+                                ));
+                            } else {
+                                line.push_str(&format!("{}{text}{}{q}", p.muted(), p.reset()));
+                            }
+                            line.push_str(&" ".repeat(pad_len));
+                        }
+                        None if has_after_env => {
+                            line.push_str(&" ".repeat(env_width));
+                        }
+                        None => {}
+                    }
+                }
+
+                if access_width > 0 && (row.access.is_some() || !row.extra.is_empty()) {
+                    line.push_str("  ");
+                    let has_after_access = !row.extra.is_empty();
+                    match row.access {
+                        Some((access, is_guess)) => {
+                            let text = access.as_str();
+                            let visible = text.len() + usize::from(is_guess);
+                            let pad_len = if has_after_access {
+                                access_width.saturating_sub(visible)
+                            } else {
+                                0
+                            };
+                            let q = if is_guess {
+                                format!("{}?{}", p.muted(), p.reset())
+                            } else {
+                                String::new()
+                            };
+                            if signed_out {
+                                line.push_str(&format!("{}{text}{}{q}", p.muted(), p.reset()));
+                            } else {
+                                match access {
+                                    Access::Admin => line.push_str(&format!(
+                                        "{}{text}{}{q}",
+                                        p.code(),
+                                        p.reset()
+                                    )),
+                                    Access::Write => line.push_str(&format!("{text}{q}")),
+                                    Access::Read => line.push_str(&format!(
+                                        "{}{text}{}{q}",
+                                        p.muted(),
+                                        p.reset()
+                                    )),
+                                }
+                            }
+                            line.push_str(&" ".repeat(pad_len));
+                        }
+                        None if has_after_access => {
+                            line.push_str(&" ".repeat(access_width));
+                        }
+                        None => {}
+                    }
+                }
+
+                if !row.extra.is_empty() {
+                    line.push_str(&format!("  {}{}{}", p.muted(), row.extra, p.reset()));
+                }
+
+                println!("{line}");
+            }
+        }
+
+        if guessed {
+            let _ = std::io::stdout().flush();
+            let p_err = crate::ui::Palette::detect();
+            eprintln!(
+                "\n{}· ? marks a guess from the profile's name; [[labels]] in the config states them{}",
+                p_err.muted(),
+                p_err.reset(),
+            );
+        }
     }
 
     /// Filters and orders profiles for `fob list`, reading sign-in state only

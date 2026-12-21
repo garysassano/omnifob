@@ -9,6 +9,8 @@ use omnifob_core::{Integration, paths};
 use serde_json::json;
 
 use crate::App;
+use crate::login::provider_tint;
+use crate::picker::{Tint, Tone};
 
 /// How `fob check` reports.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -59,12 +61,20 @@ impl App {
                 vec![self.select_prepared(pick, &skipped)?]
             };
             // All at once, reported in the order given.
-            let outcomes = futures_util::future::join_all(
+            let check_all = futures_util::future::join_all(
                 profiles
                     .iter()
                     .map(|profile| providers::check_profile(&self.config, profile)),
-            )
-            .await;
+            );
+            let outcomes = if output == Output::Text {
+                let label = match profiles.as_slice() {
+                    [only] => format!("Checking '{}'...", only.id),
+                    many => format!("Checking {} profiles...", many.len()),
+                };
+                crate::login_ui::with_spinner(&label, check_all).await
+            } else {
+                check_all.await
+            };
             for (profile, result) in profiles.iter().zip(outcomes) {
                 results.push((
                     profile.id.clone(),
@@ -93,12 +103,20 @@ impl App {
                 .map(|name| Ok((*name, self.config.integration(name)?)))
                 .collect::<anyhow::Result<Vec<_>>>()?;
             // All at once, reported in the order given (config order).
-            let outcomes = futures_util::future::join_all(
+            let check_all = futures_util::future::join_all(
                 checked
                     .iter()
                     .map(|(name, integration)| providers::check_sign_in(name, integration)),
-            )
-            .await;
+            );
+            let outcomes = if output == Output::Text {
+                let label = match checked.as_slice() {
+                    [(only, _)] => format!("Checking '{only}'..."),
+                    many => format!("Checking {} integrations...", many.len()),
+                };
+                crate::login_ui::with_spinner(&label, check_all).await
+            } else {
+                check_all.await
+            };
             for ((name, _), result) in checked.iter().zip(outcomes) {
                 results.push((
                     name.to_string(),
@@ -111,10 +129,37 @@ impl App {
         match output {
             Output::Quiet => {}
             Output::Text => {
-                for (what, _, result) in &results {
-                    match result {
-                        Ok(detail) => println!("ok   {what}: {detail}"),
-                        Err(failure) => println!("FAIL {what}: {}", failure.message),
+                if crate::stdout_interactive() {
+                    let p = crate::ui::Palette::detect_stdout();
+                    for (what, _, result) in &results {
+                        match result {
+                            Ok(detail) => println!(
+                                "{}✓{} {}{what}{} {}— {detail}{}",
+                                p.ok(),
+                                p.reset(),
+                                p.bold(),
+                                p.reset(),
+                                p.muted(),
+                                p.reset(),
+                            ),
+                            Err(failure) => println!(
+                                "{}✗{} {}{what}{} {}— {}{}",
+                                p.warn(),
+                                p.reset(),
+                                p.bold(),
+                                p.reset(),
+                                p.muted(),
+                                failure.message,
+                                p.reset(),
+                            ),
+                        }
+                    }
+                } else {
+                    for (what, _, result) in &results {
+                        match result {
+                            Ok(detail) => println!("ok   {what}: {detail}"),
+                            Err(failure) => println!("FAIL {what}: {}", failure.message),
+                        }
                     }
                 }
             }
@@ -160,6 +205,7 @@ impl App {
             rows.push(Row {
                 name,
                 kind: integration.kind(),
+                tint: provider_tint(integration),
                 state,
                 sign_in,
                 account,
@@ -227,6 +273,10 @@ impl App {
                 "warnings": crate::logging::warnings_json(),
             });
             println!("{}", serde_json::to_string_pretty(&value)?);
+            return Ok(());
+        }
+        if crate::stdout_interactive() {
+            print_status_interactive(&secrets, active.as_ref(), &skills, &rows, now)?;
             return Ok(());
         }
         println!("Secrets: {secrets}");
@@ -347,11 +397,114 @@ fn check_json(result: &Result<String, Failure>) -> serde_json::Value {
 struct Row<'a> {
     name: &'a str,
     kind: &'static str,
+    tint: Option<Tint>,
     state: String,
     sign_in: SignIn,
     account: Option<String>,
     profiles: usize,
     synced_at: Option<Timestamp>,
+}
+
+fn print_status_interactive(
+    secrets: &str,
+    active: Option<&(String, Option<Timestamp>)>,
+    skills: &[crate::skill::Copy],
+    rows: &[Row<'_>],
+    now: Timestamp,
+) -> anyhow::Result<()> {
+    let p = crate::ui::Palette::detect_stdout();
+    println!("{}Secrets{}  {secrets}", p.muted(), p.reset());
+    if let Some((id, expires_at)) = active {
+        let until = match expires_at {
+            Some(at) if *at <= now => " (expired)".to_string(),
+            Some(at) => format!(" (expires in {})", age(at.duration_since(now))),
+            None => String::new(),
+        };
+        println!(
+            "{}Active{}   {}{id}{}{}{until}{}",
+            p.muted(),
+            p.reset(),
+            p.bold(),
+            p.reset(),
+            p.muted(),
+            p.reset(),
+        );
+    }
+    for problem in skills.iter().filter_map(crate::skill::Copy::problem) {
+        println!(
+            "{}·{} {}{problem}{}",
+            p.warn(),
+            p.reset(),
+            p.muted(),
+            p.reset()
+        );
+    }
+    if rows.is_empty() {
+        println!(
+            "\n{}· No integrations configured in {}{}",
+            p.muted(),
+            paths::config_file()?.display(),
+            p.reset(),
+        );
+        return Ok(());
+    }
+    println!();
+    let name_width = rows
+        .iter()
+        .map(|r| crate::ui::width(r.name))
+        .max()
+        .unwrap_or(0);
+    let kind_width = rows.iter().map(|r| r.kind.len()).max().unwrap_or(0);
+    let state_width = rows
+        .iter()
+        .map(|r| crate::ui::width(&r.state))
+        .max()
+        .unwrap_or(0);
+    let profiles_labels: Vec<String> = rows
+        .iter()
+        .map(|r| crate::profiles_count(r.profiles))
+        .collect();
+    let profiles_width = profiles_labels.iter().map(|s| s.len()).max().unwrap_or(0);
+    for (row, profiles) in rows.iter().zip(&profiles_labels) {
+        let tone = match row.sign_in.standing(now) {
+            Standing::SignedIn => Tone::Good,
+            Standing::NeedsCheck => Tone::Warn,
+            Standing::SignedOut => Tone::Off,
+        };
+        let (dot, dot_color) = p.dot(tone);
+        let signed_out = tone == Tone::Off;
+        let name = crate::ui::pad(row.name, name_width);
+        let kind = crate::ui::pad(row.kind, kind_width);
+        let state = crate::ui::pad(&row.state, state_width);
+        let profiles = crate::ui::pad(profiles, profiles_width);
+        let synced = match row.synced_at {
+            Some(at) => format!("synced {} ago", age(now.duration_since(at))),
+            None => "not synced".to_string(),
+        };
+        let name_color = if signed_out { p.muted() } else { p.bold() };
+        let kind_color = p.tint(row.tint);
+        let state_color = if signed_out { p.muted() } else { "" };
+        let state_reset = if signed_out { p.reset() } else { "" };
+        println!(
+            "{dot_color}{dot}{} {name_color}{name}{}  {kind_color}{kind}{}  {state_color}{state}{state_reset}  {}{profiles} · {synced}{}",
+            p.reset(),
+            p.reset(),
+            p.reset(),
+            p.muted(),
+            p.reset(),
+        );
+    }
+    if rows
+        .iter()
+        .any(|row| row.sign_in.standing(now) == Standing::NeedsCheck)
+    {
+        println!(
+            "\n{}· Sign-ins that renew \"if still open\" may have ended since; `fob check` asks the providers.{}",
+            p.muted(),
+            p.reset(),
+        );
+    }
+    Ok(())
 }
 
 /// The profile `fob use` made active in this shell, and when its

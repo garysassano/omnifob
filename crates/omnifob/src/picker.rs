@@ -404,10 +404,7 @@ impl Picker<'_> {
             );
             if detail_width > 0 {
                 let offset = choice.name.chars().count() + 1;
-                let tint = match choice.tint {
-                    Some((r, g, b)) if p.truecolor => format!("\x1b[38;2;{r};{g};{b}m"),
-                    _ => p.muted().to_string(),
-                };
+                let tint = p.tint(choice.tint);
                 line.push_str(&format!(
                     "{}   {}",
                     pad(&choice.name, name_width),
@@ -415,11 +412,7 @@ impl Picker<'_> {
                 ));
             }
             if let Some((tone, text)) = &choice.state {
-                let (dot, colour) = match tone {
-                    Tone::Good => ("●", p.ok()),
-                    Tone::Warn => ("●", p.code()),
-                    Tone::Off => ("○", p.muted()),
-                };
+                let (dot, colour) = p.dot(*tone);
                 let gap = if detail_width > 0 {
                     pad(&choice.detail, detail_width)
                 } else {
