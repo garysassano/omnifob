@@ -481,6 +481,45 @@ pub(crate) fn print_signed_in(name: &str, detail: Option<&str>, plain_detail: Op
     }
 }
 
+/// Prints that an existing working sign-in was kept instead of signing in
+/// again: styled `login_ui` lines at an interactive terminal, or the plain
+/// `fob:` line for scripts and agents.
+pub(crate) fn print_kept_sign_in(name: &str, detail: &str) {
+    if interactive() {
+        let p = Palette::detect();
+        let detail = kept_sign_in_detail(detail);
+        if detail.is_empty() {
+            eprintln!(
+                "{}·{} Already signed in to {}{name}{}",
+                p.muted(),
+                p.reset(),
+                p.bold(),
+                p.reset(),
+            );
+        } else {
+            eprintln!(
+                "{}·{} Already signed in to {}{name}{} {}— {detail}{}",
+                p.muted(),
+                p.reset(),
+                p.bold(),
+                p.reset(),
+                p.muted(),
+                p.reset(),
+            );
+        }
+        eprintln!("  {}Use --force to sign in again{}", p.muted(), p.reset());
+    } else {
+        eprintln!("fob: kept the sign-in of '{name}' ({detail}); --force signs in again");
+    }
+}
+
+fn kept_sign_in_detail(detail: &str) -> &str {
+    detail
+        .strip_prefix("signed in as ")
+        .unwrap_or(detail)
+        .trim()
+}
+
 /// Prints the synced profile count cleanly.
 pub(crate) fn print_synced(name: &str, count: usize) {
     let profiles = crate::profiles_count(count);
@@ -602,6 +641,7 @@ where
 
     let result = loop {
         tokio::select! {
+            biased;
             res = &mut fut => break res,
             _ = ticker.tick() => {
                 let spinner = format!(
@@ -1722,5 +1762,26 @@ mod tests {
     fn rows_count_wrapped_lines() {
         assert_eq!(rows_of(&[], 80), 0);
         assert_eq!(rows_of(&[0, 80, 81, 200], 80), 1 + 1 + 2 + 3);
+    }
+
+    #[test]
+    fn kept_sign_in_detail_strips_redundant_prefix() {
+        assert_eq!(
+            kept_sign_in_detail("signed in as octocat with scopes gist, repo"),
+            "octocat with scopes gist, repo"
+        );
+        assert_eq!(
+            kept_sign_in_detail("signed in as alice@example.com"),
+            "alice@example.com"
+        );
+        assert_eq!(
+            kept_sign_in_detail("session valid for https://acme.awsapps.com/start"),
+            "session valid for https://acme.awsapps.com/start"
+        );
+        assert_eq!(
+            kept_sign_in_detail("browser sign-in active, 2 account(s)"),
+            "browser sign-in active, 2 account(s)"
+        );
+        assert_eq!(kept_sign_in_detail("signed in as "), "");
     }
 }
