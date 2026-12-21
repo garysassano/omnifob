@@ -325,6 +325,27 @@ git names the account in `credential.https://github.com.username`, which an `inc
 - `store` and `erase` change nothing: tokens come only from `fob login`.
 - Under a coding agent, an account `[agent] profiles` leaves out — including one fob does not hold — is refused instead of passed to another helper.
 
+### SSH commit signing
+
+In a trusted terminal, run setup once per GitHub account and machine. Use a separate directory tree for each identity. Git transport can stay on HTTPS. No GitHub token or extra scope is needed.
+
+```sh
+fob github signing setup me --dir ~/git
+fob github signing setup client --dir ~/git-client --public-key ~/.ssh/client-signing.pub
+fob github signing check
+fob github signing check client
+```
+
+1. Supply a verified committer email for the intended GitHub account. Use a dedicated public key whose private key is available to your SSH agent, ideally a hardware-backed or approval-gated key. Setup can also run OpenSSH to create an Ed25519 key. Enter a nonempty passphrase directly into OpenSSH, then load it into the agent from a separate terminal. Where supported, `ssh-add -c -t 1h <private-key-path>` requires confirmation for each use and limits how long the key stays loaded. On Windows, check that Git's SSH signing tool can reach the same agent.
+2. Review the tree, account, email and SHA-256 fingerprint. Approve a disposable local commit and signature check. It uses a temporary repository and trust file, leaving your branches, hooks and global trust settings alone.
+3. If the key is missing on GitHub, fob opens [SSH and GPG keys](https://github.com/settings/keys) in the integration's browser. Confirm the account, choose **New SSH key → Signing Key**, paste only the public key and approve. Use a neutral title. Check the fingerprint against the one in your terminal. If you picked the wrong account, remove the key there. A timeout or interrupted setup can be retried with the same public key.
+4. After confirming registration, fob asks before writing a global Git `includeIf` rule and a managed file at `~/.config/git/omnifob-<username>.inc`. The file sets the HTTPS username, committer email, SSH format, pinned public signing key and automatic commit signing for that directory tree. Keep it outside repositories. Review existing conditional includes because later settings can override earlier ones.
+5. Run `check` inside a repository to check its effective settings too. Outside the tree the command checks only the managed settings, directory rule and public registration. It exits unsuccessfully on a missing or mismatched setup or an unavailable API. It never prompts for a signature. Check GitHub's verification of the next real pushed commit separately.
+
+To rotate, rerun setup with the replacement public key. After verifying the new key, remove the old registration in GitHub Settings and retire the old private key. Remove a compromised key immediately. Signing configuration and registration survive `fob logout` and `fob remove`. To stop automatic signing, remove the matching include from `git config --global --edit` and retire its managed file.
+
+A coding agent running as you may be able to copy private files or ask an unlocked SSH agent to sign. Keep human keys, trusted Git configuration, signing sockets and browser sessions outside its sandbox. Use a separate automation identity for unattended signing or review and sign the final commit yourself.
+
 ### gh
 
 `fob gh <args>` runs gh with the token of the account for the repository the command acts on, and `fob shim gh` writes a `gh` into `~/.local/bin` (or `--dir`) that runs `fob gh`, so plain `gh` does it, for coding agents and scripts too. Put that directory before gh's own on `PATH`; an existing `gh` there that fob did not write is kept unless `--force`. fob runs the first `gh` on `PATH` that is not its shim.

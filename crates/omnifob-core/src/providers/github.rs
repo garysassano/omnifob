@@ -1353,6 +1353,57 @@ pub async fn git_token(integration: &str, config: &GitHubConfig) -> Result<Strin
     Ok(git_credential(integration, config).await?.0)
 }
 
+/// Check a public key against the account's signing keys without using a
+/// credential. Compare the SSH wire blob, ignoring comments and titles.
+pub async fn signing_key_registered(username: &str, blob: &[u8]) -> anyhow::Result<bool> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    crate::config::check_login(username).map_err(anyhow::Error::msg)?;
+    #[derive(Deserialize)]
+    struct Key {
+        key: String,
+    }
+    let mut previous = None;
+    for page in 1..=MAX_PAGES {
+        let response = crate::http::client()
+            .get(format!(
+                "{}/users/{username}/ssh_signing_keys?per_page=100&page={page}",
+                api_base()
+            ))
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+            .context("could not reach GitHub")?;
+        if !response.status().is_success() {
+            bail!("GitHub signing key lookup returned {}", response.status());
+        }
+        let keys: Vec<Key> = crate::http::json(response, Limit::Listing).await?;
+        for key in &keys {
+            let encoded = key
+                .key
+                .split_ascii_whitespace()
+                .nth(1)
+                .context("invalid signing key from GitHub")?;
+            if !blob.is_empty()
+                && STANDARD
+                    .decode(encoded)
+                    .context("invalid signing key encoding from GitHub")?
+                    == blob
+            {
+                return Ok(true);
+            }
+        }
+        if keys.len() < 100 {
+            return Ok(false);
+        }
+        let first = keys.into_iter().next().map(|k| k.key);
+        if previous == first {
+            bail!("GitHub repeated a page of signing keys");
+        }
+        previous = first;
+    }
+    bail!("GitHub signing key listing exceeded {MAX_PAGES} pages")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

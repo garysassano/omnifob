@@ -16,6 +16,10 @@ First studied on 2026-10-09, when omnifob decided to leave GitHub accounts to gi
 
 What expiring tokens cannot do yet (contribute to other people's repositories) is tracked in [#123](https://github.com/garysassano/omnifob/issues/123).
 
+## Signing enrollment
+
+GitHub CLI can [upload an SSH signing key](https://cli.github.com/manual/gh_ssh-key_add) using a grant that can also register other keys. For [signing setup](../guides/configuration.md#ssh-commit-signing), fob uses the integration's browser for the write. It compares decoded public keys across pages of the [unauthenticated signing key list](https://docs.github.com/en/rest/users/ssh-signing-keys#list-ssh-signing-keys-for-a-user). Titles and comments do not identify a key. The public lookup and local signature test are independent of GitHub's verification of a pushed commit.
+
 ## Default scopes and permissions
 
 ### fob's tokens next to gh's and Git Credential Manager's

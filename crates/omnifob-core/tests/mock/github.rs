@@ -1076,3 +1076,42 @@ async fn expiring_tokens_reuse_and_missing_metadata_checks() {
     assert!(renews);
     assert!(ends > jiff::Timestamp::now());
 }
+
+#[tokio::test]
+async fn signing_keys_use_public_pages_and_compare_key_material() {
+    let (_scratch, server) = setup().await;
+    for (page, keys) in [
+        (
+            "1",
+            vec![serde_json::json!({"key":"ssh-ed25519 YWJj", "title":"xyz"}); 100],
+        ),
+        (
+            "2",
+            vec![serde_json::json!({"key":"ssh-ed25519 eHl6 unrelated-comment"})],
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path("/users/octocat/ssh_signing_keys"))
+            .and(query_param("page", page))
+            .and(query_param("per_page", "100"))
+            .and(|req: &wiremock::Request| !req.headers.contains_key("authorization"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(keys))
+            .mount(&server)
+            .await;
+    }
+    assert!(
+        github::signing_key_registered("octocat", b"xyz")
+            .await
+            .unwrap()
+    );
+    assert!(
+        !github::signing_key_registered("octocat", b"other")
+            .await
+            .unwrap()
+    );
+    assert!(
+        github::signing_key_registered("other", b"xyz")
+            .await
+            .is_err()
+    );
+}

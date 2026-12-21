@@ -25,6 +25,7 @@ jiff.workspace = true
 omnifob-core = { version = "0.34.0", path = "../omnifob-core" }
 open = "5.4.5"
 serde_json.workspace = true
+tempfile = "3.27.0"
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "signal", "sync", "time"] }
 toml_edit.workspace = true
 tracing.workspace = true

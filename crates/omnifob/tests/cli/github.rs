@@ -15,6 +15,155 @@ use crate::support::FOB;
 use crate::support::newly_audited;
 use crate::support::{Fob, texts};
 
+#[test]
+fn signing_is_interactive_and_respects_agent_access() {
+    let fob = Fob::new("signing-refuse");
+    fob.write_config("[agent]\nprofiles = [\"other/*/*\"]\n[integrations.gh]\ntype = \"github\"\nusername = \"octocat\"\n");
+    let setup = ["github", "signing", "setup", "gh"];
+    for output in [fob.run_as_agent(&setup), fob.run(&setup)] {
+        assert!(!output.status.success());
+        assert!(texts(&output).1.contains("requires a human"));
+    }
+    let output = fob.run_as_agent(&["github", "signing", "check", "gh"]);
+    assert!(!output.status.success());
+    assert!(texts(&output).1.contains("not_open_to_agents"));
+    let output = fob.run_as_agent(&["github", "signing", "check"]);
+    assert!(!texts(&output).0.contains("octocat"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_setup_pins_the_agent_key_and_checks_repository_overrides() {
+    use crate::support::Terminal;
+    use std::os::unix::fs::PermissionsExt;
+    let server = MockServer::start().await;
+    let fob = Fob::new("signing").with_var("OMNIFOB_GITHUB_API", &server.uri());
+    let opened = fob.root.join("opened");
+    fob.write_config(&format!(
+        r#"
+[browsers.work]
+type = "command"
+command = ['{}', "browser_child_records_its_url", "--exact", "--ignored", "{{url}}"]
+
+[integrations.gh]
+type = "github"
+username = "octocat"
+browser = "work"
+"#,
+        std::env::current_exe().unwrap().display()
+    ));
+    let tree = fob.root.join("Git tree");
+    let repo = tree.join("repo");
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let path = fob.root.join("key");
+    assert!(
+        Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-C", "fixture", "-N", "", "-f"])
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let public = path.with_extension("pub");
+    let key = std::fs::read_to_string(&public).unwrap();
+    Mock::given(method("GET"))
+        .and(wiremock::matchers::path("/users/octocat/ssh_signing_keys"))
+        .respond_with({
+            let opened = opened.clone();
+            move |_: &wiremock::Request| {
+                let body = if opened.exists() {
+                    json!([{"key":key}])
+                } else {
+                    json!([])
+                };
+                ResponseTemplate::new(200).set_body_json(body)
+            }
+        })
+        .mount(&server)
+        .await;
+    let setup = fob.command(&[
+        "github",
+        "signing",
+        "setup",
+        "gh",
+        "--dir",
+        tree.to_str().unwrap(),
+        "--public-key",
+        public.to_str().unwrap(),
+    ]);
+    // macOS runner homes under TMPDIR can exceed the Unix socket path limit.
+    // Keep only the socket in a short, private directory for this test.
+    let sockets = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    let mut isolated = Command::new("ssh-agent");
+    isolated
+        .arg("-a")
+        .arg(sockets.path().join("agent"))
+        .args(["sh", "-ec", r#"ssh-add -q "$1"; shift; exec "$@""#, "test"])
+        .arg(&path)
+        .arg(setup.get_program())
+        .args(setup.get_args())
+        .current_dir(&repo);
+    for (name, value) in setup.get_envs() {
+        if let Some(value) = value {
+            isolated.env(name, value);
+        } else {
+            isolated.env_remove(name);
+        }
+    }
+    isolated.env("OMNIFOB_E2E_BROWSER_OUT", &opened);
+    let mut t = Terminal::run(isolated, 120);
+    t.wait_for("Verified GitHub committer", 1);
+    t.type_in("test@example.invalid\r");
+    t.wait_for("Sign and verify", 1);
+    t.type_in("y");
+    t.wait_for("Copy the public key", 1);
+    t.type_in("n");
+    t.wait_for("Apply these Git settings", 1);
+    assert_eq!(
+        std::fs::read_to_string(opened).unwrap(),
+        "https://github.com/settings/keys passphrase=false"
+    );
+    assert!(
+        !fob.root
+            .join("home/.config/git/omnifob-octocat.inc")
+            .exists()
+    );
+    t.type_in("y");
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    let check = || {
+        fob.command(&["github", "signing", "check"])
+            .current_dir(&repo)
+            .env("OMNIFOB_AGENT", "1")
+            .env_remove("SSH_AUTH_SOCK")
+            .output()
+            .unwrap()
+    };
+    let result = check();
+    assert!(result.status.success(), "{:?}", texts(&result));
+    assert!(texts(&result).0.contains("signing untested"));
+    assert!(
+        Command::new("git")
+            .current_dir(&repo)
+            .args(["config", "user.signingKey", "other"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let result = check();
+    assert!(!result.status.success());
+    assert!(texts(&result).0.contains("user.signingKey differs"));
+}
+
 /// `fob status` names the account a GitHub token belongs to, as GitHub
 /// spells it, and never the configured one when they differ: fob refuses
 /// that token, so the integration is not signed in. An expired token says
