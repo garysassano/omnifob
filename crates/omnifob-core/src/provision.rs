@@ -207,9 +207,12 @@ impl Source {
         let Self {
             config, profile, ..
         } = self;
-        let mut creds = providers::credentials(config, profile, true, self.ttl).await?;
+        let answer = providers::credentials_with_source(config, profile, true, self.ttl).await?;
+        let mut cached = answer.cached;
+        let mut creds = answer.credentials;
         if self.ttl.is_none() && !still_served(&creds, Timestamp::now()) {
             creds = providers::credentials(config, profile, false, None).await?;
+            cached = false;
         }
         // Under `[agent] max_ttl` or scope-down policies, the SDKs' refreshes
         // stay as short and restricted as the initial credentials;
@@ -220,7 +223,7 @@ impl Source {
             "fob exec endpoint"
         };
         let policies: Vec<&str> = self.policies.iter().map(String::as_str).collect();
-        creds = providers::scope_aws_credentials(
+        creds = match providers::scope_aws_credentials(
             config,
             profile,
             creds,
@@ -228,7 +231,23 @@ impl Source {
             &policies,
             description,
         )
-        .await?;
+        .await
+        {
+            Ok(scoped) => scoped,
+            Err(e) if cached && providers::is_credentials_rejected(&e) => {
+                let fresh = providers::credentials(config, profile, false, self.ttl).await?;
+                providers::scope_aws_credentials(
+                    config,
+                    profile,
+                    fresh,
+                    self.max_ttl,
+                    &policies,
+                    description,
+                )
+                .await?
+            }
+            Err(e) => return Err(e),
+        };
         let creds = ending(creds);
         if ended(&creds) {
             return Err(

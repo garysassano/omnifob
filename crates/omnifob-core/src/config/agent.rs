@@ -1,7 +1,15 @@
 //! `[agent]`: what commands run by a coding agent may use.
 
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fmt::Write as _;
+
+use aws_lc_rs::digest;
 use jiff::SignedDuration;
-use serde::Deserialize;
+use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
+use serde::ser::{SerializeMap, SerializeSeq};
+use serde::{Deserialize, Serialize, Serializer};
 
 use super::opt_duration;
 
@@ -9,16 +17,47 @@ use super::opt_duration;
 /// characters.
 pub const MAX_AWS_SCOPE_POLICY_BYTES: usize = 2_048;
 
-/// Parses and compacts an IAM scope-down policy JSON document, checking that
-/// it is a JSON object and fits within AWS's 2,048-character `Policy` limit.
+/// 16 lowercase hex digits of the SHA-256 digest of a canonical IAM policy
+/// document, used in CloudTrail `ScopedSessionDescription` and `Debug`
+/// output so policies are traceable without logging their text.
+pub fn aws_policy_short_digest(normal: &str) -> String {
+    let hash = digest::digest(&digest::SHA256, normal.as_bytes());
+    let mut hex = String::with_capacity(16);
+    for byte in &hash.as_ref()[..8] {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Parses, validates, and canonicalizes an IAM scope-down policy JSON
+/// document: rejects invalid JSON, non-objects, duplicate object keys,
+/// characters outside AWS IAM's `U+0020..=U+00FF` + tab/LF/CR set, and
+/// documents over AWS's 2,048-byte `Policy` limit. Produces deterministic
+/// compact JSON with sorted object keys independent of `serde_json`
+/// feature flags, without quoting the policy text in errors.
 pub fn compact_aws_policy(raw: &str, label: &str) -> Result<String, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(raw).map_err(|e| format!("{label}: not valid JSON: {e}"))?;
-    if !value.is_object() {
+    let error = RefCell::new(None);
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let parsed = PolicyNodeSeed {
+        path: String::new(),
+        error: &error,
+    }
+    .deserialize(&mut de)
+    .and_then(|node| de.end().map(|()| node));
+    let node = match parsed {
+        Ok(node) => node,
+        Err(e) => {
+            return Err(match error.into_inner() {
+                Some(reason) => format!("{label}: {reason}"),
+                None => format!("{label}: not valid JSON: {e}"),
+            });
+        }
+    };
+    if !matches!(node, PolicyNode::Object(_)) {
         return Err(format!("{label}: IAM policy must be a JSON object"));
     }
     let compact =
-        serde_json::to_string(&value).map_err(|e| format!("{label}: serialising policy: {e}"))?;
+        serde_json::to_string(&node).map_err(|e| format!("{label}: serialising policy: {e}"))?;
     if compact.len() > MAX_AWS_SCOPE_POLICY_BYTES {
         return Err(format!(
             "{label}: compacted policy is {} bytes, over STS GetScopedCredentials' {MAX_AWS_SCOPE_POLICY_BYTES}-byte limit",
@@ -26,6 +65,162 @@ pub fn compact_aws_policy(raw: &str, label: &str) -> Result<String, String> {
         ));
     }
     Ok(compact)
+}
+
+enum PolicyNode {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    String(String),
+    Array(Vec<PolicyNode>),
+    Object(BTreeMap<String, PolicyNode>),
+}
+
+impl Serialize for PolicyNode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(b) => serializer.serialize_bool(*b),
+            Self::Number(n) => n.serialize(serializer),
+            Self::String(s) => serializer.serialize_str(s),
+            Self::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            Self::Object(map) => {
+                let mut out = serializer.serialize_map(Some(map.len()))?;
+                for (k, v) in map {
+                    out.serialize_entry(k, v)?;
+                }
+                out.end()
+            }
+        }
+    }
+}
+
+fn valid_iam_policy_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | '\u{0020}'..='\u{00FF}')
+}
+
+fn check_iam_chars(s: &str, path: &str) -> Result<(), String> {
+    if s.chars().all(valid_iam_policy_char) {
+        return Ok(());
+    }
+    if path.is_empty() {
+        Err("contains a character outside U+0020 to U+00FF".to_string())
+    } else {
+        Err(format!(
+            "contains a character outside U+0020 to U+00FF in {path}"
+        ))
+    }
+}
+
+fn child_path(parent: &str, key: &str) -> String {
+    if parent.is_empty() {
+        key.to_string()
+    } else {
+        format!("{parent}.{key}")
+    }
+}
+
+struct PolicyNodeSeed<'a> {
+    path: String,
+    error: &'a RefCell<Option<String>>,
+}
+
+impl<'de> DeserializeSeed<'de> for PolicyNodeSeed<'_> {
+    type Value = PolicyNode;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for PolicyNodeSeed<'_> {
+    type Value = PolicyNode;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(PolicyNode::Null)
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(PolicyNode::Bool(v))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(PolicyNode::Number(v.into()))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        Ok(PolicyNode::Number(v.into()))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        serde_json::Number::from_f64(v)
+            .map(PolicyNode::Number)
+            .ok_or_else(|| de::Error::custom("non-finite JSON number"))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if let Err(reason) = check_iam_chars(v, &self.path) {
+            *self.error.borrow_mut() = Some(reason);
+            return Err(de::Error::custom("invalid IAM policy character"));
+        }
+        Ok(PolicyNode::String(v.to_string()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        if let Err(reason) = check_iam_chars(&v, &self.path) {
+            *self.error.borrow_mut() = Some(reason);
+            return Err(de::Error::custom("invalid IAM policy character"));
+        }
+        Ok(PolicyNode::String(v))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(PolicyNodeSeed {
+            path: format!("{}[{}]", self.path, items.len()),
+            error: self.error,
+        })? {
+            items.push(item);
+        }
+        Ok(PolicyNode::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut entries = BTreeMap::new();
+        while let Some(key) = map.next_key::<String>()? {
+            let next_path = child_path(&self.path, &key);
+            if let Err(reason) = check_iam_chars(&key, &next_path) {
+                *self.error.borrow_mut() = Some(reason);
+                return Err(de::Error::custom("invalid IAM policy character"));
+            }
+            if entries.contains_key(&key) {
+                let escaped = key.escape_debug();
+                let reason = if self.path.is_empty() {
+                    format!("repeats the key \"{escaped}\"")
+                } else {
+                    format!("repeats the key \"{escaped}\" in {}", self.path)
+                };
+                *self.error.borrow_mut() = Some(reason);
+                return Err(de::Error::custom("duplicate JSON key"));
+            }
+            let value = map.next_value_seed(PolicyNodeSeed {
+                path: next_path,
+                error: self.error,
+            })?;
+            entries.insert(key, value);
+        }
+        Ok(PolicyNode::Object(entries))
+    }
 }
 
 /// Reads an IAM scope-down policy file (`~/` expanded) and compacts it.
@@ -52,7 +247,7 @@ fn expand_tilde(path: &str) -> anyhow::Result<std::path::PathBuf> {
 
 /// An AWS scope-down policy rule under `[[agent.aws_policies]]`.
 /// The first matching entry wins.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AgentAwsPolicy {
@@ -67,6 +262,23 @@ pub struct AgentAwsPolicy {
     /// Path to an IAM scope-down policy JSON file (`~/` expanded).
     #[serde(default)]
     pub policy_file: Option<String>,
+}
+
+/// Inline IAM policies can name sensitive resources, so `Debug` prints only
+/// the canonical digest rather than the policy text.
+impl fmt::Debug for AgentAwsPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let policy = self.policy.as_deref().map(|raw| {
+            compact_aws_policy(raw, "policy")
+                .map(|normal| format!("sha256:{}", aws_policy_short_digest(&normal)))
+                .unwrap_or_else(|_| "<invalid>".to_string())
+        });
+        f.debug_struct("AgentAwsPolicy")
+            .field("profiles", &self.profiles)
+            .field("policy", &policy)
+            .field("policy_file", &self.policy_file)
+            .finish()
+    }
 }
 
 /// Limits on what a coding agent can get, under `[agent]`.
@@ -408,5 +620,84 @@ mod tests {
         assert!(Config::parse("[[agent.aws_policies]]\nprofiles = []\npolicy = '{}'\n").is_err());
         let huge = format!(r#"{{"Statement":"{}"}}"#, "x".repeat(2050));
         assert!(compact_aws_policy(&huge, "aws_policies[0].policy").is_err());
+    }
+
+    #[test]
+    fn compact_aws_policy_canonicalizes_and_rejects_duplicates_and_invalid_chars() {
+        // Keys are sorted deterministically regardless of input order.
+        let a = compact_aws_policy(
+            r#"{ "Statement": [{ "Resource": "*", "Effect": "Allow", "Action": "s3:Get*" }], "Version": "2012-10-17" }"#,
+            "p",
+        )
+        .unwrap();
+        let b = compact_aws_policy(
+            r#"{"Version":"2012-10-17","Statement":[{"Action":"s3:Get*","Effect":"Allow","Resource":"*"}]}"#,
+            "p",
+        )
+        .unwrap();
+        assert_eq!(a, b);
+        assert_eq!(
+            a,
+            r#"{"Statement":[{"Action":"s3:Get*","Effect":"Allow","Resource":"*"}],"Version":"2012-10-17"}"#
+        );
+        let digest = aws_policy_short_digest(&a);
+        assert_eq!(digest.len(), 16);
+        assert!(digest.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(digest, aws_policy_short_digest(&b));
+
+        // Duplicate keys at root and nested paths are rejected without quoting values.
+        let dup_root = compact_aws_policy(
+            r#"{"Version":"2012-10-17","Version":"secret-value"}"#,
+            "test",
+        )
+        .unwrap_err();
+        assert!(
+            dup_root.contains(r#"repeats the key "Version""#),
+            "{dup_root}"
+        );
+        assert!(!dup_root.contains("secret-value"), "{dup_root}");
+
+        let dup_nested = compact_aws_policy(
+            r#"{"Statement":[{"Effect":"Allow","Effect":"Deny"}]}"#,
+            "test",
+        )
+        .unwrap_err();
+        assert!(
+            dup_nested.contains(r#"repeats the key "Effect" in Statement[0]"#),
+            "{dup_nested}"
+        );
+        assert!(!dup_nested.contains("Deny"), "{dup_nested}");
+
+        // Characters outside U+0020..=U+00FF (besides tab/LF/CR) are rejected without quoting values.
+        let bad_char = compact_aws_policy(
+            r#"{"Statement":[{"Sid":"héllo🚀","Effect":"Allow"}]}"#,
+            "test",
+        )
+        .unwrap_err();
+        assert!(
+            bad_char.contains("outside U+0020 to U+00FF in Statement[0].Sid"),
+            "{bad_char}"
+        );
+        assert!(!bad_char.contains("🚀"), "{bad_char}");
+
+        // Control chars other than tab/LF/CR are also rejected.
+        let bad_ctrl = compact_aws_policy(r#"{"Sid":"\u0007"}"#, "test").unwrap_err();
+        assert!(
+            bad_ctrl.contains("outside U+0020 to U+00FF in Sid"),
+            "{bad_ctrl}"
+        );
+
+        // Tab, LF, CR, and Latin-1 up to U+00FF are permitted.
+        assert!(compact_aws_policy(r#"{"Sid":"ok\t\n\r\u00ff"}"#, "test").is_ok());
+
+        // Debug redacts inline policy contents to the canonical digest.
+        let rule = AgentAwsPolicy {
+            profiles: vec!["acme/*/*".into()],
+            policy: Some(a.clone()),
+            policy_file: None,
+        };
+        let debug = format!("{rule:?}");
+        assert!(debug.contains(&format!("sha256:{digest}")), "{debug}");
+        assert!(!debug.contains("s3:Get*"), "{debug}");
     }
 }

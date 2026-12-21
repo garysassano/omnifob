@@ -678,6 +678,13 @@ pub fn via_role(config: &Config, profile: &Profile) -> Option<(String, String)> 
     }
 }
 
+/// Whether `err` is an STS rejection of the source session itself (expired,
+/// revoked, or invalid subject credentials), where fetching fresh base
+/// credentials may succeed.
+pub fn is_credentials_rejected(err: &crate::Error) -> bool {
+    matches!(err, Error::Other(e) if e.downcast_ref::<aws::sts::CredentialsRejected>().is_some())
+}
+
 /// Scopes temporary AWS credentials with STS `GetScopedCredentials` —
 /// shortening them to end within `max_ttl` and/or intersecting them with one
 /// or more IAM scope-down `policies`. Multiple policies are applied in order
