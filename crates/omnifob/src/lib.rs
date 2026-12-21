@@ -25,6 +25,7 @@ mod remove;
 mod rename;
 mod renew;
 mod shell;
+mod signing;
 mod skill;
 mod status;
 mod sync;
@@ -581,6 +582,9 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
     if config.agent.mark {
         omnifob_core::Context::current().set_agent_mark(true);
     }
+    if let Command::Github(cli::GithubCommand::Signing(command)) = command {
+        return signing::run(&config, command).await;
+    }
     let stored = load_profiles(&command)?;
     let command_name = match &command {
         Command::Exec { .. } => "exec",
@@ -643,6 +647,7 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
         Command::GitCredential { operation } => return app.git_credential(&operation).await,
         Command::Gh { args } => return app.gh(&args).await,
         Command::Shim { .. } => unreachable!("handled before loading the config"),
+        Command::Github(_) => unreachable!("handled before loading profiles"),
         Command::Check {
             profile,
             by,

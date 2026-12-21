@@ -1133,6 +1133,10 @@ Static output (`fob list`, `fob status`) placed state markers on the left while 
 - Profile pickers carry inferred-label `?` marks from `Source::Name` and align detail columns per integration so an unrelated long account ID cannot push filtered matches off an 80-column screen.
 - Interactive `fob status` and `fob add` receipts use `provider_name` (dropping the configured GitHub username from the provider cell in `fob status` only when the observed signed-in account matches it), while `--json` and non-terminal output keep raw TOML type names. When an interactive `fob status` table does not fit on one line per integration, diagnostic state moves to indented word-wrapped continuation lines for every row.
 
+## 2026-12-21 — SSH signing enrollment through GitHub Settings
+
+A credential allowed to register a signing key can grant lasting trust to a new key even if the credential expires immediately afterwards. The user approves enrollment in the configured browser. A public lookup confirms the exact key for the expected account. Git keeps the per-tree settings and the SSH agent keeps signing authority. No signing token, separate key vault or second directory map is needed. A disposable commit tests the signer only during interactive setup. The read-only check can run under agents without a signer.
+
 ## 2026-12-21: Adaptive `fob list` terminal layout and `--expand`
 
 Always expanding every integration under a heading made single-profile integrations (GitHub accounts, token presets) repeat their name across three lines, and flooded terminals with dozens of dimmed rows from signed-out multi-account integrations (such as Cloudflare templates across several accounts) while burying usable profiles.
