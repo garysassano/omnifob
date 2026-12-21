@@ -182,6 +182,13 @@ pub(crate) async fn scoped_credentials(
     description: &str,
 ) -> anyhow::Result<Credentials> {
     let duration_seconds = duration.map(whole_seconds).transpose()?;
+    let description = match policy {
+        Some(policy) => format!(
+            "{description} sha256:{}",
+            crate::config::aws_policy_short_digest(policy)
+        ),
+        None => description.to_string(),
+    };
     let scoped = sts_client(creds, sts_region)?
         .get_scoped_credentials()
         .set_duration_seconds(duration_seconds)
@@ -192,6 +199,21 @@ pub(crate) async fn scoped_credentials(
         .map_err(|e| {
             let detail = super::describe_error(&e);
             match sts_code(e.code()) {
+                Some("ExpiredToken" | "InvalidClientTokenId" | "InvalidSubjectCredentials") => {
+                    anyhow::Error::new(CredentialsRejected(format!(
+                        "scoping the credentials with GetScopedCredentials: {detail}"
+                    )))
+                }
+                Some("AccessDenied")
+                    if e.message().is_some_and(|m| {
+                        m.to_ascii_lowercase().contains("maximum number of scope")
+                    }) =>
+                {
+                    anyhow!(
+                        "STS allows at most three scope-down policy layers per session; reduce \
+                         the number of layered scope policies ({detail})"
+                    )
+                }
                 Some("AccessDenied") if duration_seconds.is_some() => anyhow!(
                     "scoping the credentials needs sts:GetScopedCredentials, which the role may \
                      not call, or an SCP may cap the lifetime asked for (`sts:DurationSeconds`; \

@@ -2829,14 +2829,17 @@ async fn agents_get_a_shorter_copy_of_a_long_session() {
     assert_eq!(same.env["AWS_ACCESS_KEY_ID"], "ASIALONG");
 
     // Scope-down policy applies even when credentials already fit within max_ttl,
-    // and multiple policies layer sequentially.
+    // layers sequentially, and includes the canonical policy digest in ScopedSessionDescription.
     let policy_a =
         r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}"#;
     let policy_b = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:Get*","Resource":"*"}]}"#;
+    let digest_a = omnifob_core::config::aws_policy_short_digest(policy_a);
+    let digest_b = omnifob_core::config::aws_policy_short_digest(policy_b);
     let _m1 = Mock::given(method("POST"))
         .and(path("/"))
         .and(body_string_contains("Action=GetScopedCredentials"))
         .and(body_string_contains("Policy="))
+        .and(body_string_contains(format!("sha256%3A{digest_a}")))
         .and(header_regex("authorization", "Credential=ASIALONG/"))
         .respond_with(sts_credentials("GetScopedCredentials", "ASIAPOLICY1"))
         .expect(1)
@@ -2846,6 +2849,7 @@ async fn agents_get_a_shorter_copy_of_a_long_session() {
         .and(path("/"))
         .and(body_string_contains("Action=GetScopedCredentials"))
         .and(body_string_contains("Policy="))
+        .and(body_string_contains(format!("sha256%3A{digest_b}")))
         .and(header_regex("authorization", "Credential=ASIAPOLICY1/"))
         .respond_with(sts_credentials("GetScopedCredentials", "ASIAPOLICY2"))
         .expect(1)
@@ -2863,7 +2867,8 @@ async fn agents_get_a_shorter_copy_of_a_long_session() {
     .unwrap();
     assert_eq!(layered.env["AWS_ACCESS_KEY_ID"], "ASIAPOLICY2");
 
-    // PackedPolicyTooLarge and MalformedPolicyDocument get clear messages.
+    // PackedPolicyTooLarge, MalformedPolicyDocument, depth-exceeded AccessDenied,
+    // and InvalidSubjectCredentials get accurate messages and classifications.
     drop(_m1);
     drop(_m2);
     let _packed = Mock::given(method("POST"))
@@ -2891,12 +2896,56 @@ async fn agents_get_a_shorter_copy_of_a_long_session() {
         .respond_with(sts_error(400, "MalformedPolicyDocument"))
         .mount_as_scoped(&server)
         .await;
+    let err = providers::scope_aws_credentials(
+        &config,
+        &profile,
+        long.clone(),
+        None,
+        &[policy_a],
+        "fob exec",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(err.contains("malformed"), "{err}");
+    drop(_malformed);
+    let _depth = Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetScopedCredentials"))
+        .respond_with(ResponseTemplate::new(403).set_body_string(
+            "<ErrorResponse><Error><Code>AccessDenied</Code>\
+             <Message>Session already has the maximum number of scope down policies</Message>\
+             </Error></ErrorResponse>",
+        ))
+        .mount_as_scoped(&server)
+        .await;
+    let err = providers::scope_aws_credentials(
+        &config,
+        &profile,
+        long.clone(),
+        None,
+        &[policy_a],
+        "fob exec",
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("at most three scope-down policy layers"),
+        "{err}"
+    );
+    drop(_depth);
+    let _rejected = Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_string_contains("Action=GetScopedCredentials"))
+        .respond_with(sts_error(400, "InvalidSubjectCredentials"))
+        .mount_as_scoped(&server)
+        .await;
     let err =
         providers::scope_aws_credentials(&config, &profile, long, None, &[policy_a], "fob exec")
             .await
-            .unwrap_err()
-            .to_string();
-    assert!(err.contains("malformed"), "{err}");
+            .unwrap_err();
+    assert!(providers::is_credentials_rejected(&err), "{err}");
 }
 
 /// The portal's account and role lists are followed through `nextToken`.

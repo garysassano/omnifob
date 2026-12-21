@@ -230,7 +230,7 @@ impl App {
                 format!("fob {}", self.command)
             };
             let policy_refs: Vec<&str> = policies.iter().map(String::as_str).collect();
-            providers::scope_aws_credentials(
+            match providers::scope_aws_credentials(
                 &self.config,
                 profile,
                 creds,
@@ -239,7 +239,31 @@ impl App {
                 &description,
             )
             .await
-            .with_context(|| format!("getting credentials for {}", profile.id))?
+            {
+                Ok(scoped) => scoped,
+                Err(e) if answer.cached && providers::is_credentials_rejected(&e) => {
+                    let fresh = self
+                        .with_login(|| {
+                            providers::credentials_with_source(&self.config, profile, false, *ttl)
+                        })
+                        .await
+                        .with_context(|| format!("getting credentials for {}", profile.id))?;
+                    providers::scope_aws_credentials(
+                        &self.config,
+                        profile,
+                        fresh.credentials,
+                        *max_ttl,
+                        &policy_refs,
+                        &description,
+                    )
+                    .await
+                    .with_context(|| format!("getting credentials for {}", profile.id))?
+                }
+                Err(e) => {
+                    return Err(e)
+                        .with_context(|| format!("getting credentials for {}", profile.id));
+                }
+            }
         } else {
             creds
         };
