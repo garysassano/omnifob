@@ -23,13 +23,14 @@ jobs:
   # A tag that does not name the version everywhere it is written would
   # publish binaries or crates reporting another version, and a tag without
   # its notes, or tagged without --cleanup=verbatim (which drops the `###`
-  # headings), would publish a release without them. The signature is only
-  # required, not checked against a key: GitHub does not enforce signed tags
-  # here, and `git tag -v` locally is what proves who signed it.
+  # headings), would publish a release without them. Only trust release
+  # signers from main, independent of the contents of the tagged tree.
   version:
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    outputs:
+      tag-object: ${{ steps.tag.outputs.object }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -50,18 +51,22 @@ jobs:
           done
           exit "$status"
       - name: Check the tag
+        id: tag
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          git fetch --no-tags --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG"
-          if [ "$(git cat-file -t "$TAG")" != tag ]; then
-            echo "::error::$TAG is a lightweight tag; create it with git tag -s"
+          git fetch --no-tags --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG" "+refs/heads/main:refs/remotes/origin/main"
+          git show refs/remotes/origin/main:.github/release-signers > "$RUNNER_TEMP/release-signers"
+          object=$(git rev-parse "refs/tags/$TAG")
+          # Only SSH signatures can qualify. Bind both the signed name and
+          # the direct commit target to this run (no renamed or nested tags).
+          git -c gpg.openpgp.program=false -c gpg.x509.program=false \
+            -c gpg.ssh.allowedSignersFile="$RUNNER_TEMP/release-signers" verify-tag "$object"
+          if [ "$(git tag -l --format='%(tag) %(object)' "$TAG")" != "$TAG $(git rev-parse HEAD)" ]; then
+            echo "::error::Signed tag does not match the release name and commit"
             exit 1
           fi
-          if [ -z "$(git tag -l --format='%(contents:signature)' "$TAG")" ]; then
-            echo "::error::$TAG is not signed, or its message does not end in a newline; create it with git tag -s -F notes.md"
-            exit 1
-          fi
+          echo "object=$object" >> "$GITHUB_OUTPUT"
           subject=$(git tag -l --format='%(contents:subject)' "$TAG")
           if [ "$subject" != "omnifob $TAG" ]; then
             echo "::error::$TAG's message starts with '$subject' instead of 'omnifob $TAG'"
@@ -82,7 +87,7 @@ jobs:
       version: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
 
   release:
-    needs: build
+    needs: [version, build]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -105,10 +110,12 @@ jobs:
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
+          VERIFIED_TAG: ${{ needs.version.outputs.tag-object }}
         # The notes are the signed tag's message after its first line. Tags
         # are created with --cleanup=verbatim so Markdown headings survive.
         run: |
           git fetch --no-tags --depth=1 origin "+refs/tags/$TAG:refs/tags/$TAG"
+          test "$(git rev-parse "refs/tags/$TAG")" = "$VERIFIED_TAG"
           git tag -l --format='%(contents:body)' "$TAG" | sed '/./,$!d' > notes.md
           cat notes.md
       - name: Publish
