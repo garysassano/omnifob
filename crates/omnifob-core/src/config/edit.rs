@@ -607,21 +607,21 @@ color = "red"
         );
         assert!(Config::parse(&replaced).is_ok(), "{replaced}");
 
-        let policies = "[integrations.mine]\ntype = \"gcp\"\n\n[[agent.aws_policies]]\nprofiles = [\"mine/prod/*\"] # live\npolicy_file = \"/tmp/policy.json\"\n";
+        let policies = "[integrations.mine]\ntype = \"gcp\"\n\n[[agent.aws_policies]]\nprofiles = [\"mine/prod/*\"] # live\npolicy_file = \"~/policy.json\"\n";
         let renamed = rename_integration(policies, "mine", "work").unwrap();
         assert_eq!(renamed.references, ["agent.aws_policies[0].profiles"]);
         assert!(renamed.text.contains("profiles = [\"work/prod/*\"] # live"));
 
         // Inline arrays of tables in `labels` and `browsers.*.containers`
         // are rewritten by `rename_integration` too.
-        let inline_refs = "labels = [{ env = \"prod\", profiles = [\"mine/*\"] }]\n[integrations.mine]\ntype = \"gcp\"\n[browsers.work]\ntype = \"firefox\"\ncontainers = [{ color = \"red\", profiles = [\"mine/*\"] }]\n";
+        let inline_refs = "labels = [{ env = \"prod\", profiles = [\"mine/*/*\"] }]\n[integrations.mine]\ntype = \"gcp\"\n[browsers.work]\ntype = \"firefox\"\ncontainers = [{ color = \"red\", profiles = [\"mine/*/*\"] }]\n";
         let renamed = rename_integration(inline_refs, "mine", "work").unwrap();
         assert_eq!(
             renamed.references,
             ["labels[0].profiles", "browsers.work.containers[0].profiles"]
         );
-        assert!(renamed.text.contains("profiles = [\"work/*\"]"));
-        assert!(!renamed.text.contains("\"mine/*\""));
+        assert!(renamed.text.contains("profiles = [\"work/*/*\"]"));
+        assert!(!renamed.text.contains("\"mine/*/*\""));
     }
 
     #[test]

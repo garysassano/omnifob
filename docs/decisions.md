@@ -1182,3 +1182,11 @@ The questions in `fob add` with a few fixed answers (how a GitHub account, Cloud
 - A muted `default` marks what fob uses when nobody is asked. AWS has none, because `fob add aws` refuses to guess.
 - One line under the list explains the answer under the cursor and changes as it moves. The explanations cannot be compared side by side, so the names have to tell the answers apart by themselves.
 - Long lists (`fob add`, `fob login`, `fob use`) keep their second column: it holds the provider or type, which people scan and search by.
+
+## 2026-12-22: Rules that can match no profile are refused
+
+A pattern matches a profile id only with the same three segments, but any number of them loaded. `exclude_profiles = ["acme/root"]` passed `fob config check` and kept nothing from agents, and an `[[agent.aws_policies]]` entry written that way never narrowed a session. The same went for an account in capitals, since ids have it in lowercase. A relative `policy_file` was read from wherever fob ran, so it could be missing, or another file.
+
+- The config does not load with a pattern no id can match, in `[agent]`, `[[labels]]` and browser containers, nor with such an id in `[directories]`. One check serves them all. A warning would leave the profile open to agents, who are the ones to see it.
+- `policy_file` must be absolute or under `~/`, as a command integration's program must. A path relative to the config was the alternative, but the core parses configs that have no file. `--scope-policy` is typed for one command and stays relative to the working directory.
+- `fob config check` alone reports a pattern for an integration that is not configured. `fob remove` leaves such rules in place on purpose, so they must not stop every command.

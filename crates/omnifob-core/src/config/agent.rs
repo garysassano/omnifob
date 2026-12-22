@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write as _;
+use std::path::Path;
 
 use aws_lc_rs::digest;
 use jiff::SignedDuration;
@@ -11,7 +12,7 @@ use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visit
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize, Serializer};
 
-use super::opt_duration;
+use super::{home_relative, opt_duration};
 
 /// AWS STS `GetScopedCredentials` accepts a `Policy` of at most 2,048
 /// characters.
@@ -232,10 +233,7 @@ pub fn load_aws_policy_file(path: &str, label: &str) -> anyhow::Result<String> {
 }
 
 fn expand_tilde(path: &str) -> anyhow::Result<std::path::PathBuf> {
-    let rest = path
-        .strip_prefix("~/")
-        .or_else(|| cfg!(windows).then(|| path.strip_prefix("~\\")).flatten());
-    match rest {
+    match home_relative(path) {
         Some(rest) => {
             let home = std::env::home_dir()
                 .ok_or_else(|| anyhow::anyhow!("cannot expand '{path}': home directory unknown"))?;
@@ -383,11 +381,7 @@ impl AgentConfig {
                     .map(|p| ("exclude_profiles", p)),
             )
         {
-            if pattern.is_empty() || pattern.split('/').any(str::is_empty) {
-                return Err(format!(
-                    "{key}: '{pattern}' has an empty segment; write a profile id such as \"acme/dev/*\""
-                ));
-            }
+            check_pattern(pattern).map_err(|e| format!("{key}: {e}"))?;
         }
         for (i, rule) in self.aws_policies.iter().enumerate() {
             let label = format!("aws_policies[{i}]");
@@ -395,11 +389,7 @@ impl AgentConfig {
                 return Err(format!("{label}.profiles must list at least one pattern"));
             }
             for pattern in &rule.profiles {
-                if pattern.is_empty() || pattern.split('/').any(str::is_empty) {
-                    return Err(format!(
-                        "{label}.profiles: '{pattern}' has an empty segment; write a profile id such as \"acme/prod/*\""
-                    ));
-                }
+                check_pattern(pattern).map_err(|e| format!("{label}.profiles: {e}"))?;
             }
             match (&rule.policy, &rule.policy_file) {
                 (Some(_), Some(_)) => {
@@ -417,6 +407,11 @@ impl AgentConfig {
                     if path.trim().is_empty() {
                         return Err(format!("{label}.policy_file must not be empty"));
                     }
+                    if !Path::new(path).is_absolute() && home_relative(path).is_none() {
+                        return Err(format!(
+                            "{label}.policy_file: '{path}' must be an absolute path or one under ~/, not relative to wherever fob runs"
+                        ));
+                    }
                 }
             }
         }
@@ -433,6 +428,36 @@ pub struct AuditConfig {
     /// agent, until when. Never the credentials.
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// Fails unless some profile id could match `pattern`. An id is
+/// `<integration>/<account>/<leaf>` with the account as [`slug`] writes it
+/// ([`Profile::new`](crate::Profile::new)), and a rule that matches nothing
+/// would be left out without a word: an `exclude_profiles` entry would keep
+/// no profile from agents.
+///
+/// [`slug`]: crate::profile::slug
+pub(crate) fn check_pattern(pattern: &str) -> Result<(), String> {
+    let segments: Vec<&str> = pattern.split('/').collect();
+    if segments.contains(&"") {
+        return Err(format!(
+            "'{pattern}' has an empty segment; write a profile id such as \"acme/prod/ReadOnly\""
+        ));
+    }
+    let [_, account, _] = segments[..] else {
+        return Err(format!(
+            "'{pattern}' can match no profile: an id has three segments, as in \"acme/prod/ReadOnly\", and `*` stays within one"
+        ));
+    };
+    if !account
+        .bytes()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' | b'*'))
+    {
+        return Err(format!(
+            "'{pattern}' can match no profile: the account in an id has only lowercase letters, digits, '.', '_' and '-', as in \"acme/prod-eu/ReadOnly\""
+        ));
+    }
+    Ok(())
 }
 
 /// Whether `id` matches `pattern`, in which `*` matches any run of characters
@@ -454,7 +479,7 @@ pub(crate) fn matches_pattern(pattern: &str, id: &str) -> bool {
 /// character, since letting an earlier one take more cannot help. Comparing bytes is
 /// the same as comparing characters, since `*` is ASCII and a literal never
 /// starts inside another character's UTF-8 encoding.
-fn matches_segment(pattern: &[u8], segment: &[u8]) -> bool {
+pub(super) fn matches_segment(pattern: &[u8], segment: &[u8]) -> bool {
     let (mut p, mut s) = (0, 0);
     // The last `*` seen, and where in the segment its match ends.
     let mut star: Option<(usize, usize)> = None;
@@ -572,6 +597,82 @@ mod tests {
             .to_string();
         assert!(error.contains("empty segment"), "{error}");
         assert!(Config::parse("[agent]\nother = 1\n").is_err());
+    }
+
+    #[test]
+    fn patterns_no_profile_id_can_match_are_refused() {
+        // Every place that takes profile ids or patterns.
+        let places = [
+            ("[agent]\nprofiles = [\"{}\"]\n", "[agent] profiles: "),
+            (
+                "[agent]\nexclude_profiles = [\"{}\"]\n",
+                "[agent] exclude_profiles: ",
+            ),
+            (
+                "[[agent.aws_policies]]\nprofiles = [\"{}\"]\npolicy = '{}'\n",
+                "[agent] aws_policies[0].profiles: ",
+            ),
+            (
+                "[[labels]]\nprofiles = [\"{}\"]\nenv = \"prod\"\n",
+                "labels[0]: profiles: ",
+            ),
+            (
+                "[browsers.b]\ntype = \"firefox\"\n[[browsers.b.containers]]\nprofiles = [\"{}\"]\ncolor = \"red\"\n",
+                "browser 'b': containers[0].profiles: ",
+            ),
+            ("[directories]\n\"~/x\" = \"{}\"\n", "[directories] '~/x': "),
+        ];
+        for (config, place) in places {
+            let parse = |pattern: &str| Config::parse(&config.replacen("{}", pattern, 1));
+            for (pattern, reason) in [
+                ("", "has an empty segment"),
+                ("acme//Admin", "has an empty segment"),
+                ("acme", "has three segments"),
+                ("acme/prod", "has three segments"),
+                ("acme/prod/ops/Admin", "has three segments"),
+                ("acme/Prod/Admin", "lowercase"),
+                ("acme/my prod/Admin", "lowercase"),
+            ] {
+                let error = parse(pattern).unwrap_err().to_string();
+                assert!(
+                    error.starts_with(place) && error.contains(reason),
+                    "{place}{pattern}: {error}"
+                );
+            }
+            assert!(parse("acme/prod-1.eu_x/Admin").is_ok(), "{place}");
+            // One directory has one default, so a pattern cannot name it.
+            let wildcard = parse("*/p*d/*");
+            if place.starts_with("[directories]") {
+                let error = wildcard.unwrap_err().to_string();
+                assert!(error.contains("one profile"), "{error}");
+            } else {
+                assert!(wildcard.is_ok(), "{place}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_policy_file_does_not_depend_on_the_working_directory() {
+        let parse = |path: &str| {
+            Config::parse(&format!(
+                "[[agent.aws_policies]]\nprofiles = [\"*/*/*\"]\npolicy_file = '{path}'\n"
+            ))
+        };
+        for path in [
+            "policy.json",
+            "./policy.json",
+            "../policy.json",
+            "~x/p.json",
+        ] {
+            let error = parse(path).unwrap_err().to_string();
+            assert!(
+                error.contains("aws_policies[0].policy_file") && error.contains("absolute path"),
+                "{path}: {error}"
+            );
+        }
+        assert!(parse("~/policy.json").is_ok());
+        let absolute = std::env::temp_dir().join("policy.json");
+        assert!(parse(absolute.to_str().unwrap()).is_ok());
     }
 
     #[test]

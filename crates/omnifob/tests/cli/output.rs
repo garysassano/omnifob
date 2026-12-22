@@ -571,7 +571,7 @@ async fn check_resolves_all_arguments_against_one_discovery() {
 
     // 5. Agent authorization applies to every checked profile in a multi-ID
     //    check, even on the warm fast path.
-    let with_agent_rule = format!("{with_broken}\n[agent]\nprofiles = [\"c1/*\"]\n");
+    let with_agent_rule = format!("{with_broken}\n[agent]\nprofiles = [\"c1/*/*\"]\n");
     fob.write_config(&with_agent_rule);
     let output = fob.run_as_agent(&["check", "c1/default/helper", "c2/default/helper", "--json"]);
     assert!(!output.status.success());

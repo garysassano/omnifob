@@ -25,7 +25,7 @@ Integration names may contain only letters, digits, `.`, `_` and `-`, may not st
 
 Every key is checked when the config loads, and an error names the key: Regions, account IDs, role ARNs and their partitions, session names and lengths, `https://` start URLs, service account emails, Cloudflare template names, IP ranges and lifetimes (more than five minutes, when omnifob would mint the token again), token presets and variable names, and configured roles whose labels would give two profiles one id.
 
-`fob config check` runs those checks without contacting any provider, after an edit by hand or by an agent. An unknown key is refused with the keys that are valid there, and `--json` gives the result to scripts.
+`fob config check` runs those checks without contacting any provider, after an edit by hand or by an agent. An unknown key is refused with the keys that are valid there, and `--json` gives the result to scripts. It also reports a profile id or pattern for an integration that is not configured, wherever one is written: `[agent]`, `[directories]`, `[[labels]]` or a browser's containers.
 
 Commands write most of it for you, keeping the rest of the file as it is:
 
