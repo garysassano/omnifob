@@ -139,8 +139,11 @@ jobs:
           - name: Docs
             run: mbx doc --workspace --no-deps --locked
           - name: Package
+            # The CLI is built against the packaged library, which Cargo unpacks
+            # into its home by version and by this path. The cache brings back
+            # an earlier commit's copy, and at one path Cargo would reuse it.
             env:
-              CARGO_TARGET_DIR: ${{ runner.temp }}/package-target
+              CARGO_TARGET_DIR: ${{ runner.temp }}/package-${{ github.run_id }}
             run: cargo package --workspace --locked
 
   # macOS runs MSRV inside `check` so CI requests fewer Apple Silicon runners.
