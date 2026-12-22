@@ -409,7 +409,7 @@ pub(crate) fn pick(
 
 /// `git` with the variables that could point it elsewhere removed, run in
 /// the current directory.
-pub(crate) fn git() -> Command {
+fn git() -> Command {
     let mut git = Command::new("git");
     for var in GIT_VARS {
         git.env_remove(var);

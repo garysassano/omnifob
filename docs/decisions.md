@@ -1148,3 +1148,13 @@ Always expanding every integration under a heading made single-profile integrati
 ## 2026-12-21 — Release signers
 
 A signed tag can come from anyone. Release checks use Git's SSH verification with the public keys in `.github/release-signers` on `main`, so changing that file in the release tree alone cannot authorize a signer. The initial key verified the v0.34.0 release. Review additions and retirements on main before tagging. The signed name and target must match the release, and publishing checks the tag object again before reading its notes. Protect tag creation and updates separately because GitHub runs the workflow from the pushed ref.
+
+## 2026-12-22: `fob github signing` removed
+
+`fob github signing setup` and `check` shipped in 0.35.0 and are replaced by a [short guide](guides/configuration.md#ssh-commit-signing). Setting up three accounts on Windows that already had working keys showed they did not earn their place:
+
+- Setup needed a GitHub integration and a running SSH agent, though Git signs with plain key files without either, and its pinned `key::` setting would have made working signing depend on that agent. The key still had to be pasted into GitHub by hand.
+- `check` understood only settings that setup had written, so it could not report the actual problem, keys missing from GitHub.
+- A signing key is set up once and is not a credential fob issues, renews or revokes.
+
+The refusal of tokens that can manage account keys under agents, and the check of release signers, do not depend on these commands and stay.
