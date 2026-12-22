@@ -8,11 +8,12 @@ on:
 permissions:
   contents: read
 
-# A newer push to a PR replaces its run; every push to main keeps its own, so
-# each commit on main has a result.
+# A newer push to a PR replaces its run. Every push to main is a group of its
+# own, so each commit there has a result: in a shared group only one run waits,
+# and a newer one replaces it.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_BUILD_WARNINGS: deny
@@ -243,6 +244,8 @@ jobs:
 
   # Every release target, built and packaged as a tag would build it, so a
   # new target or a release-profile change fails here rather than at release.
+  # PRs leave out the Apple archives, since a macOS runner is often long in
+  # coming and `check` needs one already; the push to main builds them.
   release-build:
     name: Release build
     if: >-
@@ -252,6 +255,7 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       version: dev
+      skip: ${{ github.event_name == 'pull_request' && 'apple-darwin' || '' }}
 
   deny:
     name: cargo deny
