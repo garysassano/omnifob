@@ -25,7 +25,6 @@ mod remove;
 mod rename;
 mod renew;
 mod shell;
-mod signing;
 mod skill;
 mod status;
 mod sync;
@@ -524,9 +523,6 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
                     } else {
                         "integrations"
                     };
-                    let hint = std::fs::read_to_string(&config_file)
-                        .ok()
-                        .and_then(|text| omnifob_core::config::schema_line_hint(&text));
                     if stdout_interactive() {
                         let p = ui::Palette::detect_stdout();
                         println!(
@@ -539,14 +535,8 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
                             p.muted(),
                             p.reset(),
                         );
-                        if let Some(hint) = hint {
-                            println!("  {}{hint}{}", p.muted(), p.reset());
-                        }
                     } else {
                         println!("ok   {} ({count} {noun})", config_file.display());
-                        if let Some(hint) = hint {
-                            println!("hint {hint}");
-                        }
                     }
                 }
                 Ok(ExitCode::SUCCESS)
@@ -581,9 +571,6 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
     *hints = LoginHints::from_config(&config);
     if config.agent.mark {
         omnifob_core::Context::current().set_agent_mark(true);
-    }
-    if let Command::Github(cli::GithubCommand::Signing(command)) = command {
-        return signing::run(&config, command).await;
     }
     let stored = load_profiles(&command)?;
     let command_name = match &command {
@@ -647,7 +634,6 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
         Command::GitCredential { operation } => return app.git_credential(&operation).await,
         Command::Gh { args } => return app.gh(&args).await,
         Command::Shim { .. } => unreachable!("handled before loading the config"),
-        Command::Github(_) => unreachable!("handled before loading profiles"),
         Command::Check {
             profile,
             by,

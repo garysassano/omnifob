@@ -4,7 +4,7 @@ Everything fob needs is in one TOML file: `~/.config/omnifob/config.toml`, or `$
 
 Most setups need only a few lines per sign-in: the [quick start](../../README.md#quick-start) shows the smallest working entry for each provider. This page is the full reference; every key beyond the first lines of each example is optional.
 
-- [The file](#the-file): names, checks and the JSON Schema
+- [The file](#the-file): names and checks
 - Integrations: [AWS IAM Identity Center](#aws-iam-identity-center-aws-sso), [IAM user](#aws-iam-user-aws-iam), [console sign-in](#aws-console-sign-in-aws-login), [Google Cloud](#google-cloud-gcp), [Azure](#azure-azure), [Cloudflare](#cloudflare), [GitHub](#github-github), [token-only providers](#token-only-providers-token), [any program](#any-program-command)
 - [Default profiles per directory](#default-profiles-per-directory)
 - [Environments and access levels](#environments-and-access-levels)
@@ -25,17 +25,11 @@ Integration names may contain only letters, digits, `.`, `_` and `-`, may not st
 
 Every key is checked when the config loads, and an error names the key: Regions, account IDs, role ARNs and their partitions, session names and lengths, `https://` start URLs, service account emails, Cloudflare template names, IP ranges and lifetimes (more than five minutes, when omnifob would mint the token again), token presets and variable names, and configured roles whose labels would give two profiles one id.
 
-The config has a JSON Schema, [schema/config.schema.json](../../schema/config.schema.json), for completion and checks in editors and [taplo](https://taplo.tamasfe.dev). Name it on the first line of the config, with the release of fob you run, so the keys the editor offers are the ones that fob reads (`main` follows unreleased changes):
-
-```toml
-#:schema https://raw.githubusercontent.com/garysassano/omnifob/vX.Y.Z/schema/config.schema.json
-```
-
-`fob add` writes that line, with its own version, into a config it creates, and `fob config check` suggests it when the line is missing or names another release; change the version when you upgrade fob. Then `taplo check ~/.config/omnifob/config.toml` checks the file, and editors with the Even Better TOML extension (which uses taplo) complete keys and show their descriptions. The schema knows the keys and their types; the checks above that need more than that (partitions, clashing ids) still run when omnifob loads the config.
+`fob config check` runs those checks without contacting any provider, after an edit by hand or by an agent. An unknown key is refused with the keys that are valid there, and `--json` gives the result to scripts.
 
 Commands write most of it for you, keeping the rest of the file as it is:
 
-- `fob add` adds an integration: it asks for the provider and the values it needs (`fob add aws` opens the AWS sign-in method picker directly), or takes a concrete type and options (`fob add aws-sso acme --start-url ... --sso-region ...`; `fob add --help` lists them). A new config starts with the schema line above. `--print` shows the TOML instead of writing it, and `--login` signs in straight away. Chained roles, templates and the other keys below are edited by hand.
+- `fob add` adds an integration: it asks for the provider and the values it needs (`fob add aws` opens the AWS sign-in method picker directly), or takes a concrete type and options (`fob add aws-sso acme --start-url ... --sso-region ...`; `fob add --help` lists them). `--print` shows the TOML instead of writing it, and `--login` signs in straight away. Chained roles, templates and the other keys below are edited by hand.
 - `fob remove` (alias `fob rm`) signs out of an integration and removes its `[integrations.<name>]` table, discovered profiles, usage history and cached credentials; pass `--yes` without a terminal. If remote revocation fails, the config and sign-in are kept so you can retry.
 - `fob import aws --write` adds what `~/.aws/config` describes (see [Migrating](migrating.md#granted-aws-vault-and-the-aws-cli)).
 - `fob discover aws --write` adds roles your sign-ins may assume ([below](#finding-roles-to-chain)).
@@ -327,28 +321,34 @@ git names the account in `credential.https://github.com.username`, which an `inc
 
 ### SSH commit signing
 
-In a trusted terminal, run setup once per GitHub account and machine. Use a separate directory tree for each identity. Git transport can stay on HTTPS. No GitHub token or extra scope is needed.
+fob does not manage signing keys. Git signs with a key on your machine and GitHub needs only the public half, once per account and machine. With a directory tree per account:
 
-```sh
-fob github signing setup me --dir ~/git
-fob github signing setup client --dir ~/git-client --public-key ~/.ssh/client-signing.pub
-fob github signing check
-fob github signing check client
-```
+1. Create a key for the account. Set a passphrase if your SSH agent will hold the key; without one, anything running as you can sign with it, coding agents included. On Windows, run this in Git Bash, which has `ssh-keygen`.
 
-1. Supply a verified committer email for the intended GitHub account. Use a dedicated public key whose private key is available to your SSH agent, ideally a hardware-backed or approval-gated key. Setup can also run OpenSSH to create an Ed25519 key. Enter a nonempty passphrase directly into OpenSSH, then load it into the agent from a separate terminal. Where supported, `ssh-add -c -t 1h <private-key-path>` requires confirmation for each use and limits how long the key stays loaded. On Windows, check that Git's SSH signing tool can reach the same agent.
-2. Review the tree, account, email and SHA-256 fingerprint. Approve a disposable local commit and signature check. It uses a temporary repository and trust file, leaving your branches, hooks and global trust settings alone.
-3. If the key is missing on GitHub, fob opens [SSH and GPG keys](https://github.com/settings/keys) in the integration's browser. Confirm the account, choose **New SSH key → Signing Key**, paste only the public key and approve. Use a neutral title. Check the fingerprint against the one in your terminal. If you picked the wrong account, remove the key there. A timeout or interrupted setup can be retried with the same public key.
-4. After confirming registration, fob asks before writing a global Git `includeIf` rule and a managed file at `~/.config/git/omnifob-<username>.inc`. The file sets the HTTPS username, committer email, SSH format, pinned public signing key and automatic commit signing for that directory tree. Keep it outside repositories. Review existing conditional includes because later settings can override earlier ones.
-5. Run `check` inside a repository to check its effective settings too. Outside the tree the command checks only the managed settings, directory rule and public registration. It exits unsuccessfully on a missing or mismatched setup or an unavailable API. It never prompts for a signature. Check GitHub's verification of the next real pushed commit separately.
+   ```sh
+   ssh-keygen -t ed25519 -C "client signing" -f ~/.ssh/id_sign_client
+   ```
 
-To rotate, rerun setup with the replacement public key. After verifying the new key, remove the old registration in GitHub Settings and retire the old private key. Remove a compromised key immediately. Signing configuration and registration survive `fob logout` and `fob remove`. To stop automatic signing, remove the matching include from `git config --global --edit` and retire its managed file.
+2. Set it in the file the account's `includeIf` section names, next to the username. The email must be one the account has verified, or its `noreply` address.
 
-A coding agent running as you may be able to copy private files or ask an unlocked SSH agent to sign. Keep human keys, trusted Git configuration, signing sockets and browser sessions outside its sandbox. Use a separate automation identity for unattended signing or review and sign the final commit yourself.
+   ```ini
+   # ~/git-client/.gitconfig
+   [user]
+   	email = 12345+jdoe-client@users.noreply.github.com
+   	signingKey = ~/.ssh/id_sign_client
+   [gpg]
+   	format = ssh
+   [commit]
+   	gpgSign = true
+   ```
+
+3. Signed in to GitHub as that account, open [Add new SSH key](https://github.com/settings/ssh/new), set Key type to **Signing Key** and paste the contents of `~/.ssh/id_sign_client.pub`. `https://api.github.com/users/<username>/ssh_signing_keys` lists the keys an account has.
+
+The next pushed commit shows as Verified. `gh ssh-key add --type signing` can upload the key instead, but needs a token with `write:ssh_signing_key`, which can add any signing key to the account; fob keeps such tokens from [coding agents](agents.md#what-changes-under-an-agent).
 
 ### gh
 
-`fob gh <args>` runs gh with the token of the account for the repository the command acts on, and `fob shim gh` writes a `gh` into `~/.local/bin` (or `--dir`) that runs `fob gh`, so plain `gh` does it, for coding agents and scripts too. Put that directory before gh's own on `PATH`; an existing `gh` there that fob did not write is kept unless `--force`. fob runs the first `gh` on `PATH` that is not its shim.
+`fob gh <args>` runs gh with the token of the account for the repository the command acts on, and `fob shim gh` writes a `gh` into `~/.local/bin` (or `--dir`) that runs `fob gh`, so plain `gh` does it, for coding agents and scripts too. Put that directory before gh's own on `PATH`; an existing `gh` there that fob did not write is kept unless `--force`. fob runs the first `gh` on `PATH` that is not its shim. On Windows it writes `gh.cmd` too, for PowerShell and cmd, while Git Bash runs `gh`; Windows searches the system `PATH` before the user one, so when gh is installed for all users the directory belongs in the system `PATH`, before `C:\Program Files\GitHub CLI`.
 
 The account comes from, in order:
 

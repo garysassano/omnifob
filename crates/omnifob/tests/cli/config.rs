@@ -89,15 +89,6 @@ async fn config_check_validates_offline_and_sync_dry_run_previews_changes() {
     let (stdout, _) = fob.ok(&["config", "check"]);
     assert!(stdout.contains("ok   "), "{stdout}");
     assert!(stdout.contains("2 integrations"), "{stdout}");
-    // The config has no `#:schema` line, so the text output suggests one;
-    // the JSON stays as it was.
-    assert!(
-        stdout.contains(&format!(
-            "hint no `#:schema` line: add `{}`",
-            omnifob_core::config::SCHEMA_LINE
-        )),
-        "{stdout}"
-    );
     let (stdout, _) = fob.ok(&["config", "check", "--json"]);
     let body: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(body["ok"], true, "{body}");
@@ -408,17 +399,11 @@ fn add_writes_integrations_from_options() {
     let fob = Fob::new("add");
     let config = || std::fs::read_to_string(fob.config_file()).unwrap();
 
-    // No config yet: `fob add` creates one, headed by the schema line.
+    // No config yet: `fob add` creates one.
     let (_, stderr) = fob.ok(&["add", "gcp"]);
     assert!(stderr.contains("added 'google' (gcp)"), "{stderr}");
     assert!(stderr.contains("run `fob login google`"), "{stderr}");
-    assert_eq!(
-        config(),
-        format!(
-            "{}\n\n[integrations.google]\ntype = \"gcp\"\n",
-            omnifob_core::config::SCHEMA_LINE
-        )
-    );
+    assert_eq!(config(), "[integrations.google]\ntype = \"gcp\"\n");
 
     // The suggested name is taken now.
     let stderr = fob.fails(&["add", "gcp"]);

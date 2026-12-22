@@ -14,7 +14,6 @@ use super::{opt_duration, parse_url};
 /// or the AWS `credential_process` format. Credentials with an expiry are
 /// cached until then; credentials without one are fetched for each use.
 #[derive(Clone, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CommandConfig {
     /// The program and its arguments, run without a shell. The program is a
@@ -35,14 +34,12 @@ pub struct CommandConfig {
     /// How long the program may run before it is stopped, 1 second to 10
     /// minutes; defaults to 2 minutes, enough for a browser sign-in.
     #[serde(default, with = "opt_duration")]
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub timeout: Option<SignedDuration>,
     /// The lifetime to ask the program for, which makes it take `--ttl` and
     /// `[agent] max_ttl`: passed as `{ttl_seconds}` in `command` and as
     /// `OMNIFOB_TTL_SECONDS` in its environment. Unset, the program picks
     /// the lifetime and `--ttl` is refused.
     #[serde(default, with = "opt_duration")]
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub ttl: Option<SignedDuration>,
     /// Exported as `AWS_REGION` and `AWS_DEFAULT_REGION` with
     /// `credential-process` output.
@@ -91,7 +88,6 @@ impl std::fmt::Debug for CommandConfig {
 
 /// What a `command` integration's program prints.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum CommandFormat {
     /// `{"env": {"NAME": "value", ...}, "expires_at": "<RFC 3339>"}`, with

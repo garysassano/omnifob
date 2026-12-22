@@ -1149,6 +1149,31 @@ Always expanding every integration under a heading made single-profile integrati
 
 A signed tag can come from anyone. Release checks use Git's SSH verification with the public keys in `.github/release-signers` on `main`, so changing that file in the release tree alone cannot authorize a signer. The initial key verified the v0.34.0 release. Review additions and retirements on main before tagging. The signed name and target must match the release, and publishing checks the tag object again before reading its notes. Protect tag creation and updates separately because GitHub runs the workflow from the pushed ref.
 
+## 2026-12-22: `fob github signing` removed
+
+`fob github signing setup` and `check` shipped in 0.35.0 and are replaced by a [short guide](guides/configuration.md#ssh-commit-signing). Setting up three accounts on Windows that already had working keys showed they did not earn their place:
+
+- Setup needed a GitHub integration and a running SSH agent, though Git signs with plain key files without either, and its pinned `key::` setting would have made working signing depend on that agent. The key still had to be pasted into GitHub by hand.
+- `check` understood only settings that setup had written, so it could not report the actual problem, keys missing from GitHub.
+- A signing key is set up once and is not a credential fob issues, renews or revokes.
+
+The refusal of tokens that can manage account keys under agents, and the check of release signers, do not depend on these commands and stay.
+
+## 2026-12-22: The config JSON Schema is removed
+
+`schema/config.schema.json` gave completion and descriptions to editors with a TOML extension that reads schemas. It did not earn its place:
+
+- fob never read it. The loader refuses unknown keys and names the valid ones, and checks what a schema cannot, such as partitions and clashing ids.
+- It needs an editor set up for it, which few people who use a sign-in tool will have. `fob add` and the other commands write the common settings, and the guide documents every key.
+- An agent that edits the config is served better by `fob config check`, which needs nothing installed and reports the first mistake with its place in the file.
+- It cost 1,500 generated lines, about 270 lines that adjusted what schemars produced, an annotation on every config type, and a `#:schema` line in each config that named one release and went stale with the next.
+
+The descriptions of the keys stay as doc comments on the config types. A `#:schema` line in an existing config is a comment, and still names the schema of the release it was written for.
+
+## 2026-12-22: `fob shim gh` writes a Git Bash script on Windows
+
+On Windows the shim was only `gh.cmd`, which Git Bash does not find when `gh` is typed, so a coding agent that runs its commands in Git Bash got the real gh and its one active account. `fob shim gh` now also writes the script it writes on Linux and macOS, as npm puts `npm` beside `npm.cmd`. PowerShell and cmd ignore a file without an extension. Both files are checked before either is written, so a file fob did not write refuses the whole shim.
+
 ## 2026-12-22: Short questions explain the answer under the cursor
 
 The questions in `fob add` with a few fixed answers (how a GitHub account, Cloudflare or AWS signs in, who owns a bootstrap token) had notes to the right of the names. Those mixed a recommendation, a comparison with another program and what the person would have to do, one answer had none, and the longest made the list too wide to scan.
