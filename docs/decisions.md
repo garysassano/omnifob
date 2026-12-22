@@ -1182,3 +1182,7 @@ The questions in `fob add` with a few fixed answers (how a GitHub account, Cloud
 - A muted `default` marks what fob uses when nobody is asked. AWS has none, because `fob add aws` refuses to guess.
 - One line under the list explains the answer under the cursor and changes as it moves. The explanations cannot be compared side by side, so the names have to tell the answers apart by themselves.
 - Long lists (`fob add`, `fob login`, `fob use`) keep their second column: it holds the provider or type, which people scan and search by.
+
+## 2026-12-22: A config named with `OMNIFOB_CONFIG` has to exist
+
+A missing file is an empty config, so that fob starts before anything is set up. `--config` was the exception, and `OMNIFOB_CONFIG` was not: a mistyped path passed `fob config check` with no integrations, and `fob sync` dropped every profile synced from it. Both ways of naming a file now fail when it is missing, apart from `fob add` and `fob import aws`, which may create it. Only the default file may be missing.

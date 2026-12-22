@@ -263,6 +263,32 @@ fn command() -> clap::Command {
 /// fob writes into other tools' files.
 pub(crate) static CONFIG_FLAG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// Fails when `file` was named with `--config` or `OMNIFOB_CONFIG` and is
+/// not there: taken for an empty config, a mistyped path would drop the
+/// profiles synced from it. The default file may be missing before first use.
+fn check_named_config(file: &std::path::Path) -> anyhow::Result<()> {
+    // `--config` sets the variable too.
+    if std::env::var_os("OMNIFOB_CONFIG").is_none_or(|v| v.is_empty())
+        || !matches!(std::fs::metadata(file), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    {
+        return Ok(());
+    }
+    let source = if CONFIG_FLAG.get().is_some() {
+        ""
+    } else {
+        ", which OMNIFOB_CONFIG names,"
+    };
+    Err(omnifob_core::Coded::new(
+        omnifob_core::Code::ConfigInvalid,
+        format!(
+            "the config file {}{source} does not exist; correct the path, or create the file with `fob add`",
+            file.display()
+        ),
+    )
+    .with("path", file.display().to_string())
+    .into())
+}
+
 /// The name fob was run as: `omnifob`, or else `fob`.
 pub(crate) fn bin_name() -> &'static str {
     let invoked = std::env::args_os()
@@ -486,16 +512,7 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
     if let Command::Config(ConfigCommand::Check { json }) = &command {
         let config_file = paths::config_file()?;
         let result: anyhow::Result<Config> = (|| {
-            if cli.config.is_some()
-                && matches!(std::fs::metadata(&config_file), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-            {
-                return Err(omnifob_core::Coded::new(
-                    omnifob_core::Code::ConfigInvalid,
-                    format!("the config file {} does not exist", config_file.display()),
-                )
-                .with("path", config_file.display().to_string())
-                .into());
-            }
+            check_named_config(&config_file)?;
             let config = Config::load(&config_file)?;
             config.validate_offline().map_err(|e| {
                 omnifob_core::Coded::wrap(
@@ -552,20 +569,10 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
             Err(e) => Err(e),
         };
     }
-    // A config named with `--config` has to exist, so a mistyped path is not
-    // taken for an empty config. `fob import --write` and `fob add` may
-    // create it.
     let config_file = paths::config_file()?;
-    if cli.config.is_some()
-        && !matches!(command, Command::Import(_) | Command::Add { .. })
-        && matches!(std::fs::metadata(&config_file), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-    {
-        return Err(omnifob_core::Coded::new(
-            omnifob_core::Code::ConfigInvalid,
-            format!("the config file {} does not exist", config_file.display()),
-        )
-        .with("path", config_file.display().to_string())
-        .into());
+    // `fob import --write` and `fob add` may create it.
+    if !matches!(command, Command::Import(_) | Command::Add { .. }) {
+        check_named_config(&config_file)?;
     }
     let config = Config::load(&config_file)?;
     *hints = LoginHints::from_config(&config);
