@@ -5,6 +5,8 @@ Status: 🆕 not looked at yet, 👀 watching, ⬜ wanted, ✅ done, ➖ does no
 
 | Date | Item | Status | Changelog | Blog | Notes |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-21 | Analytics, Cloudflare CLI - CLI SQL commands use account-scoped endpoints | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-21-sql-account-scoped-endpoints/) |  |  |
+| 2026-12-21 | Cloudflare Observability, Analytics, Cloudflare Fundamentals - New Observability and Dashboards roles | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-21-observability-and-dashboards-roles/) |  |  |
 | 2026-12-18 | Realtime - Faster, more reliable TURN credential generation with new TURN keys | ➖ | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-18-turn-credential-keys/) |  | WebRTC Realtime TURN keys; omnifob does not manage Realtime TURN credentials. |
 | 2026-12-18 | Access, Cloudflare One - Access service token default limit increased to 1,000 | ➖ | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-18-service-token-limit-increase/) |  | Cloudflare Access service token quota; omnifob mints Cloudflare API tokens, not Access service tokens. |
 | 2026-12-18 | Cloudflare One - Review and revoke OAuth permission grants | ➖ | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-18-oauth-permission-grants/) |  | Cloudflare One admin inventory for third-party SaaS OAuth grants (Google Workspace, Microsoft 365), not the Cloudflare dashboard OAuth client fob uses. |
