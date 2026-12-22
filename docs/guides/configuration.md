@@ -348,7 +348,7 @@ The next pushed commit shows as Verified. `gh ssh-key add --type signing` can up
 
 ### gh
 
-`fob gh <args>` runs gh with the token of the account for the repository the command acts on, and `fob shim gh` writes a `gh` into `~/.local/bin` (or `--dir`) that runs `fob gh`, so plain `gh` does it, for coding agents and scripts too. Put that directory before gh's own on `PATH`; an existing `gh` there that fob did not write is kept unless `--force`. fob runs the first `gh` on `PATH` that is not its shim.
+`fob gh <args>` runs gh with the token of the account for the repository the command acts on, and `fob shim gh` writes a `gh` into `~/.local/bin` (or `--dir`) that runs `fob gh`, so plain `gh` does it, for coding agents and scripts too. Put that directory before gh's own on `PATH`; an existing `gh` there that fob did not write is kept unless `--force`. fob runs the first `gh` on `PATH` that is not its shim. On Windows it writes `gh.cmd` too, for PowerShell and cmd, while Git Bash runs `gh`; Windows searches the system `PATH` before the user one, so when gh is installed for all users the directory belongs in the system `PATH`, before `C:\Program Files\GitHub CLI`.
 
 The account comes from, in order:
 

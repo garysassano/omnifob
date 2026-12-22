@@ -1169,3 +1169,7 @@ The refusal of tokens that can manage account keys under agents, and the check o
 - It cost 1,500 generated lines, about 270 lines that adjusted what schemars produced, an annotation on every config type, and a `#:schema` line in each config that named one release and went stale with the next.
 
 The descriptions of the keys stay as doc comments on the config types. A `#:schema` line in an existing config is a comment, and still names the schema of the release it was written for.
+
+## 2026-12-22: `fob shim gh` writes a Git Bash script on Windows
+
+On Windows the shim was only `gh.cmd`, which Git Bash does not find when `gh` is typed, so a coding agent that runs its commands in Git Bash got the real gh and its one active account. `fob shim gh` now also writes the script it writes on Linux and macOS, as npm puts `npm` beside `npm.cmd`. PowerShell and cmd ignore a file without an extension. Both files are checked before either is written, so a file fob did not write refuses the whole shim.
