@@ -415,29 +415,37 @@ impl Config {
             .collect()
     }
 
-    /// Additional offline checks beyond parsing: cross-section references
-    /// (a profile id or pattern for an unconfigured integration) and external
-    /// files referenced by `[agent]` (`aws_policies[*].policy_file`).
-    pub fn validate_offline(&self) -> anyhow::Result<()> {
-        for (place, pattern) in self.profile_patterns() {
+    /// The profile ids and patterns outside `[integrations]` that are for no
+    /// configured integration, with where each is (`[agent] profiles`,
+    /// `labels[0].profiles`). They match nothing.
+    pub fn unmatched_patterns(&self) -> Vec<(String, &str)> {
+        let mut patterns = self.profile_patterns();
+        patterns.retain(|(_, pattern)| {
             let integration = pattern.split('/').next().unwrap_or_default();
             // `*` alone is for every integration, however many there are.
-            if integration != "*"
+            integration != "*"
                 && !self
                     .integrations
                     .keys()
                     .any(|name| matches_segment(integration.as_bytes(), name.as_bytes()))
-            {
-                let known: Vec<&str> = self.integrations.keys().map(String::as_str).collect();
-                bail!(
-                    "{place}: no configured integration matches '{pattern}' (configured: {})",
-                    if known.is_empty() {
-                        "none".to_string()
-                    } else {
-                        known.join(", ")
-                    }
-                );
-            }
+        });
+        patterns
+    }
+
+    /// Additional offline checks beyond parsing: cross-section references
+    /// (a profile id or pattern for an unconfigured integration) and external
+    /// files referenced by `[agent]` (`aws_policies[*].policy_file`).
+    pub fn validate_offline(&self) -> anyhow::Result<()> {
+        if let Some((place, pattern)) = self.unmatched_patterns().first() {
+            let known: Vec<&str> = self.integrations.keys().map(String::as_str).collect();
+            bail!(
+                "{place}: no configured integration matches '{pattern}' (configured: {})",
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            );
         }
         for (i, rule) in self.agent.aws_policies.iter().enumerate() {
             if let Some(path) = &rule.policy_file {

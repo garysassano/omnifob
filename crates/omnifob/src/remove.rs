@@ -24,8 +24,8 @@ struct RemovedConfig {
 }
 
 /// Removes `[integrations.<name>]` (and any nested sub-tables) from `text`,
-/// preserving surrounding comments and layout, and reports any remaining
-/// `<name>/...` profile references elsewhere in the config.
+/// preserving surrounding comments and layout, and reports the rules elsewhere
+/// in the config that are now for no integration.
 fn remove_integration(text: &str, name: &str) -> anyhow::Result<RemovedConfig> {
     let mut doc: toml_edit::DocumentMut = text.parse().context("parsing the config")?;
     let integrations = doc
@@ -36,76 +36,14 @@ fn remove_integration(text: &str, name: &str) -> anyhow::Result<RemovedConfig> {
         bail!("no integration named '{name}'");
     }
     integrations.remove(name);
-    let references = find_references(&doc, name);
     let text = doc.to_string();
-    Config::parse(&text).context("the updated config is not valid")?;
+    let config = Config::parse(&text).context("the updated config is not valid")?;
+    let references = config
+        .unmatched_patterns()
+        .into_iter()
+        .map(|(place, pattern)| format!("{place}: {pattern}"))
+        .collect();
     Ok(RemovedConfig { text, references })
-}
-
-/// Lists sections that still contain `<name>/...` profile ids or patterns.
-fn find_references(doc: &toml_edit::DocumentMut, name: &str) -> Vec<String> {
-    let prefix = format!("{name}/");
-    let has_ref = |value: &toml_edit::Value| value.as_str().is_some_and(|s| s.starts_with(&prefix));
-    let array_has_ref =
-        |array: Option<&toml_edit::Array>| array.is_some_and(|a| a.iter().any(has_ref));
-    let table_array_refs = |item: Option<&toml_edit::Item>| -> Vec<usize> {
-        let mut hits = Vec::new();
-        let Some(item) = item else {
-            return hits;
-        };
-        if let Some(tables) = item.as_array_of_tables() {
-            for (i, table) in tables.iter().enumerate() {
-                if array_has_ref(table.get("profiles").and_then(|p| p.as_array())) {
-                    hits.push(i);
-                }
-            }
-        } else if let Some(array) = item.as_array() {
-            for (i, value) in array.iter().enumerate() {
-                if let Some(table) = value.as_inline_table()
-                    && array_has_ref(table.get("profiles").and_then(|p| p.as_array()))
-                {
-                    hits.push(i);
-                }
-            }
-        }
-        hits
-    };
-    let mut references = Vec::new();
-    if array_has_ref(
-        doc.get("agent")
-            .and_then(|a| a.get("profiles"))
-            .and_then(|p| p.as_array()),
-    ) {
-        references.push("[agent] profiles".to_string());
-    }
-    if array_has_ref(
-        doc.get("agent")
-            .and_then(|a| a.get("exclude_profiles"))
-            .and_then(|p| p.as_array()),
-    ) {
-        references.push("[agent] exclude_profiles".to_string());
-    }
-    for i in table_array_refs(doc.get("agent").and_then(|a| a.get("aws_policies"))) {
-        references.push(format!("agent.aws_policies[{i}].profiles"));
-    }
-    if let Some(dirs) = doc.get("directories").and_then(|d| d.as_table_like())
-        && dirs
-            .iter()
-            .any(|(_, item)| item.as_value().is_some_and(has_ref))
-    {
-        references.push("[directories]".to_string());
-    }
-    for i in table_array_refs(doc.get("labels")) {
-        references.push(format!("labels[{i}].profiles"));
-    }
-    if let Some(browsers) = doc.get("browsers").and_then(|b| b.as_table_like()) {
-        for (bname, browser) in browsers.iter() {
-            for i in table_array_refs(browser.get("containers")) {
-                references.push(format!("browsers.{bname}.containers[{i}].profiles"));
-            }
-        }
-    }
-    references
 }
 
 /// Drops usage history entries belonging to `name`.
@@ -208,9 +146,9 @@ impl App {
         }
         if !removed.references.is_empty() {
             eprintln!(
-                "fob: '{}' still has '{name}/...' references in {}",
+                "fob: '{}' still has rules for no configured integration; delete them, or `fob config check` fails:\n  {}",
                 path.display(),
-                removed.references.join(", ")
+                removed.references.join("\n  ")
             );
         }
         Ok(())
@@ -282,7 +220,7 @@ type = \"gcp\"
 
 [agent]
 profiles = [\"itv/*/*\"]
-exclude_profiles = [\"itv/prod/*\"]
+exclude_profiles = [\"it*/prod/*\", \"*/*/root\"]
 
 [directories]
 \"~/work\" = \"itv/dev/user\"
@@ -301,10 +239,10 @@ env = \"dev\"
         assert_eq!(
             removed.references,
             [
-                "[agent] profiles",
-                "[agent] exclude_profiles",
-                "[directories]",
-                "labels[0].profiles",
+                "[directories] '~/work': itv/dev/user",
+                "[agent] profiles: itv/*/*",
+                "[agent] exclude_profiles: it*/prod/*",
+                "labels[0].profiles: itv/dev/*",
             ]
         );
     }

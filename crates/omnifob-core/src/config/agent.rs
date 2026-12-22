@@ -236,6 +236,7 @@ fn expand_tilde(path: &str) -> anyhow::Result<std::path::PathBuf> {
     match home_relative(path) {
         Some(rest) => {
             let home = std::env::home_dir()
+                .filter(|home| home.is_absolute())
                 .ok_or_else(|| anyhow::anyhow!("cannot expand '{path}': home directory unknown"))?;
             Ok(home.join(rest))
         }
@@ -444,17 +445,34 @@ pub(crate) fn check_pattern(pattern: &str) -> Result<(), String> {
             "'{pattern}' has an empty segment; write a profile id such as \"acme/prod/ReadOnly\""
         ));
     }
-    let [_, account, _] = segments[..] else {
+    let [integration, account, leaf] = segments[..] else {
         return Err(format!(
             "'{pattern}' can match no profile: an id has three segments, as in \"acme/prod/ReadOnly\", and `*` stays within one"
         ));
     };
-    if !account
-        .bytes()
-        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-' | b'*'))
+    let made_of = |segment: &str, others: &str| {
+        segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '*' || others.contains(c))
+    };
+    if !made_of(integration, "._-") || integration.starts_with('-') {
+        return Err(format!(
+            "'{pattern}' can match no profile: '{integration}' cannot be an integration name, which has only letters, digits, '.', '_' and '-'"
+        ));
+    }
+    if !made_of(account, "._-")
+        || account.contains(|c: char| c.is_ascii_uppercase())
+        || account.starts_with('-')
+        || account.ends_with('-')
     {
         return Err(format!(
-            "'{pattern}' can match no profile: the account in an id has only lowercase letters, digits, '.', '_' and '-', as in \"acme/prod-eu/ReadOnly\""
+            "'{pattern}' can match no profile: the account in an id has only lowercase letters, digits, '.', '_' and '-', with '-' at neither end, as in \"acme/prod-eu/ReadOnly\""
+        ));
+    }
+    // What IAM allows in a role name; the other providers' are narrower.
+    if !made_of(leaf, "+=,.@_-") {
+        return Err(format!(
+            "'{pattern}' can match no profile: the last segment of an id has only letters, digits and +=,.@_-"
         ));
     }
     Ok(())
@@ -632,6 +650,12 @@ mod tests {
                 ("acme/prod/ops/Admin", "has three segments"),
                 ("acme/Prod/Admin", "lowercase"),
                 ("acme/my prod/Admin", "lowercase"),
+                ("acme/-prod/Admin", "'-' at neither end"),
+                ("acme/prod-/Admin", "'-' at neither end"),
+                ("acme/prod/Admin ", "the last segment"),
+                ("acme/prod/Ädmin", "the last segment"),
+                ("acme /prod/Admin", "an integration name"),
+                ("-acme/prod/Admin", "an integration name"),
             ] {
                 let error = parse(pattern).unwrap_err().to_string();
                 assert!(
@@ -639,7 +663,7 @@ mod tests {
                     "{place}{pattern}: {error}"
                 );
             }
-            assert!(parse("acme/prod-1.eu_x/Admin").is_ok(), "{place}");
+            assert!(parse("Acme_1/prod--1.eu_x/A+=,.@_-9").is_ok(), "{place}");
             // One directory has one default, so a pattern cannot name it.
             let wildcard = parse("*/p*d/*");
             if place.starts_with("[directories]") {

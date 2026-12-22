@@ -203,6 +203,21 @@ async fn config_check_validates_offline_and_sync_dry_run_previews_changes() {
         "{rewritten}\n[agent]\nprofiles = [\"*/*/*\"]\nexclude_profiles = [\"ac*/prod/*\"]\n"
     ));
     fob.ok(&["config", "check"]);
+    // `~/` in a policy file is never the working directory.
+    std::fs::write(fob.root.join("p.json"), "{}").unwrap();
+    fob.write_config(&format!(
+        "{rewritten}\n[[agent.aws_policies]]\nprofiles = [\"*/*/*\"]\npolicy_file = \"~/p.json\"\n"
+    ));
+    let output = fob
+        .command(&["config", "check"])
+        .current_dir(&fob.root)
+        .env("HOME", ".")
+        .env("USERPROFILE", ".")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (_, stderr) = texts(&output);
+    assert!(stderr.contains("home directory unknown"), "{stderr}");
     fob.write_config(&bad_ref);
     let output = fob.run(&["config", "check", "--json"]);
     assert!(!output.status.success());

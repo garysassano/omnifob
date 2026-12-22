@@ -2,7 +2,7 @@
 
 use anyhow::{Context, bail};
 
-use super::{CloudflareTemplate, Config, check_integration_name, check_name};
+use super::{CloudflareTemplate, Config, check_integration_name, check_name, matches_segment};
 
 /// The config's text as a document to edit.
 fn parse(text: &str) -> anyhow::Result<toml_edit::DocumentMut> {
@@ -33,6 +33,11 @@ pub fn rename_integration(text: &str, old: &str, new: &str) -> anyhow::Result<Re
         .iter()
         .filter_map(|(name, item)| Some((integrations.key(name)?.clone(), item.clone())))
         .collect();
+    let others: Vec<String> = entries
+        .iter()
+        .map(|(key, _)| key.get().to_string())
+        .filter(|name| name != old)
+        .collect();
     integrations.clear();
     for (key, item) in entries {
         let key = if key.get() == old {
@@ -44,7 +49,7 @@ pub fn rename_integration(text: &str, old: &str, new: &str) -> anyhow::Result<Re
         };
         integrations.entry_format(&key).or_insert(item);
     }
-    let references = rename_references(&mut doc, old, new);
+    let references = rename_references(&mut doc, old, new, &others);
     let text = doc.to_string();
     Config::parse(&text).context("the renamed config is not valid")?;
     Ok(Renamed { text, references })
@@ -62,9 +67,16 @@ pub struct Renamed {
 }
 
 /// Rewrites profile ids and patterns that start with `<old>/` to start with
-/// `<new>/`, in `[agent] profiles` and `exclude_profiles`, `[directories]`, `[[labels]]` and
+/// `<new>/`. A pattern that covered `old` through a wildcard and does not
+/// cover `new` gets one for `<new>/` beside it, or makes way for it when it
+/// covers none of the `others`. In `[agent] profiles` and `exclude_profiles`, `[directories]`, `[[labels]]` and
 /// `[[browsers.*.containers]]`, keeping comments; returns where.
-fn rename_references(doc: &mut toml_edit::DocumentMut, old: &str, new: &str) -> Vec<String> {
+fn rename_references(
+    doc: &mut toml_edit::DocumentMut,
+    old: &str,
+    new: &str,
+    others: &[String],
+) -> Vec<String> {
     let prefix = format!("{old}/");
     let rewrite = |value: &mut toml_edit::Value| -> bool {
         let Some(rest) = value.as_str().and_then(|s| s.strip_prefix(&prefix)) else {
@@ -83,6 +95,37 @@ fn rename_references(doc: &mut toml_edit::DocumentMut, old: &str, new: &str) -> 
         let mut changed = false;
         for value in array.iter_mut() {
             changed |= rewrite(value);
+        }
+        let covers =
+            |pattern: &str, name: &str| matches_segment(pattern.as_bytes(), name.as_bytes());
+        let mut i = 0;
+        while let Some(value) = array.get(i) {
+            i += 1;
+            let Some((integration, rest)) = value.as_str().and_then(|s| s.split_once('/')) else {
+                continue;
+            };
+            let added = format!("{new}/{rest}");
+            if !covers(integration, old)
+                || covers(integration, new)
+                || array.iter().any(|v| v.as_str() == Some(&added))
+            {
+                continue;
+            }
+            let kept = others.iter().any(|name| covers(integration, name));
+            let mut added = toml_edit::Value::from(added);
+            *added.decor_mut() = value.decor().clone();
+            changed = true;
+            if !kept {
+                array.replace_formatted(i - 1, added);
+                continue;
+            }
+            // In front, where it takes over the line break and indentation.
+            added.decor_mut().set_suffix("");
+            array.insert_formatted(i - 1, added);
+            if let Some(value) = array.get_mut(i) {
+                value.decor_mut().set_prefix(" ");
+            }
+            i += 1;
         }
         changed
     };
@@ -622,6 +665,57 @@ color = "red"
         );
         assert!(renamed.text.contains("profiles = [\"work/*/*\"]"));
         assert!(!renamed.text.contains("\"mine/*/*\""));
+    }
+
+    /// A rule that covered the integration through a wildcard still does:
+    /// otherwise renaming could open an excluded profile to agents.
+    #[test]
+    fn renames_keep_wildcard_rules_covering_the_integration() {
+        let text = r#"labels = [{ env = "prod", profiles = ["m*/prod/*"] }]
+
+[integrations.mine]
+type = "gcp"
+
+[integrations.main]
+type = "gcp"
+
+[agent]
+profiles = ["*/*/*", "*i*/dev/*"]
+exclude_profiles = [
+  "m*/*/root", # never
+  "other/*/*",
+]
+
+[[agent.aws_policies]]
+profiles = ["m*e/prod/*"]
+policy = "{}"
+"#;
+        let renamed = rename_integration(text, "mine", "work").unwrap();
+        for expected in [
+            r#"profiles = ["work/prod/*", "m*/prod/*"]"#,
+            r#"profiles = ["*/*/*", "work/dev/*", "*i*/dev/*"]"#,
+            "exclude_profiles = [\n  \"work/*/root\", \"m*/*/root\", # never\n",
+            // Covered nothing else, so it would only be left over.
+            r#"profiles = ["work/prod/*"]"#,
+        ] {
+            assert!(renamed.text.contains(expected), "{}", renamed.text);
+        }
+        assert_eq!(
+            renamed.references,
+            [
+                "[agent] profiles",
+                "[agent] exclude_profiles",
+                "agent.aws_policies[0].profiles",
+                "labels[0].profiles",
+            ]
+        );
+        // A name the wildcard still matches needs nothing.
+        let renamed = rename_integration(text, "mine", "mint").unwrap();
+        assert_eq!(renamed.references, ["agent.aws_policies[0].profiles"]);
+        // Nor does one the rule names already.
+        let named = "[integrations.a1]\ntype = \"gcp\"\n[agent]\nexclude_profiles = [\"b/*/*\", \"a*/*/*\"]\n";
+        let renamed = rename_integration(named, "a1", "b").unwrap();
+        assert!(renamed.references.is_empty(), "{}", renamed.text);
     }
 
     #[test]
