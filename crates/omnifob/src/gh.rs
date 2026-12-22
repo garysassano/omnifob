@@ -635,7 +635,9 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// `fob shim gh`: writes a `gh` into `dir` that runs `fob gh`.
+/// `fob shim gh`: writes a `gh` into `dir` that runs `fob gh`. Windows gets
+/// `gh.cmd` for cmd, PowerShell and programs, and beside it the `gh` script
+/// for Git Bash, which does not look for `.cmd` files.
 pub(crate) fn shim(tool: &str, dir: Option<&Path>, force: bool) -> anyhow::Result<()> {
     if tool != "gh" {
         bail!("fob writes a shim for gh only");
@@ -647,36 +649,38 @@ pub(crate) fn shim(tool: &str, dir: Option<&Path>, force: bool) -> anyhow::Resul
             .join(".local")
             .join("bin"),
     };
-    let (name, text) = if cfg!(windows) {
-        (
-            "gh.cmd",
-            format!(
-                "@rem {SHIM_MARK} gh runs as the GitHub account of the repository it acts on (fob help gh)\r\n@fob gh %*\r\n"
-            ),
-        )
-    } else {
-        (
-            "gh",
-            format!(
-                "#!/bin/sh\n# {SHIM_MARK} gh runs as the GitHub account of the repository it acts on (fob help gh)\nexec fob gh \"$@\"\n"
-            ),
-        )
-    };
-    let file = dir.join(name);
-    if file.exists() && !is_shim(&file) && !force {
-        bail!(
-            "{} exists and is not fob's shim; move it away, or pass --force to replace it",
-            file.display()
-        );
+    let about = format!(
+        "{SHIM_MARK} gh runs as the GitHub account of the repository it acts on (fob help gh)"
+    );
+    let mut files = vec![(
+        dir.join("gh"),
+        format!("#!/bin/sh\n# {about}\nexec fob gh \"$@\"\n"),
+    )];
+    if cfg!(windows) {
+        files.push((
+            dir.join("gh.cmd"),
+            format!("@rem {about}\r\n@fob gh %*\r\n"),
+        ));
+    }
+    // Check every file before writing one, so a refusal changes nothing.
+    for (file, _) in &files {
+        if file.exists() && !is_shim(file) && !force {
+            bail!(
+                "{} exists and is not fob's shim; move it away, or pass --force to replace it",
+                file.display()
+            );
+        }
     }
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    std::fs::write(&file, text).with_context(|| format!("writing {}", file.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))?;
+    for (file, text) in &files {
+        std::fs::write(file, text).with_context(|| format!("writing {}", file.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))?;
+        }
+        eprintln!("fob: wrote {}", file.display());
     }
-    eprintln!("fob: wrote {}", file.display());
     let path = std::env::var_os("PATH").unwrap_or_default();
     let first = std::env::split_paths(&path)
         .find(|d| gh_names().iter().any(|n| is_executable_file(&d.join(n))));

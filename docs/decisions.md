@@ -1148,3 +1148,7 @@ Always expanding every integration under a heading made single-profile integrati
 ## 2026-12-21 — Release signers
 
 A signed tag can come from anyone. Release checks use Git's SSH verification with the public keys in `.github/release-signers` on `main`, so changing that file in the release tree alone cannot authorize a signer. The initial key verified the v0.34.0 release. Review additions and retirements on main before tagging. The signed name and target must match the release, and publishing checks the tag object again before reading its notes. Protect tag creation and updates separately because GitHub runs the workflow from the pushed ref.
+
+## 2026-12-22: `fob shim gh` writes a Git Bash script on Windows
+
+On Windows the shim was only `gh.cmd`, which Git Bash does not find when `gh` is typed, so a coding agent that runs its commands in Git Bash got the real gh and its one active account. `fob shim gh` now also writes the script it writes on Linux and macOS, as npm puts `npm` beside `npm.cmd`. PowerShell and cmd ignore a file without an extension. Both files are checked before either is written, so a file fob did not write refuses the whole shim.

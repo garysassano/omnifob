@@ -737,8 +737,36 @@ fn shim_works_with_invalid_config() {
     fob.write_config("this is not valid toml = [");
     let shims = fob.root.join("shims");
     fob.ok(&["shim", "gh", "--dir", shims.to_str().unwrap()]);
-    let expected = if cfg!(windows) { "gh.cmd" } else { "gh" };
-    assert!(shims.join(expected).is_file());
+    assert!(shims.join("gh").is_file());
+    assert_eq!(shims.join("gh.cmd").is_file(), cfg!(windows));
+}
+
+/// Git Bash runs `gh`, everything else on Windows `gh.cmd`. A file fob did
+/// not write under either name refuses both, so no half of a shim is left.
+#[cfg(windows)]
+#[test]
+fn windows_shim_covers_git_bash_and_refuses_as_a_whole() {
+    let fob = Fob::new("gh-shim-windows");
+    let read = |file: &std::path::Path| std::fs::read_to_string(file).unwrap();
+    for (kept, other) in [("gh", "gh.cmd"), ("gh.cmd", "gh")] {
+        let shims = fob.root.join(format!("shims-{kept}"));
+        let args = ["shim", "gh", "--dir", shims.to_str().unwrap()];
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::write(shims.join(kept), "mine").unwrap();
+        let stderr = fob.fails(&args);
+        assert!(stderr.contains("is not fob's shim"), "{stderr}");
+        assert_eq!(read(&shims.join(kept)), "mine");
+        assert!(!shims.join(other).exists());
+
+        fob.ok(&[&args[..], &["--force"]].concat());
+        // Its own files are replaced without --force.
+        fob.ok(&args);
+        let script = read(&shims.join("gh"));
+        assert!(script.starts_with("#!/bin/sh\n"), "{script}");
+        assert!(script.ends_with("exec fob gh \"$@\"\n"), "{script}");
+        assert!(!script.contains('\r'), "{script}");
+        assert!(read(&shims.join("gh.cmd")).ends_with("@fob gh %*\r\n"));
+    }
 }
 
 #[cfg(unix)]
