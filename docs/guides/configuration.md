@@ -1,6 +1,6 @@
 # Configuration
 
-Everything fob needs is in one TOML file: `~/.config/omnifob/config.toml`, or `$OMNIFOB_CONFIG`, or `--config <path>` on any command (which has to name an existing file, except for `fob import aws --write` and `fob add`).
+Everything fob needs is in one TOML file: `~/.config/omnifob/config.toml`, or `$OMNIFOB_CONFIG`, or `--config <path>` on any command. A file named in either of those ways has to exist, except for `fob import aws` and `fob add`.
 
 Most setups need only a few lines per sign-in: the [quick start](../../README.md#quick-start) shows the smallest working entry for each provider. This page is the full reference; every key beyond the first lines of each example is optional.
 

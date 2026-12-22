@@ -240,6 +240,7 @@ async fn the_config_flag_names_the_config_file() {
     let (fob, _server) = synced_portal("config-flag").await;
     let elsewhere = fob.root.join("elsewhere.toml");
     std::fs::rename(fob.config_file(), &elsewhere).unwrap();
+    fob.write_config("");
     let (stdout, _) = fob.ok(&["status"]);
     assert!(stdout.contains("No integrations configured"), "{stdout}");
     let (stdout, _) = fob.ok(&["status", "--config", elsewhere.to_str().unwrap()]);
@@ -1205,4 +1206,58 @@ fn add_interactive_picker_is_sorted_and_uses_login_ui_styling() {
             && !shown.contains("fob: added 'hetzner'"),
         "{shown}"
     );
+}
+
+/// A file named with `OMNIFOB_CONFIG` has to exist, as one named with
+/// `--config` does: taken for an empty config, a mistyped path would drop
+/// every profile synced from it. The commands that may create it still do.
+#[test]
+fn a_config_file_that_is_named_has_to_exist() {
+    let fob = Fob::new("config-named");
+    let config =
+        "[integrations.one]\ntype = \"command\"\nname = \"helper\"\ncommand = [\"false\"]\n";
+    fob.write_config(config);
+    fob.ok(&["sync"]);
+    let profiles = fob.root.join("state/omnifob/profiles.json");
+    let synced = std::fs::read(&profiles).unwrap();
+    std::fs::remove_file(fob.config_file()).unwrap();
+
+    let path = fob.config_file().display().to_string();
+    for args in [
+        &["sync"][..],
+        &["list"],
+        &["status"],
+        &["config", "check"],
+        &["export", "aws-config", "--write"],
+        &["--config", &path, "sync"],
+    ] {
+        let stderr = fob.fails(args);
+        assert!(stderr.contains("does not exist"), "{args:?}: {stderr}");
+        let named_by_variable = args[0] != "--config";
+        assert_eq!(
+            stderr.contains("OMNIFOB_CONFIG names"),
+            named_by_variable,
+            "{args:?}: {stderr}"
+        );
+    }
+    assert_eq!(std::fs::read(&profiles).unwrap(), synced);
+    let output = fob.run(&["config", "check", "--json"]);
+    let answer: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["ok"], false);
+    assert_eq!(answer["code"], "config_invalid");
+
+    // An empty value names no file, and the usual one may be missing.
+    let output = fob
+        .command(&["list"])
+        .env("OMNIFOB_CONFIG", "")
+        .env("XDG_CONFIG_HOME", fob.root.join("nothing-here"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", texts(&output).1);
+
+    fob.ok(&["add", "github", "gh", "--username", "octocat"]);
+    assert!(fob.config_file().exists());
+    // An empty file is an empty config.
+    fob.write_config("");
+    fob.ok(&["config", "check"]);
 }
