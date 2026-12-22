@@ -8,7 +8,6 @@ use serde::Deserialize;
 use super::{check_name, check_not_blank, duration, opt_duration};
 
 #[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CloudflareConfig {
     /// `sign_in = "token"`: Cloudflare account ID for an account-owned
@@ -26,7 +25,6 @@ pub struct CloudflareConfig {
     pub accounts: Option<Vec<String>>,
     /// Lifetime of minted tokens unless a template overrides it.
     #[serde(default = "default_cloudflare_ttl", with = "duration")]
-    #[cfg_attr(test, schemars(with = "String"))]
     pub ttl: SignedDuration,
     /// Extra templates, added to (or replacing) the built-in ones.
     #[serde(default)]
@@ -40,7 +38,6 @@ pub struct CloudflareConfig {
     /// token expire after this long, so it works like an SSO session: a
     /// stolen copy stops working, and a new one needs the dashboard sign-in.
     #[serde(default, with = "opt_duration")]
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub session: Option<SignedDuration>,
     /// `sign_in = "oauth"`: the OAuth client to sign in with.
     #[serde(default)]
@@ -57,7 +54,6 @@ pub struct CloudflareConfig {
 
 /// How a Cloudflare integration signs in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum CloudflareSignIn {
     /// The browser, through an OAuth client, as wrangler signs in. Tokens
@@ -206,7 +202,6 @@ pub enum CloudflareTokenType {
 /// A named set of permissions, written as they appear in the dashboard's API
 /// names (e.g. "Workers Scripts Write"), never as IDs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CloudflareTemplate {
     pub permissions: Vec<String>,
@@ -215,7 +210,6 @@ pub struct CloudflareTemplate {
     #[serde(default)]
     pub optional: Vec<String>,
     #[serde(default, with = "opt_duration")]
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub ttl: Option<SignedDuration>,
     /// R2 buckets that bucket-level permissions ("Workers R2 Storage Bucket
     /// Item Write") apply to; "eu/name" for a bucket in a jurisdiction.

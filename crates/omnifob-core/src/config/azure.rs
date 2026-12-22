@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 /// The Microsoft Azure cloud environment an integration signs in to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum AzureCloud {
     /// Azure Public Cloud (`login.microsoftonline.com`, `management.azure.com`).
@@ -69,7 +68,6 @@ impl AzureCloud {
 /// A Microsoft Entra ID account (`type = "azure"`), signed in the way
 /// `az login` signs in. Profiles are the account in each subscription.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AzureConfig {
     /// The Azure cloud: `public` (default), `us-gov` or `china`.

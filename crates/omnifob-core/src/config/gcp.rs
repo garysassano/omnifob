@@ -12,7 +12,6 @@ use crate::credentials::Redacted;
 /// signs in. Profiles are the account itself in each project, and service
 /// accounts it may impersonate.
 #[derive(Clone, Default, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct GcpConfig {
     /// The projects to offer; by default every active project the account
@@ -143,7 +142,6 @@ fn check_service_account_email(key: &str, email: &str) -> Result<(), String> {
 /// A service account the signed-in account impersonates, which needs the
 /// Service Account Token Creator role on it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct GcpServiceAccount {
     pub email: String,
@@ -158,7 +156,6 @@ pub struct GcpServiceAccount {
     /// organization policy `iam.allowServiceAccountCredentialLifetimeExtension`
     /// lists the account (then up to 12 hours).
     #[serde(default, with = "opt_duration")]
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub lifetime: Option<SignedDuration>,
     /// Service accounts to go through, in order, when the account may only
     /// impersonate this one by way of others.

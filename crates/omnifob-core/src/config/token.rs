@@ -8,7 +8,6 @@ use super::parse_url;
 
 /// Long-lived tokens for providers without short-lived credentials.
 #[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TokenConfig {
     /// A known provider: its variable names, token check and console URL.
