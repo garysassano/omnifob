@@ -1985,7 +1985,6 @@ dependencies = [
  "omnifob-core",
  "open",
  "serde_json",
- "tempfile",
  "tokio",
  "toml_edit",
  "tracing",

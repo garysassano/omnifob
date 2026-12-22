@@ -408,9 +408,6 @@ pub(crate) enum Command {
     /// Cloudflare helpers
     #[command(subcommand, visible_alias = "cf")]
     Cloudflare(CloudflareCommand),
-    /// GitHub account setup and diagnostics
-    #[command(subcommand)]
-    Github(GithubCommand),
     /// Manage the encrypted-file vault (`OMNIFOB_KEYRING=encrypted-file`)
     #[command(subcommand)]
     Vault(VaultCommand),
@@ -837,33 +834,6 @@ fn integrations_where(
         .filter(|(_, i)| keep(i))
         .map(|(name, i)| CompletionCandidate::new(name).help(Some(i.kind().into())))
         .collect()
-}
-
-#[derive(Subcommand)]
-pub(crate) enum GithubCommand {
-    /// Set up and check SSH commit signing without changing GitHub token permissions
-    #[command(subcommand)]
-    Signing(SigningCommand),
-}
-
-#[derive(Subcommand)]
-pub(crate) enum SigningCommand {
-    /// Guide a human through registering a public SSH signing key for a Git tree
-    Setup {
-        /// GitHub integration to configure on this machine
-        integration: String,
-        /// Parent directory of the repositories that use this identity
-        #[arg(long)]
-        dir: Option<std::path::PathBuf>,
-        /// OpenSSH public key (.pub) whose private key is available to the SSH agent
-        #[arg(long)]
-        public_key: Option<std::path::PathBuf>,
-    },
-    /// Compare Git settings and GitHub's public signing keys without asking the signer
-    Check {
-        /// One account, or all configured GitHub integrations by default
-        integration: Option<String>,
-    },
 }
 
 #[cfg(test)]
