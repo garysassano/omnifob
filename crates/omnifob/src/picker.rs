@@ -39,6 +39,7 @@ pub(crate) struct Choice {
     name: String,
     detail: String,
     keywords: String,
+    help: String,
     tint: Option<Tint>,
     state: Option<ChoiceState>,
 }
@@ -49,6 +50,7 @@ impl Choice {
             name: name.into(),
             detail: String::new(),
             keywords: String::new(),
+            help: String::new(),
             tint: None,
             state: None,
         }
@@ -63,6 +65,12 @@ impl Choice {
     /// Extra search terms that match when typing without cluttering the row.
     pub(crate) fn keywords(mut self, keywords: impl Into<String>) -> Self {
         self.keywords = keywords.into();
+        self
+    }
+
+    /// What picking it means, shown under the list while the cursor is on it.
+    pub(crate) fn help(mut self, help: impl Into<String>) -> Self {
+        self.help = help.into();
         self
     }
 
@@ -268,9 +276,14 @@ fn highlight(p: Palette, text: &str, style: &str, marked: impl Fn(usize) -> bool
 }
 
 /// Rows around the list: blank, title, blank, prompt, blank, two dividers,
-/// blank and key hints, then the search line and its blank.
-fn chrome(search: bool) -> usize {
-    if search { 11 } else { 9 }
+/// blank and key hints, then the search line and its blank, and the line that
+/// explains the choice under the cursor.
+fn chrome(search: bool, help: bool) -> usize {
+    9 + if search { 2 } else { 0 } + usize::from(help)
+}
+
+fn has_help(choices: &[Choice]) -> bool {
+    choices.iter().any(|c| !c.help.is_empty())
 }
 
 impl Picker<'_> {
@@ -289,7 +302,7 @@ impl Picker<'_> {
         loop {
             let rows = terminal::size().map_or(24, |(_, rows)| usize::from(rows));
             let page = rows
-                .saturating_sub(chrome(self.search))
+                .saturating_sub(chrome(self.search, has_help(choices)))
                 .clamp(1, choices.len());
             state.scroll(page);
             screen.draw(&self.lines(p, choices, &state, page, terminal_cols()), &{
@@ -519,6 +532,10 @@ impl Picker<'_> {
             lines.push(line);
         }
         lines.push(divider);
+        if has_help(choices) {
+            let help = state.found.get(state.cursor).map(|&i| &*choices[i].help);
+            lines.push(format!("  {}", help.unwrap_or_default()));
+        }
         lines.push(String::new());
 
         let mut hints = vec![key_hint(p, "↑↓", "move"), key_hint(p, "Enter", self.enter)];
@@ -733,13 +750,40 @@ mod tests {
                 state.filter(&choices, &[]);
                 for cols in 1..=120 {
                     let lines = picker(search).lines(PLAIN, &choices, &state, 3, cols);
-                    assert_eq!(lines.len(), 3 + chrome(search));
+                    assert_eq!(lines.len(), 3 + chrome(search, false));
                     for line in lines {
                         assert!(measure_text_width(&line) <= cols, "{cols}: {line:?}");
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn help_explains_only_the_choice_under_the_cursor() {
+        let choices = vec![
+            Choice::new("OAuth")
+                .detail("default")
+                .help("In the browser."),
+            Choice::new("Token").help("You paste it."),
+            Choice::new("None"),
+        ];
+        let mut state = State::new(&choices, &[], None);
+        for help in ["  In the browser.", "  You paste it.", "  "] {
+            for cols in [10, 80] {
+                let lines = picker(false).lines(PLAIN, &choices, &state, 3, cols);
+                assert_eq!(lines.len(), 3 + chrome(false, true));
+                assert_eq!(lines[10], fit(help, cols));
+                assert!(lines.iter().all(|l| measure_text_width(l) <= cols));
+            }
+            state.step(1, true);
+        }
+        // Nothing matches, so there is nothing to explain.
+        state.query = "zzz".to_string();
+        state.filter(&choices, &[]);
+        let lines = picker(true).lines(PLAIN, &choices, &state, 3, 80);
+        assert_eq!(lines.len(), 3 + chrome(true, true));
+        assert_eq!(lines[10], "  ");
     }
 
     #[test]

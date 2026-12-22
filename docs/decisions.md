@@ -1148,3 +1148,12 @@ Always expanding every integration under a heading made single-profile integrati
 ## 2026-12-21 — Release signers
 
 A signed tag can come from anyone. Release checks use Git's SSH verification with the public keys in `.github/release-signers` on `main`, so changing that file in the release tree alone cannot authorize a signer. The initial key verified the v0.34.0 release. Review additions and retirements on main before tagging. The signed name and target must match the release, and publishing checks the tag object again before reading its notes. Protect tag creation and updates separately because GitHub runs the workflow from the pushed ref.
+
+## 2026-12-22: Short questions explain the answer under the cursor
+
+The questions in `fob add` with a few fixed answers (how a GitHub account, Cloudflare or AWS signs in, who owns a bootstrap token) had notes to the right of the names. Those mixed a recommendation, a comparison with another program and what the person would have to do, one answer had none, and the longest made the list too wide to scan.
+
+- Names say the kind of credential and then which one (`OAuth · GitHub CLI`, `Token · Classic`), as `Token · crates.io` does elsewhere.
+- A muted `default` marks what fob uses when nobody is asked. AWS has none, because `fob add aws` refuses to guess.
+- One line under the list explains the answer under the cursor and changes as it moves. The explanations cannot be compared side by side, so the names have to tell the answers apart by themselves.
+- Long lists (`fob add`, `fob login`, `fob use`) keep their second column: it holds the provider or type, which people scan and search by.
