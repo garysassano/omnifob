@@ -19,7 +19,7 @@ use crate::{App, interactive, login_ui, ui};
 struct AwsMethod {
     kind: &'static str,
     name: &'static str,
-    detail: &'static str,
+    help: &'static str,
 }
 
 /// The AWS sign-in methods `fob add` writes, in the order the AWS picker offers them.
@@ -27,18 +27,57 @@ const AWS_METHODS: &[AwsMethod] = &[
     AwsMethod {
         kind: "aws-sso",
         name: "IAM Identity Center",
-        detail: "access portal URL · aws-sso",
+        help: "Sign in through your organisation's access portal (type aws-sso).",
     },
     AwsMethod {
         kind: "aws-login",
         name: "AWS console sign-in",
-        detail: "browser session · aws-login",
+        help: "Pick a console session in the browser, as aws login does (type aws-login).",
     },
     AwsMethod {
         kind: "aws-iam",
         name: "IAM user",
-        detail: "access key · aws-iam",
+        help: "Enter the user's access key; fob hands out only sessions (type aws-iam).",
     },
+];
+
+/// How a GitHub account signs in, by the kind of credential and then which one.
+const GITHUB_SIGN_INS: &[(&str, &str)] = &[
+    (
+        "OAuth · GitHub CLI",
+        "Approve in the browser, as gh does. Nothing to register.",
+    ),
+    (
+        "OAuth · Git Credential Manager",
+        "Approve in the browser. For organisations that allow it but not GitHub CLI.",
+    ),
+    (
+        "OAuth · Your own app",
+        "Approve in the browser. You register the app on this account first.",
+    ),
+    (
+        "Token · Classic",
+        "Create a personal access token on GitHub and paste it.",
+    ),
+];
+
+const CLOUDFLARE_SIGN_INS: &[(&str, &str)] = &[
+    (
+        "OAuth · Your own client",
+        "Approve in the browser; it renews itself. You register the client once.",
+    ),
+    (
+        "Token · Bootstrap",
+        "Create an API token in the Cloudflare dashboard and paste it.",
+    ),
+];
+
+const BOOTSTRAP_OWNERS: &[(&str, &str)] = &[
+    ("You", "The token reaches every account you belong to."),
+    (
+        "One account",
+        "The token belongs to that account alone. You enter its ID next.",
+    ),
 ];
 
 struct OtherKind {
@@ -490,20 +529,13 @@ fn keys(
                     let picked = ask_choice(
                         "Add a GitHub account",
                         "How does this account sign in?",
-                        &[
-                            (
-                                "GitHub CLI's OAuth app",
-                                "recommended: as gh does, nothing to register",
-                            ),
-                            ("Your own OAuth app", "you register it on this account"),
-                            ("Git Credential Manager's OAuth app", ""),
-                            ("Classic personal access token", "you paste it"),
-                        ],
+                        GITHUB_SIGN_INS,
+                        Some(0),
                     )?;
                     match picked {
                         0 => (AddSignIn::Oauth, None),
-                        1 => (AddSignIn::Oauth, Some(AddOauthApp::Own)),
-                        2 => (AddSignIn::Oauth, Some(AddOauthApp::GitCredentialManager)),
+                        1 => (AddSignIn::Oauth, Some(AddOauthApp::GitCredentialManager)),
+                        2 => (AddSignIn::Oauth, Some(AddOauthApp::Own)),
                         _ => (AddSignIn::Token, None),
                     }
                 }
@@ -529,13 +561,8 @@ fn keys(
                     let picked = ask_choice(
                         "Add Cloudflare",
                         "How does fob sign in to Cloudflare?",
-                        &[
-                            (
-                                "In the browser",
-                                "recommended: renews by itself; you register an OAuth client once",
-                            ),
-                            ("Bootstrap API token", "you create it in the dashboard"),
-                        ],
+                        CLOUDFLARE_SIGN_INS,
+                        Some(0),
                     )?;
                     if picked == 0 {
                         AddSignIn::Oauth
@@ -551,10 +578,8 @@ fn keys(
                         && ask_choice(
                             "Add Cloudflare",
                             "Who owns the bootstrap token?",
-                            &[
-                                ("You", "user-owned: reaches every account you belong to"),
-                                ("One account", "account-owned"),
-                            ],
+                            BOOTSTRAP_OWNERS,
+                            Some(0),
                         )? == 1);
                 if account_owned {
                     push(
@@ -748,26 +773,28 @@ const NOTHING_ADDED: &str = "Cancelled; nothing was added.";
 
 /// Asks `question` with a few fixed answers, each a name and what it means,
 /// and returns the index of the one picked. The answer stays on screen.
-fn ask_choice(title: &str, question: &str, answers: &[(&str, &str)]) -> anyhow::Result<usize> {
-    ask_tinted_choice(title, question, answers, None)
-}
-
-fn ask_tinted_choice(
+/// Asks a question with a few fixed `answers`, each a name and what it means.
+/// `default` is the one fob uses when nobody is asked.
+fn ask_choice(
     title: &str,
     question: &str,
     answers: &[(&str, &str)],
-    tint: Option<Tint>,
+    default: Option<usize>,
 ) -> anyhow::Result<usize> {
     let choices: Vec<Choice> = answers
         .iter()
-        .map(|(name, meaning)| Choice::new(*name).detail(*meaning).tint(tint))
+        .enumerate()
+        .map(|(i, (name, help))| {
+            let tag = if default == Some(i) { "default" } else { "" };
+            Choice::new(*name).detail(tag).help(*help)
+        })
         .collect();
     let picked = Picker {
         title,
         prompt: question,
         enter: "pick",
         search: false,
-        start: None,
+        start: default,
         sorts: Vec::new(),
     }
     .pick(&choices)?
@@ -843,13 +870,8 @@ fn top_level_sorts(rows: &[TopLevelRow]) -> Vec<Sort> {
 
 /// Asks which AWS sign-in method to configure and returns its concrete type.
 fn pick_aws_kind() -> anyhow::Result<Kind> {
-    let answers: Vec<(&str, &str)> = AWS_METHODS.iter().map(|m| (m.name, m.detail)).collect();
-    let picked = ask_tinted_choice(
-        "Add AWS",
-        "How do you sign in to AWS?",
-        &answers,
-        kind_tint("aws"),
-    )?;
+    let answers: Vec<(&str, &str)> = AWS_METHODS.iter().map(|m| (m.name, m.help)).collect();
+    let picked = ask_choice("Add AWS", "How do you sign in to AWS?", &answers, None)?;
     Ok(Kind::Type(AWS_METHODS[picked].kind))
 }
 
@@ -892,6 +914,17 @@ mod tests {
         interactive: false,
         kind: "aws-sso",
     };
+
+    #[test]
+    fn answers_are_all_explained_within_80_columns() {
+        let aws: Vec<_> = AWS_METHODS.iter().map(|m| (m.name, m.help)).collect();
+        for answers in [&aws, GITHUB_SIGN_INS, CLOUDFLARE_SIGN_INS, BOOTSTRAP_OWNERS] {
+            for (name, help) in answers {
+                assert!(help.ends_with('.'), "{name}: {help}");
+                assert!(ui::width(help) <= 78, "{name}: {}", ui::width(help));
+            }
+        }
+    }
 
     #[test]
     fn kinds_are_types_or_presets() {

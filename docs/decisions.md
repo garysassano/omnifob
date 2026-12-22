@@ -1173,3 +1173,12 @@ The descriptions of the keys stay as doc comments on the config types. A `#:sche
 ## 2026-12-22: `fob shim gh` writes a Git Bash script on Windows
 
 On Windows the shim was only `gh.cmd`, which Git Bash does not find when `gh` is typed, so a coding agent that runs its commands in Git Bash got the real gh and its one active account. `fob shim gh` now also writes the script it writes on Linux and macOS, as npm puts `npm` beside `npm.cmd`. PowerShell and cmd ignore a file without an extension. Both files are checked before either is written, so a file fob did not write refuses the whole shim.
+
+## 2026-12-22: Short questions explain the answer under the cursor
+
+The questions in `fob add` with a few fixed answers (how a GitHub account, Cloudflare or AWS signs in, who owns a bootstrap token) had notes to the right of the names. Those mixed a recommendation, a comparison with another program and what the person would have to do, one answer had none, and the longest made the list too wide to scan.
+
+- Names say the kind of credential and then which one (`OAuth · GitHub CLI`, `Token · Classic`), as `Token · crates.io` does elsewhere.
+- A muted `default` marks what fob uses when nobody is asked. AWS has none, because `fob add aws` refuses to guess.
+- One line under the list explains the answer under the cursor and changes as it moves. The explanations cannot be compared side by side, so the names have to tell the answers apart by themselves.
+- Long lists (`fob add`, `fob login`, `fob use`) keep their second column: it holds the provider or type, which people scan and search by.

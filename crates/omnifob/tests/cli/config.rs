@@ -832,6 +832,37 @@ fn add_aws_picker_matches_direct_commands_with_print_and_scratch_config() {
     );
 }
 
+/// Each answer to "How does this account sign in?" writes what its flags do,
+/// and only the one under the cursor is explained.
+#[cfg(unix)]
+#[test]
+fn add_github_picker_writes_what_the_flags_do() {
+    let fob = Fob::new("add-github-picker");
+    let base = ["add", "github", "me", "--username", "octocat", "--print"];
+    for (down, name, flags) in [
+        (0, "OAuth · GitHub CLI", &[][..]),
+        (
+            1,
+            "OAuth · Git Credential Manager",
+            &["--oauth-app", "git-credential-manager"][..],
+        ),
+        (2, "OAuth · Your own app", &["--oauth-app", "own"][..]),
+        (3, "Token · Classic", &["--sign-in", "token"][..]),
+    ] {
+        let (direct, _) = fob.ok(&[&base[..], flags].concat());
+        let mut t = Terminal::run_piped_stdout(fob.command(&base), 80);
+        t.wait_for("Approve in the browser, as gh does.", 1);
+        assert!(!t.text().contains("and paste it."), "{}", t.text());
+        t.type_in(&format!("{}\r", "\x1b[B".repeat(down)));
+        let (status, stdout) = t.wait_stdout();
+        assert!(status.success(), "{name}: {}", t.text());
+        assert_eq!(stdout, direct, "{name}");
+        // Once in the list and once as the answer.
+        t.wait_for(name, 2);
+        assert!(t.is_restored());
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn add_aws_picker_cancellation_validation_search_sort_and_agent_pty() {
