@@ -9,7 +9,6 @@ use super::{check_https_url, check_name, check_not_blank, check_unique_ids, opt_
 use crate::providers::aws::partition::Partition;
 
 #[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AwsSsoConfig {
     /// The AWS access portal URL, e.g. `https://acme.awsapps.com/start`.
@@ -43,7 +42,6 @@ pub struct AwsSsoConfig {
     /// a console session lasts as long as the role's credentials. Chained
     /// roles cannot take it.
     #[serde(default, with = "opt_duration")]
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub console_duration: Option<SignedDuration>,
     /// The browser in `[browsers]` that this integration's sign-ins and
     /// consoles open in; by default the system's.
@@ -277,7 +275,6 @@ impl ChainedRole {
 /// Identity Center roles, or using the 12-digit account ID for accounts outside
 /// Identity Center).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ChainedRule {
     /// Hub account of the Identity Center role to start from, for
@@ -298,7 +295,6 @@ pub struct ChainedRule {
         deserialize_with = "explicit_role_name",
         skip_serializing_if = "String::is_empty"
     )]
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub role_name: String,
     /// The role's IAM path, starting and ending with `/`; `/` unless set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -334,7 +330,6 @@ pub struct ChainedRule {
         skip_serializing_if = "Option::is_none",
         with = "opt_duration"
     )]
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub duration: Option<SignedDuration>,
 }
 
@@ -441,7 +436,6 @@ fn check_role_path(path: &str) -> Result<(), String> {
 /// so `role_arn` is an IAM role ARN in a partition other than the source
 /// Region's, and `region` is in the partition of `role_arn`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CrossPartitionRole {
     /// Account of the Identity Center role that requests the token.
@@ -474,14 +468,12 @@ pub struct CrossPartitionRole {
         skip_serializing_if = "Option::is_none",
         with = "opt_duration"
     )]
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub duration: Option<SignedDuration>,
 }
 
 /// The algorithm `GetWebIdentityToken` signs the token with
 /// (`SigningAlgorithm`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 pub enum SigningAlgorithm {
     /// ECDSA with P-384 and SHA-384, the one AWS's examples use.
     #[default]
@@ -696,7 +688,6 @@ fn check_source_identity(id: &str) -> Result<(), String> {
 /// set), and assumes `roles` with that session, which STS counts as role
 /// chaining.
 #[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AwsIamConfig {
     /// Middle segment of the session profile's id; defaults to the account ID.
@@ -718,7 +709,6 @@ pub struct AwsIamConfig {
     /// Length of the user's session, 15 minutes to 36 hours; defaults to
     /// eight hours, a working day.
     #[serde(default, with = "opt_duration")]
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub session_duration: Option<SignedDuration>,
     /// Roles assumed with the user's session, keyed by a label that becomes
     /// the middle of the profile id.
@@ -800,7 +790,6 @@ impl AwsIamConfig {
 /// user or a federated role), and omnifob keeps a refresh token that renews
 /// 15 minute credentials for up to 12 hours, with no access key stored.
 #[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AwsLoginConfig {
     /// The Region signed in through; the refresh token works only there. It
@@ -855,7 +844,6 @@ impl AwsLoginConfig {
 /// A role assumed with the credentials of a console sign-in
 /// (`[integrations.<name>.roles.<label>]` of an `aws-login` integration).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct LoginRole {
     pub role_arn: String,
@@ -883,7 +871,6 @@ pub struct LoginRole {
         skip_serializing_if = "Option::is_none",
         with = "opt_duration"
     )]
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub duration: Option<SignedDuration>,
 }
 
@@ -941,7 +928,6 @@ impl LoginRole {
 
 /// A role assumed with an IAM user's session.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct IamRole {
     pub role_arn: String,
@@ -966,7 +952,6 @@ pub struct IamRole {
         skip_serializing_if = "Option::is_none",
         with = "opt_duration"
     )]
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub duration: Option<SignedDuration>,
     /// How long `fob console` sessions last (`SessionDuration`), 15 minutes
     /// to 12 hours and shorter than the role's maximum session duration.
@@ -976,7 +961,6 @@ pub struct IamRole {
         skip_serializing_if = "Option::is_none",
         with = "opt_duration"
     )]
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub console_duration: Option<SignedDuration>,
     /// Assume the role with the access key itself rather than the user's
     /// session, as aws-vault's `--no-session` does: not role chaining, so

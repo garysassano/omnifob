@@ -4,7 +4,7 @@ Everything fob needs is in one TOML file: `~/.config/omnifob/config.toml`, or `$
 
 Most setups need only a few lines per sign-in: the [quick start](../../README.md#quick-start) shows the smallest working entry for each provider. This page is the full reference; every key beyond the first lines of each example is optional.
 
-- [The file](#the-file): names, checks and the JSON Schema
+- [The file](#the-file): names and checks
 - Integrations: [AWS IAM Identity Center](#aws-iam-identity-center-aws-sso), [IAM user](#aws-iam-user-aws-iam), [console sign-in](#aws-console-sign-in-aws-login), [Google Cloud](#google-cloud-gcp), [Azure](#azure-azure), [Cloudflare](#cloudflare), [GitHub](#github-github), [token-only providers](#token-only-providers-token), [any program](#any-program-command)
 - [Default profiles per directory](#default-profiles-per-directory)
 - [Environments and access levels](#environments-and-access-levels)
@@ -25,17 +25,11 @@ Integration names may contain only letters, digits, `.`, `_` and `-`, may not st
 
 Every key is checked when the config loads, and an error names the key: Regions, account IDs, role ARNs and their partitions, session names and lengths, `https://` start URLs, service account emails, Cloudflare template names, IP ranges and lifetimes (more than five minutes, when omnifob would mint the token again), token presets and variable names, and configured roles whose labels would give two profiles one id.
 
-The config has a JSON Schema, [schema/config.schema.json](../../schema/config.schema.json), for completion and checks in editors and [taplo](https://taplo.tamasfe.dev). Name it on the first line of the config, with the release of fob you run, so the keys the editor offers are the ones that fob reads (`main` follows unreleased changes):
-
-```toml
-#:schema https://raw.githubusercontent.com/garysassano/omnifob/vX.Y.Z/schema/config.schema.json
-```
-
-`fob add` writes that line, with its own version, into a config it creates, and `fob config check` suggests it when the line is missing or names another release; change the version when you upgrade fob. Then `taplo check ~/.config/omnifob/config.toml` checks the file, and editors with the Even Better TOML extension (which uses taplo) complete keys and show their descriptions. The schema knows the keys and their types; the checks above that need more than that (partitions, clashing ids) still run when omnifob loads the config.
+`fob config check` runs those checks without contacting any provider, after an edit by hand or by an agent. An unknown key is refused with the keys that are valid there, and `--json` gives the result to scripts.
 
 Commands write most of it for you, keeping the rest of the file as it is:
 
-- `fob add` adds an integration: it asks for the provider and the values it needs (`fob add aws` opens the AWS sign-in method picker directly), or takes a concrete type and options (`fob add aws-sso acme --start-url ... --sso-region ...`; `fob add --help` lists them). A new config starts with the schema line above. `--print` shows the TOML instead of writing it, and `--login` signs in straight away. Chained roles, templates and the other keys below are edited by hand.
+- `fob add` adds an integration: it asks for the provider and the values it needs (`fob add aws` opens the AWS sign-in method picker directly), or takes a concrete type and options (`fob add aws-sso acme --start-url ... --sso-region ...`; `fob add --help` lists them). `--print` shows the TOML instead of writing it, and `--login` signs in straight away. Chained roles, templates and the other keys below are edited by hand.
 - `fob remove` (alias `fob rm`) signs out of an integration and removes its `[integrations.<name>]` table, discovered profiles, usage history and cached credentials; pass `--yes` without a terminal. If remote revocation fails, the config and sign-in are kept so you can retry.
 - `fob import aws --write` adds what `~/.aws/config` describes (see [Migrating](migrating.md#granted-aws-vault-and-the-aws-cli)).
 - `fob discover aws --write` adds roles your sign-ins may assume ([below](#finding-roles-to-chain)).

@@ -8,7 +8,6 @@ use crate::labels::Access;
 /// entry that matches a profile and sets it wins; profiles no entry labels
 /// get what fob can tell or guess from their id.
 #[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Label {
     /// Profile ids this applies to, as patterns in which `*` stands for any

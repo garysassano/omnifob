@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 /// One GitHub account, whose token gh, git and other tools get.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct GitHubConfig {
     /// The GitHub account this integration signs in as: its username, as
@@ -55,7 +54,6 @@ pub struct GitHubConfig {
 
 /// How a `github` integration signs in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum GitHubSignIn {
     /// GitHub's device flow through an OAuth app (`oauth_app`); its tokens
@@ -79,7 +77,6 @@ impl GitHubSignIn {
 
 /// The OAuth app a `sign_in = "oauth"` integration signs in through.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum GitHubOauthApp {
     /// GitHub CLI's public app, which `gh auth login` uses: nothing to
@@ -108,7 +105,6 @@ impl GitHubOauthApp {
 
 /// The personal access token `fob login` asks for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum GitHubTokenKind {
     /// Every repository the account reaches, by scope, including other
