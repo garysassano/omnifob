@@ -977,8 +977,9 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
             write,
             file,
         }) => {
-            app.ensure_synced().await?.report();
-            export_aws_config(&app, &prefix, absolute, write, file)?;
+            let skipped = app.ensure_synced().await?;
+            skipped.report();
+            export_aws_config(&app, &skipped, &prefix, absolute, write, file)?;
         }
         Command::Export(ExportCommand::GcpAdc {
             profile,

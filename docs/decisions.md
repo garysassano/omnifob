@@ -1182,3 +1182,11 @@ The questions in `fob add` with a few fixed answers (how a GitHub account, Cloud
 - A muted `default` marks what fob uses when nobody is asked. AWS has none, because `fob add aws` refuses to guess.
 - One line under the list explains the answer under the cursor and changes as it moves. The explanations cannot be compared side by side, so the names have to tell the answers apart by themselves.
 - Long lists (`fob add`, `fob login`, `fob use`) keep their second column: it holds the provider or type, which people scan and search by.
+
+## 2026-12-22: `fob export aws-config` neither loses nor repeats a profile
+
+The export writes its block anew from the profiles fob knows. An integration that was signed out and had no profiles from an earlier sync was skipped with a warning, so its working profiles went from the file. A generated name that a section outside the block also had was written a second time, and botocore's parser refuses a whole file with a section in it twice.
+
+- `--write` fails when the block has profiles of an integration that could not be looked up. It does not fail for one with nothing in the block, so an integration that was never signed in to holds up no export.
+- A name the user's own section has is left out with a warning, as when two ids give one name. Refusing the export for it would hold up every other profile.
+- The block's markers are checked before anything else, so damage is reported even when there is no profile to write.
