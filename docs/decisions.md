@@ -1158,3 +1158,14 @@ A signed tag can come from anyone. Release checks use Git's SSH verification wit
 - A signing key is set up once and is not a credential fob issues, renews or revokes.
 
 The refusal of tokens that can manage account keys under agents, and the check of release signers, do not depend on these commands and stay.
+
+## 2026-12-22: The config JSON Schema is removed
+
+`schema/config.schema.json` gave completion and descriptions to editors with a TOML extension that reads schemas. It did not earn its place:
+
+- fob never read it. The loader refuses unknown keys and names the valid ones, and checks what a schema cannot, such as partitions and clashing ids.
+- It needs an editor set up for it, which few people who use a sign-in tool will have. `fob add` and the other commands write the common settings, and the guide documents every key.
+- An agent that edits the config is served better by `fob config check`, which needs nothing installed and reports the first mistake with its place in the file.
+- It cost 1,500 generated lines, about 270 lines that adjusted what schemars produced, an annotation on every config type, and a `#:schema` line in each config that named one release and went stale with the next.
+
+The descriptions of the keys stay as doc comments on the config types. A `#:schema` line in an existing config is a comment, and still names the schema of the release it was written for.

@@ -248,7 +248,6 @@ fn expand_tilde(path: &str) -> anyhow::Result<std::path::PathBuf> {
 /// An AWS scope-down policy rule under `[[agent.aws_policies]]`.
 /// The first matching entry wins.
 #[derive(Clone, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AgentAwsPolicy {
     /// Profile id patterns this policy applies to (same syntax as
@@ -283,7 +282,6 @@ impl fmt::Debug for AgentAwsPolicy {
 
 /// Limits on what a coding agent can get, under `[agent]`.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AgentConfig {
     /// Profile ids agents may get credentials for, as patterns in which `*`
@@ -304,7 +302,6 @@ pub struct AgentConfig {
     /// shortened with STS `GetScopedCredentials`. Neither is cached. At
     /// least 15 minutes, the shortest AWS session.
     #[serde(default, with = "opt_duration")]
-    #[cfg_attr(test, schemars(with = "Option<String>"))]
     pub max_ttl: Option<SignedDuration>,
     /// Whether `fob exec` mints a Cloudflare token for each command an
     /// agent runs and deletes it when the command ends, as `--revoke` does.
@@ -429,7 +426,6 @@ impl AgentConfig {
 
 /// The local audit log, under `[audit]`.
 #[derive(Debug, Clone, Default, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AuditConfig {
     /// Append a line to `audit.jsonl` in the state directory for every

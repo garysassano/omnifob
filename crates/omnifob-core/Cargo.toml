@@ -59,6 +59,5 @@ linux-keyutils-keyring-store = "1.0.0"
 zbus-secret-service-keyring-store = { version = "1.0.1", features = ["crypto-rust"] }
 
 [dev-dependencies]
-schemars = "1.2.3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util"] }
 wiremock.workspace = true

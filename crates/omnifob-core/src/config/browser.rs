@@ -17,7 +17,6 @@ pub use system::{DefaultConsole, default_browser, default_console};
 /// sign-ins and consoles in, so that each integration's sessions stay where
 /// they belong.
 #[derive(Debug, Clone, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Browser {
     /// Which browser this is. fob finds the browsers it knows where they are
@@ -61,7 +60,6 @@ pub struct Browser {
 
 /// The browsers fob knows, and `command` for any other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum BrowserType {
     /// Google Chrome (Chromium).
@@ -102,7 +100,6 @@ pub enum BrowserType {
 
 /// The browser engine a browser is built on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum Engine {
     /// Chromium (Blink): profiles, chosen with `--profile-directory`.
@@ -116,7 +113,6 @@ pub enum Engine {
 
 /// How a browser keeps AWS consoles apart, one per fob profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum Isolation {
     /// A browser profile per fob profile (`--profile-directory`), which the
@@ -1053,7 +1049,6 @@ fn chromium_profile_directory(id: &str) -> String {
 /// How the Firefox containers of some profiles look, e.g. red with a
 /// fingerprint for `*/prod/*`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ContainerStyle {
     /// Profile ids this applies to, as patterns in which `*` stands for any
@@ -1068,7 +1063,6 @@ pub struct ContainerStyle {
 
 /// The colours Firefox containers come in, as Granted Containers takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ContainerColor {
     Blue,
@@ -1083,7 +1077,6 @@ pub enum ContainerColor {
 
 /// The icons Firefox containers come with, as Granted Containers takes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum ContainerIcon {
     Fingerprint,
