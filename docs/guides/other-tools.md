@@ -32,6 +32,8 @@ aws s3 ls --profile fob-acme-prod-ReadOnly
 - `--write` keeps them in a marked block of `~/.aws/config` (backing up the previous file) and never touches anything outside it; the file is replaced in one step, keeping its permissions, and a symbolic link to it stays a link.
 - Editors and GUI tools often run without your shell's `PATH`: `--absolute` writes the full path of the `fob` binary you ran instead, with symbolic links resolved, so run the export again after upgrading fob. On Linux and macOS a path with a space is written in double quotes; on Windows a path that needs quotes is refused, so put `fob` on `PATH` there instead.
 - A config named with `--config` is written into each line too.
+- An integration that is signed out and has no profiles left from an earlier sync would lose the ones in the block, so nothing is written until you run `fob login` or `fob remove` for it.
+- A name that a section of your own already has stays yours, and that profile is left out with a warning, since the AWS CLI refuses a file with one section twice. `--prefix` gives the block other names.
 - With no AWS profiles, nothing is written and an old block is removed, and a block whose end marker is gone is refused rather than guessed at.
 
 ## fnox

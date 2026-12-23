@@ -1183,6 +1183,14 @@ A pattern matches a profile id only with the same three segments, but any number
 
 On Windows the shim was only `gh.cmd`, which Git Bash does not find when `gh` is typed, so a coding agent that runs its commands in Git Bash got the real gh and its one active account. `fob shim gh` now also writes the script it writes on Linux and macOS, as npm puts `npm` beside `npm.cmd`. PowerShell and cmd ignore a file without an extension. Both files are checked before either is written, so a file fob did not write refuses the whole shim.
 
+## 2026-12-22: `fob export aws-config` neither loses nor repeats a profile
+
+The export writes its block anew from the profiles fob knows. An integration that was signed out and had no profiles from an earlier sync was skipped with a warning, so its working profiles went from the file. A generated name that a section outside the block also had was written a second time, and botocore's parser refuses a whole file with a section in it twice.
+
+- `--write` fails when the block has profiles of an integration that could not be looked up. It does not fail for one with nothing in the block, so an integration that was never signed in to holds up no export.
+- A name the user's own section has is left out with a warning, as when two ids give one name. Refusing the export for it would hold up every other profile.
+- The block's markers are checked before anything else, so damage is reported even when there is no profile to write.
+
 ## 2026-12-22: Short questions explain the answer under the cursor
 
 The questions in `fob add` with a few fixed answers (how a GitHub account, Cloudflare or AWS signs in, who owns a bootstrap token) had notes to the right of the names. Those mixed a recommendation, a comparison with another program and what the person would have to do, one answer had none, and the longest made the list too wide to scan.

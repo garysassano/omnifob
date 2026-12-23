@@ -899,14 +899,19 @@ pub fn credential_process_program(path: &str, windows: bool) -> anyhow::Result<S
 /// Flattening `/` to `-` can give two ids one name (`a-b/c/d` and
 /// `a/b-c/d`). The first profile keeps the name and the others are left
 /// out, returned as clashes: a suffix would depend on the order of the
-/// profiles, so a later sync could point a name at another account.
+/// profiles, so a later sync could point a name at another account. A name
+/// that a section of `outside`, the file without omnifob's block, has is
+/// left out too: botocore, and so the AWS CLI, refuses a whole file with a
+/// section in it twice.
 pub fn aws_config_block(
     profiles: &[&crate::Profile],
+    outside: &str,
     prefix: &str,
     regions: &BTreeMap<String, String>,
     program: &str,
 ) -> (String, Vec<ExportClash>) {
     let mut out = format!("{AWS_BLOCK_BEGIN}\n");
+    let (taken, _) = sections(outside);
     let mut named: BTreeMap<String, &str> = BTreeMap::new();
     let mut clashes = Vec::new();
     for p in profiles {
@@ -914,10 +919,11 @@ pub fn aws_config_block(
             continue;
         }
         let name = format!("{prefix}{}", p.id.replace('/', "-"));
-        if let Some(first) = named.get(&name) {
+        let first = named.get(&name);
+        if first.is_some() || taken.contains_key(&name) {
             clashes.push(ExportClash {
+                kept: first.map(ToString::to_string),
                 name,
-                kept: first.to_string(),
                 left_out: p.id.clone(),
             });
             continue;
@@ -937,30 +943,22 @@ pub fn aws_config_block(
     (out, clashes)
 }
 
-/// Two profiles whose ids give the same AWS profile name.
+/// A profile whose AWS profile name something else has.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportClash {
     /// The AWS profile name.
     pub name: String,
-    /// The profile that has it.
-    pub kept: String,
+    /// The profile that has it, or `None` for the user's own section.
+    pub kept: Option<String>,
     /// The profile left out of the block.
     pub left_out: String,
 }
 
-/// Replaces omnifob's block in an AWS config file, or appends one. A file
-/// with Windows line endings (`\r\n`) keeps them, the block included. Fails
-/// unless the block's markers are there once each and in order: otherwise
-/// nothing tells what is omnifob's from what the user wrote. Only a line
-/// that is nothing but the marker is one.
-pub fn replace_aws_block(existing: &str, block: &str) -> anyhow::Result<String> {
-    let crlf = existing.contains("\r\n");
-    let block = if crlf {
-        block.replace("\r\n", "\n").replace('\n', "\r\n")
-    } else {
-        block.to_string()
-    };
-    let newline = if crlf { "\r\n" } else { "\n" };
+/// Where omnifob's block is in an AWS config file, its marker lines
+/// included. Fails unless the markers are there once each and in order, or
+/// not at all: otherwise nothing tells what is omnifob's from what the user
+/// wrote. Only a line that is nothing but the marker is one.
+pub fn aws_block(existing: &str) -> anyhow::Result<Option<std::ops::Range<usize>>> {
     // Where the marker's line starts and ends.
     let find = |marker: &str| -> anyhow::Result<Option<(usize, usize)>> {
         let mut at = 0;
@@ -975,15 +973,32 @@ pub fn replace_aws_block(existing: &str, block: &str) -> anyhow::Result<String> 
         Ok(found)
     };
     match (find(AWS_BLOCK_BEGIN)?, find(AWS_BLOCK_END)?) {
-        (Some((start, _)), Some((end, after))) if start < end => Ok(format!(
-            "{}{block}{}",
-            &existing[..start],
-            &existing[after..]
-        )),
+        (Some((start, _)), Some((end, after))) if start < end => Ok(Some(start..after)),
         (Some(_), Some(_)) => bail!("`{AWS_BLOCK_END}` comes before `{AWS_BLOCK_BEGIN}`"),
         (Some(_), None) => bail!("it has `{AWS_BLOCK_BEGIN}` but not `{AWS_BLOCK_END}`"),
         (None, Some(_)) => bail!("it has `{AWS_BLOCK_END}` but not `{AWS_BLOCK_BEGIN}`"),
-        (None, None) => {
+        (None, None) => Ok(None),
+    }
+}
+
+/// Replaces omnifob's block in an AWS config file, or appends one. A file
+/// with Windows line endings (`\r\n`) keeps them, the block included. Fails
+/// where [`aws_block`] does.
+pub fn replace_aws_block(existing: &str, block: &str) -> anyhow::Result<String> {
+    let crlf = existing.contains("\r\n");
+    let block = if crlf {
+        block.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        block.to_string()
+    };
+    let newline = if crlf { "\r\n" } else { "\n" };
+    match aws_block(existing)? {
+        Some(block_at) => Ok(format!(
+            "{}{block}{}",
+            &existing[..block_at.start],
+            &existing[block_at.end..]
+        )),
+        None => {
             let blank = format!("{newline}{newline}");
             let sep = if existing.is_empty() || existing.ends_with(&blank) {
                 ""
@@ -1560,13 +1575,13 @@ credential_process = /usr/bin/creds
             },
         );
         let regions = BTreeMap::from([("acme/prod/Admin".to_string(), "eu-west-1".to_string())]);
-        let (block, _) = aws_config_block(&[&p], "fob-", &regions, "fob");
+        let (block, _) = aws_config_block(&[&p], "", "fob-", &regions, "fob");
         assert!(block.contains("[profile fob-acme-prod-Admin]"));
         assert!(block.contains(
             "credential_process = fob creds acme/prod/Admin --format credential-process"
         ));
         assert!(block.contains("region = eu-west-1"));
-        let (absolute, _) = aws_config_block(&[&p], "fob-", &regions, "\"/opt/my tools/fob\"");
+        let (absolute, _) = aws_config_block(&[&p], "", "fob-", &regions, "\"/opt/my tools/fob\"");
         assert!(absolute.contains(
             "credential_process = \"/opt/my tools/fob\" creds acme/prod/Admin --format credential-process"
         ));
@@ -1578,7 +1593,7 @@ credential_process = /usr/bin/creds
         assert_eq!(once, twice, "rewriting is idempotent");
 
         let mine = format!("{once}[profile mine]\nregion = eu-north-1\n");
-        let (empty, _) = aws_config_block(&[], "fob-", &regions, "fob");
+        let (empty, _) = aws_config_block(&[], "", "fob-", &regions, "fob");
         let shrunk = replace_aws_block(&mine, &empty).unwrap();
         assert!(
             shrunk.contains("[profile mine]"),
@@ -1880,8 +1895,13 @@ credential_process = /usr/bin/creds
             )
         };
         let (first, second, other) = (role("a-b", "c"), role("a", "b-c"), role("x", "y"));
-        let (block, clashes) =
-            aws_config_block(&[&first, &second, &other], "fob-", &BTreeMap::new(), "fob");
+        let (block, clashes) = aws_config_block(
+            &[&first, &second, &other],
+            "",
+            "fob-",
+            &BTreeMap::new(),
+            "fob",
+        );
         assert_eq!(block.matches("[profile fob-a-b-c-d]").count(), 1, "{block}");
         assert!(block.contains("creds a-b/c/d "));
         assert!(!block.contains("creds a/b-c/d "));
@@ -1890,7 +1910,7 @@ credential_process = /usr/bin/creds
             clashes,
             [ExportClash {
                 name: "fob-a-b-c-d".into(),
-                kept: "a-b/c/d".into(),
+                kept: Some("a-b/c/d".into()),
                 left_out: "a/b-c/d".into(),
             }]
         );
