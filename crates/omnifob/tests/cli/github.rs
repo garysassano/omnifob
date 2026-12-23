@@ -710,7 +710,9 @@ fn windows_shim_passes_arguments_input_and_exit_code_from_every_shell() {
             "repos/o/r/commits?per_page=1&page=2",
             ".name|length",
             "number,title",
-            "\npiped",
+            // Windows PowerShell puts a byte order mark before it when the
+            // console uses UTF-8.
+            "piped\n",
         ] {
             assert!(stdout.contains(whole), "{name}: {stdout}\n{stderr}");
         }
