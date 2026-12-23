@@ -1204,6 +1204,13 @@ The questions in `fob add` with a few fixed answers (how a GitHub account, Cloud
 
 A missing file is an empty config, so that fob starts before anything is set up. `--config` was the exception, and `OMNIFOB_CONFIG` was not: a mistyped path passed `fob config check` with no integrations, and `fob sync` dropped every profile synced from it. Both ways of naming a file now fail when it is missing, apart from `fob add` and `fob import aws`, which may create it. Only the default file may be missing.
 
+## 2026-12-22: Pull requests need one macOS runner, and every push to `main` has its own run
+
+GitHub often has no macOS runner free and gives up on the job after a while, so a pull request with no fault waited through several reruns. Each asked for two: one for the tests, one for the Apple release archives.
+
+- Pull requests no longer build the Apple archives. The macOS job still builds and tests omnifob there, and pushes to `main` build every archive, which has to pass before a release is tagged. A change that breaks only the Apple release build now shows after its merge.
+- Runs on `main` no longer share a concurrency group. GitHub keeps one waiting run per group and cancels it when a newer one arrives, so commits merged close together lost their result. `queue: max` would keep them all but run them one at a time, each behind the last one's wait for a macOS runner.
+
 ## 2026-12-23: The gh shim on Windows is a program
 
 This replaces the two scripts of the day before. PowerShell starts a batch file through cmd without quoting arguments that have no spaces, so with `gh.cmd` as the shim, cmd cut `gh api 'repos/o/r/commits?per_page=1&page=2'` at the `&` and `--jq '.name|length'` at the `|`, and ran the rest as a command of its own. `fob shim gh` now writes `gh.exe` only: a copy of fob that, under that name, starts the `fob` on `PATH` with `gh` and its own arguments.
