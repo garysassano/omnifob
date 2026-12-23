@@ -72,6 +72,11 @@ pub fn main() -> ExitCode {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    // Before anything is taken from the environment: the fob it starts needs it.
+    #[cfg(windows)]
+    if let Some(code) = gh::run_as_shim() {
+        return code;
+    }
     // Before anything fob runs could inherit it.
     // SAFETY: no thread exists yet.
     unsafe { passphrase::take() };
