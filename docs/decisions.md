@@ -1170,9 +1170,26 @@ The refusal of tokens that can manage account keys under agents, and the check o
 
 The descriptions of the keys stay as doc comments on the config types. A `#:schema` line in an existing config is a comment, and still names the schema of the release it was written for.
 
+## 2026-12-22: Rules that can match no profile are refused
+
+A pattern matches a profile id only with the same three segments, but any number of them loaded. `exclude_profiles = ["acme/root"]` passed `fob config check` and kept nothing from agents, and an `[[agent.aws_policies]]` entry written that way never narrowed a session. The same went for an account in capitals, since ids have it in lowercase. A relative `policy_file` was read from wherever fob ran, so it could be missing, or another file.
+
+- The config does not load with a pattern no id can match, in `[agent]`, `[[labels]]` and browser containers, nor with such an id in `[directories]`. One check serves them all. A warning would leave the profile open to agents, who are the ones to see it.
+- `fob rename` adds a pattern with the new name beside one that covered the old name through a wildcard (`"acme*/*/root"`) and does not cover the new one, or replaces it when it covered nothing else. Leaving it alone opened excluded profiles to agents, and refusing the rename would ask the person to work out the same edit.
+- `policy_file` must be absolute or under `~/`, as a command integration's program must. A path relative to the config was the alternative, but the core parses configs that have no file. `--scope-policy` is typed for one command and stays relative to the working directory.
+- `fob config check` alone reports a pattern for an integration that is not configured. `fob remove` leaves such rules in place on purpose, so they must not stop every command; it lists them, wildcards included, from the same check.
+
 ## 2026-12-22: `fob shim gh` writes a Git Bash script on Windows
 
 On Windows the shim was only `gh.cmd`, which Git Bash does not find when `gh` is typed, so a coding agent that runs its commands in Git Bash got the real gh and its one active account. `fob shim gh` now also writes the script it writes on Linux and macOS, as npm puts `npm` beside `npm.cmd`. PowerShell and cmd ignore a file without an extension. Both files are checked before either is written, so a file fob did not write refuses the whole shim.
+
+## 2026-12-22: `fob export aws-config` neither loses nor repeats a profile
+
+The export writes its block anew from the profiles fob knows. An integration that was signed out and had no profiles from an earlier sync was skipped with a warning, so its working profiles went from the file. A generated name that a section outside the block also had was written a second time, and botocore's parser refuses a whole file with a section in it twice.
+
+- `--write` fails when the block has profiles of an integration that could not be looked up. It does not fail for one with nothing in the block, so an integration that was never signed in to holds up no export.
+- A name the user's own section has is left out with a warning, as when two ids give one name. Refusing the export for it would hold up every other profile.
+- The block's markers are checked before anything else, so damage is reported even when there is no profile to write.
 
 ## 2026-12-22: Short questions explain the answer under the cursor
 
@@ -1193,3 +1210,13 @@ GitHub often has no macOS runner free and gives up on the job after a while, so 
 
 - Pull requests no longer build the Apple archives. The macOS job still builds and tests omnifob there, and pushes to `main` build every archive, which has to pass before a release is tagged. A change that breaks only the Apple release build now shows after its merge.
 - Runs on `main` no longer share a concurrency group. GitHub keeps one waiting run per group and cancels it when a newer one arrives, so commits merged close together lost their result. `queue: max` would keep them all but run them one at a time, each behind the last one's wait for a macOS runner.
+
+## 2026-12-23: The gh shim on Windows is a program
+
+This replaces the two scripts of the day before. PowerShell starts a batch file through cmd without quoting arguments that have no spaces, so with `gh.cmd` as the shim, cmd cut `gh api 'repos/o/r/commits?per_page=1&page=2'` at the `&` and `--jq '.name|length'` at the `|`, and ran the rest as a command of its own. `fob shim gh` now writes `gh.exe` only: a copy of fob that, under that name, starts the `fob` on `PATH` with `gh` and its own arguments.
+
+- **Not a `gh.ps1` beside `gh.cmd`**, as npm does. PowerShell parses the arguments of a script as its own, so `gh pr list --json number,title` reached gh as two arguments and failed, which was tried. Windows PowerShell refuses scripts under its default policy, and does not fall back to `gh.cmd` then. Programs that start `gh` without a shell mostly look for `gh.exe` alone, and got the real one.
+- **A copy that calls `fob`, not one that does the work.** A copy that read sign-ins itself would stay at the version it was made from after an upgrade. This one only passes on arguments, input and the exit code, so it can be old. The price is about 20 MB on disk and one more process per call.
+- **Not a small program of its own**, which every archive, `cargo install` and package would have to carry, and which would be on `PATH` under a name nobody types.
+- **The mark is at the end of the file**, after the program, where Windows ignores it. fob looks for it in the first and last bytes of a file, so it still never takes the shim for the real gh.
+- **The only `gh` in its directory.** PowerShell prefers `gh.ps1` and Git Bash `gh` to `gh.exe`, so those and the batch files are removed when they are fob's, and refuse the shim when they are not, unless `--force`. All are checked before anything is written.

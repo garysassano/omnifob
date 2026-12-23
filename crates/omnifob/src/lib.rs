@@ -72,6 +72,11 @@ pub fn main() -> ExitCode {
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_DFL);
     }
+    // Before anything is taken from the environment: the fob it starts needs it.
+    #[cfg(windows)]
+    if let Some(code) = gh::run_as_shim() {
+        return code;
+    }
     // Before anything fob runs could inherit it.
     // SAFETY: no thread exists yet.
     unsafe { passphrase::take() };
@@ -984,8 +989,9 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
             write,
             file,
         }) => {
-            app.ensure_synced().await?.report();
-            export_aws_config(&app, &prefix, absolute, write, file)?;
+            let skipped = app.ensure_synced().await?;
+            skipped.report();
+            export_aws_config(&app, &skipped, &prefix, absolute, write, file)?;
         }
         Command::Export(ExportCommand::GcpAdc {
             profile,

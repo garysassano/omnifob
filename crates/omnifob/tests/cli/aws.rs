@@ -6,7 +6,7 @@ use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 use crate::support::{
     Fob, browser_is_here, browser_sign_in, entries, error_line, exec_child, lines, pairs,
-    portal_config, sts, synced_portal,
+    portal_config, sts, synced_portal, texts,
 };
 
 #[tokio::test(flavor = "multi_thread")]
@@ -98,6 +98,90 @@ async fn export_checks_its_prefix_and_the_existing_block() {
             "{stdout}"
         );
     }
+}
+
+/// An export that cannot find an integration's profiles leaves the ones it
+/// wrote earlier alone, since they may well work, and says what to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn export_never_deletes_profiles_it_could_not_look_up() {
+    let (fob, _server) = synced_portal("export-skipped").await;
+    let helper = "\n[integrations.helper]\ntype = \"command\"\nname = \"tool\"\ncommand = [\"false\"]\nformat = \"credential-process\"\n";
+    fob.write_config(&format!("{}{helper}", portal_config("acme")));
+    fob.ok(&["sync", "helper"]);
+    fob.ok(&["export", "aws-config", "--write"]);
+    let files = || {
+        ["config", "config.omnifob-backup"]
+            .map(|file| std::fs::read_to_string(fob.root.join("aws").join(file)).ok())
+    };
+    let before = files();
+    let written = before[0].clone().unwrap();
+    assert!(written.contains("creds acme/dev/Admin") && written.contains("creds helper/"));
+
+    // Signed out, with nothing left of the last sync.
+    fob.ok(&["logout", "acme"]);
+    std::fs::remove_file(fob.root.join("state/omnifob/profiles.json")).unwrap();
+    let output = fob.run(&["export", "aws-config", "--write"]);
+    let stderr = texts(&output).1;
+    assert_eq!(output.status.code(), Some(3), "{stderr}");
+    for expected in ["profiles of 'acme'", "fob login acme", "fob remove acme"] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    assert_eq!(files(), before);
+    // Printing deletes nothing, so it goes on with what there is.
+    let (stdout, _) = fob.ok(&["export", "aws-config"]);
+    assert!(stdout.contains("creds helper/") && !stdout.contains("creds acme/"));
+
+    // One whose profiles are not in the block has none to lose.
+    let other = portal_config("other").replace("https://", "https://other-");
+    fob.write_config(&format!("{other}{helper}"));
+    fob.ok(&["export", "aws-config", "--write"]);
+    let updated = files()[0].clone().unwrap();
+    assert!(updated.contains("creds helper/") && !updated.contains("creds acme/"));
+
+    // A config that is there and has no integrations still empties it.
+    fob.write_config("");
+    let (_, stderr) = fob.ok(&["export", "aws-config", "--write"]);
+    assert!(stderr.contains("removed omnifob's block"), "{stderr}");
+    assert!(!files()[0].clone().unwrap().contains("omnifob"));
+}
+
+/// The AWS CLI refuses the whole file when a section is in it twice, so a
+/// name the user's own section has is theirs.
+#[tokio::test(flavor = "multi_thread")]
+async fn export_leaves_out_names_the_file_already_has() {
+    let (fob, _server) = synced_portal("export-taken").await;
+    std::fs::create_dir_all(fob.root.join("aws")).unwrap();
+    let mine = "[profile  fob-acme-dev-Admin] # mine\nregion = us-east-1\n";
+    std::fs::write(fob.aws_config(), mine).unwrap();
+    // The second run finds the block already there.
+    for expected in ["wrote 1 profile(s)", "is up to date"] {
+        let (_, stderr) = fob.ok(&["export", "aws-config", "--write"]);
+        assert!(stderr.contains("left out acme/dev/Admin"), "{stderr}");
+        assert!(stderr.contains("--prefix"), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+        let written = std::fs::read_to_string(fob.aws_config()).unwrap();
+        assert!(written.starts_with(mine), "{written}");
+        assert_eq!(
+            written.matches("fob-acme-dev-Admin]").count(),
+            1,
+            "{written}"
+        );
+        assert!(written.contains("[profile fob-acme-prod-Admin]"));
+    }
+    fob.ok(&["export", "aws-config", "--write", "--prefix", "x-"]);
+    let written = std::fs::read_to_string(fob.aws_config()).unwrap();
+    assert!(written.contains("[profile x-acme-dev-Admin]"), "{written}");
+}
+
+/// Damaged markers are reported whether or not there is a profile to write.
+#[test]
+fn export_checks_the_block_without_profiles_too() {
+    let fob = Fob::new("export-stray");
+    fob.write_config("");
+    std::fs::create_dir_all(fob.root.join("aws")).unwrap();
+    std::fs::write(fob.aws_config(), "[default]\n# END omnifob\n").unwrap();
+    let stderr = fob.fails(&["export", "aws-config", "--write"]);
+    assert!(stderr.contains("is damaged"), "{stderr}");
 }
 
 #[test]
@@ -463,7 +547,7 @@ async fn discovery_asks_for_a_sign_in_rather_than_finding_nothing() {
 
     // Under an agent kept from every role, the refusal says so.
     fob.write_config(&format!(
-        "{}[agent]\nprofiles = [\"other/*\"]\n",
+        "{}[agent]\nprofiles = [\"other/*/*\"]\n",
         portal_config("acme")
     ));
     fob.sign_in("acme");

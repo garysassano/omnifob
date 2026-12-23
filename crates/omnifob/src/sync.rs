@@ -1300,6 +1300,35 @@ struct SkippedEntry {
 pub(crate) struct Skipped(Vec<SkippedEntry>);
 
 impl Skipped {
+    /// Fails when `block`, omnifob's part of the AWS config at `path`, has
+    /// profiles of a skipped integration: they may well work, and writing
+    /// the block again would delete them.
+    pub(crate) fn keep_exported(&self, block: &str, path: &std::path::Path) -> anyhow::Result<()> {
+        let Some(entry) = self
+            .0
+            .iter()
+            .find(|entry| block.contains(&format!(" creds {}/", entry.integration)))
+        else {
+            return Ok(());
+        };
+        let name = entry.integration.as_str();
+        let fix = entry.run.as_ref().map_or_else(
+            || "try again".to_string(),
+            |run| format!("run `{run}` first"),
+        );
+        let message = format!(
+            "nothing was written: {} has profiles of '{name}', which could not be looked up and would be lost; {fix}, or `fob remove {name}` if you no longer use it",
+            path.display()
+        );
+        let Some(run) = &entry.run else {
+            bail!(message);
+        };
+        Err(Coded::new(Code::LoginRequired, message)
+            .with("integration", name)
+            .with("run", run.as_str())
+            .into())
+    }
+
     /// Emits each skipped integration as a warning.
     pub(crate) fn report(&self) {
         for entry in &self.0 {

@@ -164,12 +164,61 @@ async fn config_check_validates_offline_and_sync_dry_run_previews_changes() {
     let err = error_line(&output);
     assert_eq!(err["code"], "config_invalid", "{err}");
     assert!(
-        err["message"]
-            .as_str()
-            .unwrap()
-            .contains("names integration 'missing'"),
+        err["message"].as_str().unwrap().contains(
+            "[directories] '~/work': no configured integration matches 'missing/prod/Admin'"
+        ),
         "{err}"
     );
+    // A rule for an integration that is not there protects nothing.
+    for (rule, place) in [
+        ("[agent]\nprofiles = [\"acm/*/*\"]\n", "[agent] profiles: "),
+        (
+            "[agent]\nexclude_profiles = [\"acme/prod/*\", \"acm*e2/*/*\"]\n",
+            "[agent] exclude_profiles: ",
+        ),
+        (
+            "[[agent.aws_policies]]\nprofiles = [\"acm/*/*\"]\npolicy = '{}'\n",
+            "[agent] aws_policies[0].profiles: ",
+        ),
+        (
+            "[[labels]]\nprofiles = [\"acm/*/*\"]\nenv = \"prod\"\n",
+            "labels[0].profiles: ",
+        ),
+        (
+            "[browsers.b]\ntype = \"firefox\"\n[[browsers.b.containers]]\nprofiles = [\"acm/*/*\"]\ncolor = \"red\"\n",
+            "browsers.b.containers[0].profiles: ",
+        ),
+    ] {
+        fob.write_config(&format!("{rewritten}\n{rule}"));
+        let err = error_line(&fob.run_as_agent(&["config", "check"]));
+        let message = err["message"].as_str().unwrap();
+        assert!(
+            message.contains(&format!("{place}no configured integration matches 'acm")),
+            "{rule}: {message}"
+        );
+        // Only the check minds: the rule may be for an integration to come.
+        fob.ok(&["status"]);
+    }
+    fob.write_config(&format!(
+        "{rewritten}\n[agent]\nprofiles = [\"*/*/*\"]\nexclude_profiles = [\"ac*/prod/*\"]\n"
+    ));
+    fob.ok(&["config", "check"]);
+    // `~/` in a policy file is never the working directory.
+    std::fs::write(fob.root.join("p.json"), "{}").unwrap();
+    fob.write_config(&format!(
+        "{rewritten}\n[[agent.aws_policies]]\nprofiles = [\"*/*/*\"]\npolicy_file = \"~/p.json\"\n"
+    ));
+    let output = fob
+        .command(&["config", "check"])
+        .current_dir(&fob.root)
+        .env("HOME", ".")
+        .env("USERPROFILE", ".")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let (_, stderr) = texts(&output);
+    assert!(stderr.contains("home directory unknown"), "{stderr}");
+    fob.write_config(&bad_ref);
     let output = fob.run(&["config", "check", "--json"]);
     assert!(!output.status.success());
     let body: Value = serde_json::from_str(&texts(&output).0).unwrap();

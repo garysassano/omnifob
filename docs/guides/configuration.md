@@ -25,7 +25,7 @@ Integration names may contain only letters, digits, `.`, `_` and `-`, may not st
 
 Every key is checked when the config loads, and an error names the key: Regions, account IDs, role ARNs and their partitions, session names and lengths, `https://` start URLs, service account emails, Cloudflare template names, IP ranges and lifetimes (more than five minutes, when omnifob would mint the token again), token presets and variable names, and configured roles whose labels would give two profiles one id.
 
-`fob config check` runs those checks without contacting any provider, after an edit by hand or by an agent. An unknown key is refused with the keys that are valid there, and `--json` gives the result to scripts.
+`fob config check` runs those checks without contacting any provider, after an edit by hand or by an agent. An unknown key is refused with the keys that are valid there, and `--json` gives the result to scripts. It also reports a profile id or pattern for an integration that is not configured, wherever one is written: `[agent]`, `[directories]`, `[[labels]]` or a browser's containers.
 
 Commands write most of it for you, keeping the rest of the file as it is:
 
@@ -348,7 +348,7 @@ The next pushed commit shows as Verified. `gh ssh-key add --type signing` can up
 
 ### gh
 
-`fob gh <args>` runs gh with the token of the account for the repository the command acts on, and `fob shim gh` writes a `gh` into `~/.local/bin` (or `--dir`) that runs `fob gh`, so plain `gh` does it, for coding agents and scripts too. Put that directory before gh's own on `PATH`; an existing `gh` there that fob did not write is kept unless `--force`. fob runs the first `gh` on `PATH` that is not its shim. On Windows it writes `gh.cmd` too, for PowerShell and cmd, while Git Bash runs `gh`; Windows searches the system `PATH` before the user one, so when gh is installed for all users the directory belongs in the system `PATH`, before `C:\Program Files\GitHub CLI`.
+`fob gh <args>` runs gh with the token of the account for the repository the command acts on, and `fob shim gh` writes a `gh` into `~/.local/bin` (or `--dir`) that runs `fob gh`, so plain `gh` does it, for coding agents and scripts too. Put that directory before gh's own on `PATH`; an existing `gh` there that fob did not write is kept unless `--force`. fob runs the first `gh` on `PATH` that is not its shim. On Windows the shim is a program, `gh.exe`, a copy of fob that starts the `fob.exe` on `PATH`, so it works alike in PowerShell, cmd, Git Bash and programs that use no shell, and needs no renewal when fob is upgraded. Files a shell could run instead of it (`gh`, `gh.cmd`, `gh.bat` and `gh.ps1` in the same directory) are removed when fob wrote them, and otherwise kept unless `--force`, as above. Windows searches the system `PATH` before the user one, so when gh is installed for all users the directory belongs in the system `PATH`, before `C:\Program Files\GitHub CLI`.
 
 The account comes from, in order:
 

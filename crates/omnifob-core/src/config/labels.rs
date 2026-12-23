@@ -2,6 +2,7 @@
 
 use serde::Deserialize;
 
+use super::check_pattern;
 use crate::labels::Access;
 
 /// Labels for the profiles matching `profiles`. For each label, the first
@@ -27,14 +28,8 @@ impl Label {
         if self.profiles.is_empty() {
             return Err("profiles must name at least one profile pattern".to_string());
         }
-        if let Some(pattern) = self
-            .profiles
-            .iter()
-            .find(|p| p.is_empty() || p.split('/').any(str::is_empty))
-        {
-            return Err(format!(
-                "profiles: '{pattern}' has an empty segment; write a profile id such as \"*/prod/*\""
-            ));
+        for pattern in &self.profiles {
+            check_pattern(pattern).map_err(|e| format!("profiles: {e}"))?;
         }
         match (&self.env, self.access) {
             (Some(env), _) if env.trim().is_empty() => Err("env must not be empty".to_string()),

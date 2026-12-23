@@ -7,6 +7,7 @@ use omnifob_core::{Config, Integration, Profile, paths};
 
 use crate::App;
 use crate::files::{FileEdit, aws_config_file, write_atomically};
+use crate::sync::Skipped;
 
 /// `fob export gcp-adc`: an `external_account` ADC file whose subject
 /// token comes from `fob creds <profile> --format gcp-executable`. It holds
@@ -103,14 +104,33 @@ fn check_prefix(prefix: &str) -> anyhow::Result<()> {
 
 pub(crate) fn export_aws_config(
     app: &App,
+    skipped: &Skipped,
     prefix: &str,
     absolute: bool,
     write: bool,
     file: Option<std::path::PathBuf>,
 ) -> anyhow::Result<()> {
-    use omnifob_core::import::{AWS_BLOCK_BEGIN, aws_config_block, replace_aws_block};
+    use omnifob_core::import::{aws_block, aws_config_block, replace_aws_block};
     check_prefix(prefix)?;
     let program = fob_program(absolute)?;
+    let edit = if write {
+        Some(FileEdit::open(aws_config_file(file)?)?)
+    } else {
+        None
+    };
+    // The file's text around omnifob's block, and the block.
+    let (mut outside, mut old_block) = (String::new(), None);
+    if let Some(edit) = &edit {
+        outside = edit.text().to_string();
+        let at = aws_block(&outside).with_context(|| {
+            format!(
+                "omnifob's block in {} is damaged; repair or delete it by hand, then run this again",
+                edit.path().display()
+            )
+        })?;
+        old_block = at.map(|at| outside.drain(at).collect::<String>());
+        skipped.keep_exported(old_block.as_deref().unwrap_or_default(), edit.path())?;
+    }
     let profiles: Vec<&Profile> = app.cache.all().filter(|p| p.target.is_aws()).collect();
     let regions: std::collections::BTreeMap<String, String> = profiles
         .iter()
@@ -159,37 +179,37 @@ pub(crate) fn export_aws_config(
             Some((p.id.clone(), region))
         })
         .collect();
-    let (block, clashes) = aws_config_block(&profiles, prefix, &regions, &program);
+    let (block, clashes) = aws_config_block(&profiles, &outside, prefix, &regions, &program);
     for clash in &clashes {
+        let why = match &clash.kept {
+            Some(kept) => format!(
+                "is {kept}'s already; rename one of the integrations or accounts to tell them apart"
+            ),
+            None => "is a section of your own; rename or delete that one, or pass --prefix".into(),
+        };
         eprintln!(
-            "fob: left out {}: its AWS profile name {} is {}'s already; rename one of the integrations or accounts to tell them apart",
-            clash.left_out, clash.name, clash.kept
+            "fob: left out {}: its AWS profile name {} {why}",
+            clash.left_out, clash.name
         );
     }
     let written = profiles.len() - clashes.len();
-    if !write {
+    let Some(edit) = edit else {
         if written == 0 {
             eprintln!("fob: no AWS profiles to export; run `fob sync`");
         } else {
             print!("{block}");
         }
         return Ok(());
-    }
-    let edit = FileEdit::open(aws_config_file(file)?)?;
+    };
     let path = edit.path().to_path_buf();
     let existing = edit.text().to_string();
     // No profiles: an empty block is not added, and an old one goes.
-    if written == 0 && !existing.contains(AWS_BLOCK_BEGIN) {
+    if written == 0 && old_block.is_none() {
         eprintln!("fob: no AWS profiles to export; run `fob sync`");
         return Ok(());
     }
     let block = if written == 0 { String::new() } else { block };
-    let updated = replace_aws_block(&existing, &block).with_context(|| {
-        format!(
-            "omnifob's block in {} is damaged; repair or delete it by hand, then run this again",
-            path.display()
-        )
-    })?;
+    let updated = replace_aws_block(&existing, &block)?;
     if updated == existing {
         eprintln!("fob: {} is up to date", path.display());
         return Ok(());
@@ -212,6 +232,13 @@ pub(crate) fn export_aws_config(
         eprintln!("fob: backed up the previous file to {}", backup.display());
     }
     edit.save(&updated)?;
+    if written == 0 {
+        eprintln!(
+            "fob: removed omnifob's block from {}: there are no AWS profiles to export",
+            path.display()
+        );
+        return Ok(());
+    }
     eprintln!(
         "fob: wrote {written} profile(s) to omnifob's block in {}; use them with --profile {prefix}<integration>-<account>-<role>",
         path.display()

@@ -143,6 +143,8 @@ impl Target {
 
 impl Profile {
     pub fn new(integration: &str, account_name: &str, leaf: &str, target: Target) -> Self {
+        // Patterns in the config are refused unless they have three segments.
+        debug_assert!(!leaf.contains('/'), "{leaf} would add a segment");
         Self {
             id: format!("{integration}/{}/{leaf}", slug(account_name)),
             integration: integration.to_string(),
