@@ -1170,6 +1170,15 @@ The refusal of tokens that can manage account keys under agents, and the check o
 
 The descriptions of the keys stay as doc comments on the config types. A `#:schema` line in an existing config is a comment, and still names the schema of the release it was written for.
 
+## 2026-12-22: Rules that can match no profile are refused
+
+A pattern matches a profile id only with the same three segments, but any number of them loaded. `exclude_profiles = ["acme/root"]` passed `fob config check` and kept nothing from agents, and an `[[agent.aws_policies]]` entry written that way never narrowed a session. The same went for an account in capitals, since ids have it in lowercase. A relative `policy_file` was read from wherever fob ran, so it could be missing, or another file.
+
+- The config does not load with a pattern no id can match, in `[agent]`, `[[labels]]` and browser containers, nor with such an id in `[directories]`. One check serves them all. A warning would leave the profile open to agents, who are the ones to see it.
+- `fob rename` adds a pattern with the new name beside one that covered the old name through a wildcard (`"acme*/*/root"`) and does not cover the new one, or replaces it when it covered nothing else. Leaving it alone opened excluded profiles to agents, and refusing the rename would ask the person to work out the same edit.
+- `policy_file` must be absolute or under `~/`, as a command integration's program must. A path relative to the config was the alternative, but the core parses configs that have no file. `--scope-policy` is typed for one command and stays relative to the working directory.
+- `fob config check` alone reports a pattern for an integration that is not configured. `fob remove` leaves such rules in place on purpose, so they must not stop every command; it lists them, wildcards included, from the same check.
+
 ## 2026-12-22: `fob shim gh` writes a Git Bash script on Windows
 
 On Windows the shim was only `gh.cmd`, which Git Bash does not find when `gh` is typed, so a coding agent that runs its commands in Git Bash got the real gh and its one active account. `fob shim gh` now also writes the script it writes on Linux and macOS, as npm puts `npm` beside `npm.cmd`. PowerShell and cmd ignore a file without an extension. Both files are checked before either is written, so a file fob did not write refuses the whole shim.

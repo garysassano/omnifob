@@ -463,7 +463,7 @@ async fn discovery_asks_for_a_sign_in_rather_than_finding_nothing() {
 
     // Under an agent kept from every role, the refusal says so.
     fob.write_config(&format!(
-        "{}[agent]\nprofiles = [\"other/*\"]\n",
+        "{}[agent]\nprofiles = [\"other/*/*\"]\n",
         portal_config("acme")
     ));
     fob.sign_in("acme");

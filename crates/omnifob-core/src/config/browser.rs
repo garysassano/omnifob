@@ -790,14 +790,9 @@ impl Browser {
                     "containers[{i}].profiles must name at least one profile pattern"
                 ));
             }
-            if let Some(pattern) = style
-                .profiles
-                .iter()
-                .find(|p| p.is_empty() || p.split('/').any(str::is_empty))
-            {
-                return Err(format!(
-                    "containers[{i}].profiles: '{pattern}' has an empty segment; write a profile id such as \"*/prod/*\""
-                ));
+            for pattern in &style.profiles {
+                super::check_pattern(pattern)
+                    .map_err(|e| format!("containers[{i}].profiles: {e}"))?;
             }
             if style.color.is_none() && style.icon.is_none() {
                 return Err(format!("containers[{i}] must set a color or an icon"));
@@ -1557,11 +1552,11 @@ mod tests {
 
         for (extra, message) in [
             (
-                "type = \"chrome\"\n[[browsers.b.containers]]\nprofiles = [\"*\"]\ncolor = \"red\"",
+                "type = \"chrome\"\n[[browsers.b.containers]]\nprofiles = [\"*/*/*\"]\ncolor = \"red\"",
                 "they need isolate = \"container\"",
             ),
             (
-                "type = \"firefox\"\nisolate = \"none\"\n[[browsers.b.containers]]\nprofiles = [\"*\"]\ncolor = \"red\"",
+                "type = \"firefox\"\nisolate = \"none\"\n[[browsers.b.containers]]\nprofiles = [\"*/*/*\"]\ncolor = \"red\"",
                 "they need isolate = \"container\"",
             ),
             (
@@ -1573,11 +1568,11 @@ mod tests {
                 "has an empty segment",
             ),
             (
-                "type = \"firefox\"\n[[browsers.b.containers]]\nprofiles = [\"*\"]",
+                "type = \"firefox\"\n[[browsers.b.containers]]\nprofiles = [\"*/*/*\"]",
                 "must set a color or an icon",
             ),
             (
-                "type = \"firefox\"\n[[browsers.b.containers]]\nprofiles = [\"*\"]\nicon = \"fence\"",
+                "type = \"firefox\"\n[[browsers.b.containers]]\nprofiles = [\"*/*/*\"]\nicon = \"fence\"",
                 "`icon`: unknown variant, expected",
             ),
         ] {

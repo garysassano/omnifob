@@ -374,24 +374,78 @@ impl Config {
         Ok(config)
     }
 
+    /// Every profile id and pattern outside `[integrations]`, with where it
+    /// is.
+    fn profile_patterns(&self) -> Vec<(String, &str)> {
+        let directories = self
+            .directories
+            .iter()
+            .map(|(dir, id)| (format!("[directories] '{dir}'"), std::slice::from_ref(id)));
+        let agent = [
+            ("profiles", self.agent.profiles.as_deref()),
+            ("exclude_profiles", Some(&self.agent.exclude_profiles[..])),
+        ]
+        .into_iter()
+        .filter_map(|(key, patterns)| Some((format!("[agent] {key}"), patterns?)));
+        let policies = self.agent.aws_policies.iter().enumerate().map(|(i, rule)| {
+            let place = format!("[agent] aws_policies[{i}].profiles");
+            (place, &rule.profiles[..])
+        });
+        let labels = self
+            .labels
+            .iter()
+            .enumerate()
+            .map(|(i, label)| (format!("labels[{i}].profiles"), &label.profiles[..]));
+        let containers = self.browsers.iter().flat_map(|(name, browser)| {
+            browser
+                .containers
+                .iter()
+                .enumerate()
+                .map(move |(i, style)| {
+                    let place = format!("browsers.{name}.containers[{i}].profiles");
+                    (place, &style.profiles[..])
+                })
+        });
+        directories
+            .chain(agent)
+            .chain(policies)
+            .chain(labels)
+            .chain(containers)
+            .flat_map(|(place, patterns)| patterns.iter().map(move |p| (place.clone(), p.as_str())))
+            .collect()
+    }
+
+    /// The profile ids and patterns outside `[integrations]` that are for no
+    /// configured integration, with where each is (`[agent] profiles`,
+    /// `labels[0].profiles`). They match nothing.
+    pub fn unmatched_patterns(&self) -> Vec<(String, &str)> {
+        let mut patterns = self.profile_patterns();
+        patterns.retain(|(_, pattern)| {
+            let integration = pattern.split('/').next().unwrap_or_default();
+            // `*` alone is for every integration, however many there are.
+            integration != "*"
+                && !self
+                    .integrations
+                    .keys()
+                    .any(|name| matches_segment(integration.as_bytes(), name.as_bytes()))
+        });
+        patterns
+    }
+
     /// Additional offline checks beyond parsing: cross-section references
-    /// (`[directories]` naming an unconfigured integration) and external files
-    /// referenced by `[agent]` (`aws_policies[*].policy_file`).
+    /// (a profile id or pattern for an unconfigured integration) and external
+    /// files referenced by `[agent]` (`aws_policies[*].policy_file`).
     pub fn validate_offline(&self) -> anyhow::Result<()> {
-        for (dir, profile) in &self.directories {
-            if let Some((integration, _)) = profile.split_once('/')
-                && !self.integrations.contains_key(integration)
-            {
-                let known: Vec<&str> = self.integrations.keys().map(String::as_str).collect();
-                bail!(
-                    "[directories] '{dir}' names integration '{integration}', which [integrations] does not define (defined: {})",
-                    if known.is_empty() {
-                        "none".to_string()
-                    } else {
-                        known.join(", ")
-                    }
-                );
-            }
+        if let Some((place, pattern)) = self.unmatched_patterns().first() {
+            let known: Vec<&str> = self.integrations.keys().map(String::as_str).collect();
+            bail!(
+                "{place}: no configured integration matches '{pattern}' (configured: {})",
+                if known.is_empty() {
+                    "none".to_string()
+                } else {
+                    known.join(", ")
+                }
+            );
         }
         for (i, rule) in self.agent.aws_policies.iter().enumerate() {
             if let Some(path) = &rule.policy_file {
@@ -483,12 +537,12 @@ fn check_directory(dir: &str, profile: &str) -> Result<(), String> {
             "'{dir}' must be an absolute directory or start with ~/"
         ));
     }
-    if profile.is_empty() || profile.split('/').any(str::is_empty) {
+    if profile.contains('*') {
         return Err(format!(
-            "'{dir}' must name a profile id, such as \"acme/prod/ReadOnly\""
+            "'{dir}': '{profile}' must be the id of one profile, without `*`"
         ));
     }
-    Ok(())
+    check_pattern(profile).map_err(|e| format!("'{dir}': {e}"))
 }
 
 /// Fails unless `name` is non-empty, made of ASCII letters, digits, `.`, `_`
@@ -736,8 +790,8 @@ mod tests {
 
         for (entry, message) in [
             ("\"git/acme\" = \"a/b/c\"", "must be an absolute directory"),
-            ("\"~/x\" = \"\"", "must name a profile id"),
-            ("\"~/x\" = \"a//c\"", "must name a profile id"),
+            ("\"~/x\" = \"\"", "has an empty segment"),
+            ("\"~/x\" = \"a//c\"", "has an empty segment"),
         ] {
             let error = parse_error(&format!("[directories]\n{entry}\n"));
             assert!(error.contains(message), "{entry}: {error}");
