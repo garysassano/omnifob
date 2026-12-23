@@ -1193,3 +1193,13 @@ GitHub often has no macOS runner free and gives up on the job after a while, so 
 
 - Pull requests no longer build the Apple archives. The macOS job still builds and tests omnifob there, and pushes to `main` build every archive, which has to pass before a release is tagged. A change that breaks only the Apple release build now shows after its merge.
 - Runs on `main` no longer share a concurrency group. GitHub keeps one waiting run per group and cancels it when a newer one arrives, so commits merged close together lost their result. `queue: max` would keep them all but run them one at a time, each behind the last one's wait for a macOS runner.
+
+## 2026-12-23: The gh shim on Windows is a program
+
+This replaces the two scripts of the day before. PowerShell starts a batch file through cmd without quoting arguments that have no spaces, so with `gh.cmd` as the shim, cmd cut `gh api 'repos/o/r/commits?per_page=1&page=2'` at the `&` and `--jq '.name|length'` at the `|`, and ran the rest as a command of its own. `fob shim gh` now writes `gh.exe` only: a copy of fob that, under that name, starts the `fob` on `PATH` with `gh` and its own arguments.
+
+- **Not a `gh.ps1` beside `gh.cmd`**, as npm does. PowerShell parses the arguments of a script as its own, so `gh pr list --json number,title` reached gh as two arguments and failed, which was tried. Windows PowerShell refuses scripts under its default policy, and does not fall back to `gh.cmd` then. Programs that start `gh` without a shell mostly look for `gh.exe` alone, and got the real one.
+- **A copy that calls `fob`, not one that does the work.** A copy that read sign-ins itself would stay at the version it was made from after an upgrade. This one only passes on arguments, input and the exit code, so it can be old. The price is about 20 MB on disk and one more process per call.
+- **Not a small program of its own**, which every archive, `cargo install` and package would have to carry, and which would be on `PATH` under a name nobody types.
+- **The mark is at the end of the file**, after the program, where Windows ignores it. fob looks for it in the first and last bytes of a file, so it still never takes the shim for the real gh.
+- **The only `gh` in its directory.** PowerShell prefers `gh.ps1` and Git Bash `gh` to `gh.exe`, so those and the batch files are removed when they are fob's, and refuse the shim when they are not, unless `--force`. All are checked before anything is written.

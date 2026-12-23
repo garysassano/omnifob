@@ -29,8 +29,10 @@ mod target;
 use target::{TargetHost, resolve_target};
 
 use crate::App;
+use crate::files::write_atomically;
 
-/// The line that marks a file as a fob shim, so the real gh is never one.
+/// What marks a file as a fob shim, so the real gh is never one: in the first
+/// lines of a script, at the end of a program.
 const SHIM_MARK: &str = "fob shim:";
 
 /// Tracks `fob gh` nesting depth so a misconfigured wrapper cannot loop
@@ -475,15 +477,21 @@ fn real_gh() -> anyhow::Result<PathBuf> {
     bail!("gh is not installed, or only fob's shim is on PATH; install gh (`mise use -g gh`)")
 }
 
-/// Whether `file` is a shim `fob shim` wrote.
+/// Whether `file` is a shim `fob shim` wrote: its first or last bytes carry
+/// the mark.
 fn is_shim(file: &Path) -> bool {
-    use std::io::Read;
-    let mut head = [0u8; 256];
+    use std::io::{Read, Seek, SeekFrom};
+    const NEAR: u64 = 256;
     let Ok(mut f) = std::fs::File::open(file) else {
         return false;
     };
-    let n = f.read(&mut head).unwrap_or(0);
-    String::from_utf8_lossy(&head[..n]).contains(SHIM_MARK)
+    let len = f.metadata().map_or(0, |m| m.len());
+    [0, len.saturating_sub(NEAR)].into_iter().any(|start| {
+        let mut part = Vec::new();
+        f.seek(SeekFrom::Start(start)).is_ok()
+            && f.by_ref().take(NEAR).read_to_end(&mut part).is_ok()
+            && String::from_utf8_lossy(&part).contains(SHIM_MARK)
+    })
 }
 
 /// Candidate `config.yml` directories for `gh` on this platform.
@@ -635,9 +643,54 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// `fob shim gh`: writes a `gh` into `dir` that runs `fob gh`. Windows gets
-/// `gh.cmd` for cmd, PowerShell and programs, and beside it the `gh` script
-/// for Git Bash, which does not look for `.cmd` files.
+/// The files in the shim's directory that a shell may run when `gh` is typed,
+/// the shim first. PowerShell prefers `gh.ps1` to `gh.exe`, and Git Bash `gh`.
+const SHIM_NAMES: &[&str] = if cfg!(windows) {
+    &["gh.exe", "gh", "gh.cmd", "gh.bat", "gh.ps1"]
+} else {
+    &["gh"]
+};
+
+/// What the shim is made of. On Unix it is a script. On Windows it is this
+/// program with the mark at its end, which [`run_as_shim`] turns into `fob gh`:
+/// every shell and program starts a `gh.exe` with the arguments it was given,
+/// while cmd reads the `&` and `|` in those of a batch file, PowerShell splits
+/// the `a,b` in those of a script or refuses scripts, and a program that uses
+/// no shell finds neither.
+fn shim_contents() -> anyhow::Result<Vec<u8>> {
+    let about = format!(
+        "{SHIM_MARK} gh runs as the GitHub account of the repository it acts on (fob help gh)"
+    );
+    if !cfg!(windows) {
+        return Ok(format!("#!/bin/sh\n# {about}\nexec fob gh \"$@\"\n").into_bytes());
+    }
+    let fob = std::env::current_exe().context("finding fob's own program")?;
+    let mut program = std::fs::read(&fob).with_context(|| format!("reading {}", fob.display()))?;
+    program.extend_from_slice(format!("\n{about}\n").as_bytes());
+    Ok(program)
+}
+
+/// Runs `fob gh` with this program's arguments when it is the shim, a copy of
+/// fob named `gh.exe`. The copy does nothing else, and starts the `fob` on
+/// `PATH`, so it stays right when fob is upgraded.
+#[cfg(windows)]
+pub(crate) fn run_as_shim() -> Option<ExitCode> {
+    let program = std::env::current_exe().ok()?;
+    if !program.file_stem()?.eq_ignore_ascii_case("gh") {
+        return None;
+    }
+    let mut cmd = Command::new("fob");
+    cmd.arg("gh").args(std::env::args_os().skip(1));
+    Some(
+        crate::exec::run_replacing(cmd, "fob from PATH", |_| {}).unwrap_or_else(|e| {
+            eprintln!("fob: {e:#}");
+            ExitCode::FAILURE
+        }),
+    )
+}
+
+/// `fob shim gh`: writes a `gh` into `dir` that runs `fob gh`, and removes
+/// the files there that a shell could run instead of it.
 pub(crate) fn shim(tool: &str, dir: Option<&Path>, force: bool) -> anyhow::Result<()> {
     if tool != "gh" {
         bail!("fob writes a shim for gh only");
@@ -649,21 +702,9 @@ pub(crate) fn shim(tool: &str, dir: Option<&Path>, force: bool) -> anyhow::Resul
             .join(".local")
             .join("bin"),
     };
-    let about = format!(
-        "{SHIM_MARK} gh runs as the GitHub account of the repository it acts on (fob help gh)"
-    );
-    let mut files = vec![(
-        dir.join("gh"),
-        format!("#!/bin/sh\n# {about}\nexec fob gh \"$@\"\n"),
-    )];
-    if cfg!(windows) {
-        files.push((
-            dir.join("gh.cmd"),
-            format!("@rem {about}\r\n@fob gh %*\r\n"),
-        ));
-    }
-    // Check every file before writing one, so a refusal changes nothing.
-    for (file, _) in &files {
+    let files: Vec<PathBuf> = SHIM_NAMES.iter().map(|name| dir.join(name)).collect();
+    // Check every file before touching one, so a refusal changes nothing.
+    for file in &files {
         if file.exists() && !is_shim(file) && !force {
             bail!(
                 "{} exists and is not fob's shim; move it away, or pass --force to replace it",
@@ -671,15 +712,17 @@ pub(crate) fn shim(tool: &str, dir: Option<&Path>, force: bool) -> anyhow::Resul
             );
         }
     }
-    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-    for (file, text) in &files {
-        std::fs::write(file, text).with_context(|| format!("writing {}", file.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))?;
-        }
-        eprintln!("fob: wrote {}", file.display());
+    let (shim, others) = files.split_first().context("the shim has no name")?;
+    write_atomically(shim, shim_contents()?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755))?;
+    }
+    eprintln!("fob: wrote {}", shim.display());
+    for file in others.iter().filter(|file| file.exists()) {
+        std::fs::remove_file(file).with_context(|| format!("removing {}", file.display()))?;
+        eprintln!("fob: removed {}, which gh.exe replaces", file.display());
     }
     let path = std::env::var_os("PATH").unwrap_or_default();
     let first = std::env::split_paths(&path)
