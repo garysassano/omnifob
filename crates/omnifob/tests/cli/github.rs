@@ -1,19 +1,17 @@
 //! GitHub accounts: sign-in, `git` credentials and the `gh` shim.
 
-#[cfg(unix)]
 use std::path::Path;
-#[cfg(unix)]
 use std::process::Command;
 
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-#[cfg(unix)]
-use crate::support::FOB;
+#[cfg(windows)]
+use crate::support::entries;
 #[cfg(unix)]
 use crate::support::newly_audited;
-use crate::support::{Fob, texts};
+use crate::support::{FOB, Fob, texts};
 
 /// `fob status` names the account a GitHub token belongs to, as GitHub
 /// spells it, and never the configured one when they differ: fob refuses
@@ -588,36 +586,146 @@ fn shim_works_with_invalid_config() {
     fob.write_config("this is not valid toml = [");
     let shims = fob.root.join("shims");
     fob.ok(&["shim", "gh", "--dir", shims.to_str().unwrap()]);
-    assert!(shims.join("gh").is_file());
-    assert_eq!(shims.join("gh.cmd").is_file(), cfg!(windows));
+    let shim = if cfg!(windows) { "gh.exe" } else { "gh" };
+    assert!(shims.join(shim).is_file());
 }
 
-/// Git Bash runs `gh`, everything else on Windows `gh.cmd`. A file fob did
-/// not write under either name refuses both, so no half of a shim is left.
+/// `gh.exe` is the only `gh` left in its directory, since PowerShell would
+/// prefer `gh.ps1` to it and Git Bash `gh`. A file of any of those names that
+/// fob did not write refuses the shim, and then nothing is changed.
 #[cfg(windows)]
 #[test]
-fn windows_shim_covers_git_bash_and_refuses_as_a_whole() {
+fn windows_shim_is_the_only_gh_in_its_directory() {
     let fob = Fob::new("gh-shim-windows");
-    let read = |file: &std::path::Path| std::fs::read_to_string(file).unwrap();
-    for (kept, other) in [("gh", "gh.cmd"), ("gh.cmd", "gh")] {
-        let shims = fob.root.join(format!("shims-{kept}"));
+    let script = "# fob shim: an earlier one";
+    for mine in ["gh.exe", "gh", "gh.cmd", "gh.bat", "gh.ps1"] {
+        let shims = fob.root.join(format!("shims-{mine}"));
         let args = ["shim", "gh", "--dir", shims.to_str().unwrap()];
         std::fs::create_dir_all(&shims).unwrap();
-        std::fs::write(shims.join(kept), "mine").unwrap();
+        for name in ["gh", "gh.cmd", "gh.ps1", "other.cmd"] {
+            std::fs::write(shims.join(name), script).unwrap();
+        }
+        std::fs::write(shims.join(mine), "mine").unwrap();
+        let before = entries(&shims);
         let stderr = fob.fails(&args);
-        assert!(stderr.contains("is not fob's shim"), "{stderr}");
-        assert_eq!(read(&shims.join(kept)), "mine");
-        assert!(!shims.join(other).exists());
+        assert!(
+            stderr.contains(&format!("{mine} exists and is not fob's shim")),
+            "{stderr}"
+        );
+        assert_eq!(entries(&shims), before);
+        assert_eq!(std::fs::read(shims.join(mine)).unwrap(), b"mine");
 
         fob.ok(&[&args[..], &["--force"]].concat());
+        assert_eq!(entries(&shims), ["gh.exe", "other.cmd"]);
         // Its own files are replaced without --force.
+        std::fs::write(shims.join("gh.ps1"), script).unwrap();
         fob.ok(&args);
-        let script = read(&shims.join("gh"));
-        assert!(script.starts_with("#!/bin/sh\n"), "{script}");
-        assert!(script.ends_with("exec fob gh \"$@\"\n"), "{script}");
-        assert!(!script.contains('\r'), "{script}");
-        assert!(read(&shims.join("gh.cmd")).ends_with("@fob gh %*\r\n"));
+        assert_eq!(entries(&shims), ["gh.exe", "other.cmd"]);
     }
+}
+
+/// Every shell, and a program that starts `gh` without one, gives the shim
+/// its arguments whole, its input, and gets gh's exit code back. cmd would
+/// run what follows `&` or `|` as a command if the shim were a batch file,
+/// and PowerShell would make two arguments of `number,title` for a script.
+#[cfg(windows)]
+#[test]
+fn windows_shim_passes_arguments_input_and_exit_code_from_every_shell() {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+
+    let fob = Fob::new("gh-shim-shells");
+    fob.write_config("");
+    let shims = fob.root.join("shims");
+    fob.ok(&["shim", "gh", "--dir", shims.to_str().unwrap()]);
+    let bin = fob.root.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(
+        bin.join("gh.cmd"),
+        "@echo off\r\necho args=%*\r\nfindstr \"^\"\r\nexit 3\r\n",
+    )
+    .unwrap();
+    let path = std::env::join_paths(
+        [&*shims, &*bin, Path::new(FOB).parent().unwrap()]
+            .into_iter()
+            .map(Path::to_path_buf)
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    // The `bash` on PATH may be the one that starts WSL.
+    let git = Command::new("git").arg("--exec-path").output().unwrap();
+    let git = texts(&git).0;
+    let bash = Path::new(git.trim()).join("../../../bin/bash.exe");
+
+    let posix = "api 'repos/o/r/commits?per_page=1&page=2' --jq '.name|length' --json number,title";
+    let quoted = posix.replace('\'', "\"");
+    let powershell = format!("'piped' | gh {posix}; exit $LASTEXITCODE");
+    let flags = ["-NoProfile", "-NonInteractive", "-Command"];
+    let mut commands = Vec::new();
+    for program in ["pwsh", "powershell"] {
+        let mut cmd = Command::new(program);
+        cmd.args(flags).arg(&powershell);
+        commands.push((program, cmd));
+    }
+    let mut cmd = Command::new("cmd");
+    cmd.raw_arg(format!("/d /s /c \"echo piped| gh {quoted}\""));
+    commands.push(("cmd", cmd));
+    let mut cmd = Command::new(bash);
+    cmd.args(["-c", &format!("echo piped | gh {posix}")]);
+    commands.push(("Git Bash", cmd));
+    let mut cmd = Command::new("gh");
+    cmd.raw_arg(&quoted);
+    commands.push(("no shell", cmd));
+
+    let input = fob.root.join("input");
+    std::fs::write(&input, "piped\r\n").unwrap();
+    // At the same time, since the shells are slow to start.
+    let running: Vec<_> = commands
+        .into_iter()
+        .map(|(name, mut cmd)| {
+            for (var, value) in fob.command(&[]).get_envs() {
+                match value {
+                    Some(value) => cmd.env(var, value),
+                    None => cmd.env_remove(var),
+                };
+            }
+            // For an Enterprise host gh runs without an account.
+            let child = cmd
+                .env("PATH", &path)
+                .env("GH_HOST", "ghe.example.com")
+                .current_dir(&fob.root)
+                .stdin(std::fs::File::open(&input).unwrap())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            (name, child)
+        })
+        .collect();
+    for (name, child) in running {
+        let output = child.wait_with_output().unwrap();
+        let (stdout, stderr) = texts(&output);
+        assert_eq!(output.status.code(), Some(3), "{name}: {stdout}\n{stderr}");
+        for whole in [
+            "repos/o/r/commits?per_page=1&page=2",
+            ".name|length",
+            "number,title",
+            "\npiped",
+        ] {
+            assert!(stdout.contains(whole), "{name}: {stdout}\n{stderr}");
+        }
+        assert_eq!(stderr, "", "{name}: {stdout}");
+    }
+
+    // Without fob on PATH the shim says so, and does not start itself.
+    let output = Command::new(shims.join("gh.exe"))
+        .arg("--version")
+        .env("PATH", &shims)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(127));
+    let stderr = texts(&output).1;
+    assert!(stderr.contains("running fob from PATH"), "{stderr}");
 }
 
 #[cfg(unix)]
