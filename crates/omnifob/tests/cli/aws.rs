@@ -391,6 +391,71 @@ fn import_aws_finds_what_it_renamed_last_time() {
     );
 }
 
+/// Once the integration that took a profile's own name is gone, `work-2` may
+/// or may not be what `work` was imported as, so it is not guessed: neither
+/// is a second one added nor another user's roles.
+#[test]
+fn import_aws_leaves_out_what_it_may_have_renamed() {
+    let fob = Fob::new("import-aws-gap");
+    fob.write_config(
+        "[integrations.work-2]\ntype = \"aws-iam\"\n\n\
+         [integrations.laptop-3]\ntype = \"aws-login\"\nlogin_region = \"us-west-2\"\n",
+    );
+    let text = "[profile work]\nregion = eu-west-1\n\
+         [profile ops]\nsource_profile = work\nrole_arn = arn:aws:iam::111111111111:role/ops\n\
+         [profile laptop]\nlogin_session = arn:aws:iam::111111111111:user/me\nregion = us-west-2\n";
+    std::fs::write(fob.aws_config(), text).unwrap();
+    let (_, stderr) = fob.ok(&["import", "aws"]);
+    for expected in [
+        "fob rename work-2 work",
+        "fob rename laptop-3 laptop",
+        "nothing new to import",
+    ] {
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+    }
+    // As the message says.
+    fob.ok(&["rename", "work-2", "work"]);
+    let (stdout, _) = fob.ok(&["import", "aws"]);
+    assert!(
+        stdout.contains("[integrations.work.roles.\"ops\"]"),
+        "{stdout}"
+    );
+
+    // A profile named `laptop-3` accounts for that integration.
+    let both = format!(
+        "{text}[profile laptop-3]\nlogin_session = arn:aws:iam::222222222222:user/me\nregion = us-west-2\n"
+    );
+    std::fs::write(fob.aws_config(), both).unwrap();
+    let (_, stderr) = fob.ok(&["import", "aws"]);
+    assert!(stderr.contains("as aws-login 'laptop'"), "{stderr}");
+}
+
+/// The backup is a file of its own with the config's permissions, whatever
+/// was there before.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn export_backs_up_to_a_private_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fob, _server) = synced_portal("export-backup").await;
+    let mode = |mode| std::fs::Permissions::from_mode(mode);
+    let backup = fob.root.join("aws/config.omnifob-backup");
+    let elsewhere = fob.root.join("elsewhere");
+    std::fs::write(&elsewhere, "mine").unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &backup).unwrap();
+    for (n, original) in ["[profile a]\n", "[profile b]\n"].into_iter().enumerate() {
+        std::fs::write(fob.aws_config(), original).unwrap();
+        std::fs::set_permissions(fob.aws_config(), mode(0o600)).unwrap();
+        fob.ok(&["export", "aws-config", "--write"]);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), original, "{n}");
+        let meta = std::fs::symlink_metadata(&backup).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        // The next one narrows it again.
+        std::fs::set_permissions(&backup, mode(0o644)).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "mine");
+}
+
 /// The account whose role signed an AWS request, from the access key ID
 /// `mount_role_credentials` hands out (`ASIA<account>`).
 fn signing_account(request: &Request) -> String {
