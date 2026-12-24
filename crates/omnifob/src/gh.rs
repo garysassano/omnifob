@@ -477,8 +477,9 @@ fn real_gh() -> anyhow::Result<PathBuf> {
     bail!("gh is not installed, or only fob's shim is on PATH; install gh (`mise use -g gh`)")
 }
 
-/// Whether `file` is a shim `fob shim` wrote: its first or last bytes carry
-/// the mark.
+/// Whether `file` may be a shim, also one changed by hand: its first or last
+/// bytes carry the mark. Taking a shim for the real gh would run fob forever,
+/// so this errs on the side of the shim; [`wrote_shim`] is for replacing one.
 fn is_shim(file: &Path) -> bool {
     use std::io::{Read, Seek, SeekFrom};
     const NEAR: u64 = 256;
@@ -492,6 +493,30 @@ fn is_shim(file: &Path) -> bool {
             && f.by_ref().take(NEAR).read_to_end(&mut part).is_ok()
             && String::from_utf8_lossy(&part).contains(SHIM_MARK)
     })
+}
+
+/// Whether `file` is just what a `fob shim` wrote, of this release or an
+/// earlier one, so nothing is lost with it. A launcher of the user's own that
+/// only mentions the mark is not.
+fn wrote_shim(file: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(file) else {
+        return false;
+    };
+    let marked = |line: &str| line.starts_with(SHIM_MARK);
+    // `gh.exe`, a copy of fob with the mark as its last line.
+    if bytes.starts_with(b"MZ") {
+        let last = bytes
+            .strip_suffix(b"\n")
+            .and_then(|b| b.rsplit(|b| *b == b'\n').next());
+        return last.is_some_and(|line| marked(&String::from_utf8_lossy(line)));
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    match text.lines().collect::<Vec<_>>()[..] {
+        ["#!/bin/sh", about, "exec fob gh \"$@\""] => about.strip_prefix("# ").is_some_and(marked),
+        // `gh.cmd`, before 0.36.
+        [about, "@fob gh %*"] => about.strip_prefix("@rem ").is_some_and(marked),
+        _ => false,
+    }
 }
 
 /// Candidate `config.yml` directories for `gh` on this platform.
@@ -705,7 +730,9 @@ pub(crate) fn shim(tool: &str, dir: Option<&Path>, force: bool) -> anyhow::Resul
     let files: Vec<PathBuf> = SHIM_NAMES.iter().map(|name| dir.join(name)).collect();
     // Check every file before touching one, so a refusal changes nothing.
     for file in &files {
-        if file.exists() && !is_shim(file) && !force {
+        // A link that leads nowhere is there too.
+        let exists = file.symlink_metadata().is_ok();
+        if exists && !wrote_shim(file) && !force {
             bail!(
                 "{} exists and is not fob's shim; move it away, or pass --force to replace it",
                 file.display()
@@ -713,6 +740,11 @@ pub(crate) fn shim(tool: &str, dir: Option<&Path>, force: bool) -> anyhow::Resul
         }
     }
     let (shim, others) = files.split_first().context("the shim has no name")?;
+    // Written through, a link would lose the program it leads to, which may
+    // well be the real gh. One to a shim (a dotfiles manager's) stays.
+    if shim.is_symlink() && !wrote_shim(shim) {
+        std::fs::remove_file(shim).with_context(|| format!("removing {}", shim.display()))?;
+    }
     write_atomically(shim, shim_contents()?)?;
     #[cfg(unix)]
     {
@@ -720,7 +752,7 @@ pub(crate) fn shim(tool: &str, dir: Option<&Path>, force: bool) -> anyhow::Resul
         std::fs::set_permissions(shim, std::fs::Permissions::from_mode(0o755))?;
     }
     eprintln!("fob: wrote {}", shim.display());
-    for file in others.iter().filter(|file| file.exists()) {
+    for file in others.iter().filter(|f| f.symlink_metadata().is_ok()) {
         std::fs::remove_file(file).with_context(|| format!("removing {}", file.display()))?;
         eprintln!("fob: removed {}, which gh.exe replaces", file.display());
     }
