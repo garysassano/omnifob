@@ -215,20 +215,9 @@ pub(crate) fn export_aws_config(
         return Ok(());
     }
     if !existing.is_empty() {
-        // A new file with the config's permissions, so a config holding keys
-        // is not copied somewhere more readable.
         let backup = backup_path(&path);
-        match std::fs::remove_file(&backup) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(e).with_context(|| format!("replacing {}", backup.display()));
-            }
-            _ => {}
-        }
-        write_atomically(&backup, &existing)?;
-        if let Ok(meta) = std::fs::metadata(&path) {
-            std::fs::set_permissions(&backup, meta.permissions())
-                .with_context(|| format!("writing {}", backup.display()))?;
-        }
+        back_up(&path, &existing, &backup)
+            .with_context(|| format!("backing up to {}", backup.display()))?;
         eprintln!("fob: backed up the previous file to {}", backup.display());
     }
     edit.save(&updated)?;
@@ -246,6 +235,25 @@ pub(crate) fn export_aws_config(
     Ok(())
 }
 
+/// Writes `text`, the content of `path`, to `backup` with the permissions of
+/// `path`, so a config holding keys is not copied somewhere more readable.
+/// The earlier backup stays until the new one takes its place.
+fn back_up(path: &std::path::Path, text: &str, backup: &std::path::Path) -> anyhow::Result<()> {
+    // A link would be written through, to a file that is no backup.
+    if backup.is_symlink() {
+        std::fs::remove_file(backup)?;
+    }
+    let permissions = std::fs::metadata(path)?.permissions();
+    // Before the content, since the write keeps what the file has.
+    #[cfg(unix)]
+    if backup.exists() {
+        std::fs::set_permissions(backup, permissions.clone())?;
+    }
+    write_atomically(backup, text)?;
+    std::fs::set_permissions(backup, permissions)?;
+    Ok(())
+}
+
 /// `<file>.omnifob-backup` next to the file: the suffix is appended, so
 /// `--file work.ini` backs up to `work.ini.omnifob-backup` rather than
 /// replacing the extension.
@@ -255,9 +263,6 @@ fn backup_path(path: &std::path::Path) -> std::path::PathBuf {
     name.into()
 }
 
-/// Leaves out of imported or discovered tables and rules what a configured
-/// portal already has: chained roles with a configured table's label or
-/// role, chained roles one of its rules gives, including the accounts of an
 /// Leaves in `chained` only accounts and rules not already covered by
 /// `existing`: accounts already given by a configured rule (with the same
 /// source role and destination ARN) are dropped, and remaining rules get
@@ -797,6 +802,36 @@ fn imported_as<'a>(
         .map(|(name, integration)| (name.as_str(), integration))
 }
 
+/// An integration that may be what an earlier import made of `base` though
+/// [`imported_as`] does not reach it, as a name before it is free by now:
+/// `base-2` once the `base` of another type has been removed. A profile in
+/// the AWS config with that very name (`profiles`) accounts for it otherwise.
+fn maybe_imported_as<'a>(
+    config: &'a Config,
+    base: &str,
+    profiles: &[String],
+    is: impl Fn(&Integration) -> bool,
+) -> Option<&'a str> {
+    let numbered = |name: &str| {
+        name.strip_prefix(base)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|n| n > 1)
+    };
+    config
+        .integrations
+        .iter()
+        .find(|(name, integration)| numbered(name) && is(integration) && !profiles.contains(name))
+        .map(|(name, _)| name.as_str())
+}
+
+/// Says that `profile` was left out, as it may be configured as `name`.
+fn left_out(profile: &str, base: &str, name: &str) {
+    eprintln!(
+        "fob: left out profile '{profile}': '{name}' may be what an earlier import made of it. If it is, run `fob rename {name} {base}` and import again; otherwise add '{base}' with `fob add`"
+    );
+}
+
 pub(crate) fn import_aws(
     config: &Config,
     file: Option<std::path::PathBuf>,
@@ -874,6 +909,8 @@ pub(crate) fn import_aws(
         new_chained += portal.chained.len();
         sections.push(aws_portal_toml(&portal));
     }
+    let names = import.iam_users.iter().map(|user| user.name.clone());
+    let users: Vec<String> = names.collect();
     for mut user in import.iam_users {
         // An aws-iam integration named after the profile is taken to be the
         // same user, so importing again adds only new roles.
@@ -904,6 +941,12 @@ pub(crate) fn import_aws(
             }
             continue;
         }
+        if let Some(name) = maybe_imported_as(config, &user.name, &users, |i| {
+            matches!(i, Integration::AwsIam(_))
+        }) {
+            left_out(&user.profile, &user.name, name);
+            continue;
+        }
         unique(&mut user.name);
         eprintln!(
             "fob: profile '{}' (an access key) as aws-iam '{}': {} role(s)",
@@ -916,6 +959,8 @@ pub(crate) fn import_aws(
         new_users.push(user.name);
     }
     let mut new_logins = Vec::new();
+    let names = import.logins.iter().map(|login| login.name.clone());
+    let logins: Vec<String> = names.collect();
     for mut login in import.logins {
         // An aws-login integration named after the profile is taken to be
         // the same sign-in.
@@ -927,6 +972,12 @@ pub(crate) fn import_aws(
                 "fob: profile '{}' (an `aws login` sign-in) is already configured as '{}'",
                 login.profile, login.name
             );
+            continue;
+        }
+        if let Some(name) = maybe_imported_as(config, &login.name, &logins, |i| {
+            matches!(i, Integration::AwsLogin(_))
+        }) {
+            left_out(&login.profile, &login.name, name);
             continue;
         }
         unique(&mut login.name);
