@@ -63,7 +63,7 @@ pub struct Config {
 
 /// An identity source: something you sign in to once and that yields many
 /// profiles.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(try_from = "RawIntegration")]
 pub enum Integration {
     AwsSso(AwsSsoConfig),

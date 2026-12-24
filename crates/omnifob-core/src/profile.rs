@@ -312,17 +312,24 @@ impl ProfileCache {
         path: &Path,
         change: impl FnOnce(&mut Self) -> T,
     ) -> anyhow::Result<Update<T>> {
-        let _lock =
-            crate::store::try_lock_blocking("profiles", UPDATE_TIMEOUT)?.ok_or_else(|| {
-                crate::Coded::new(
-                    crate::Code::Busy,
-                    format!(
-                        "another command has been writing {} for {} s; try again",
-                        path.display(),
-                        UPDATE_TIMEOUT.as_secs()
-                    ),
-                )
-            })?;
+        Self::update_within(UPDATE_TIMEOUT, path, change)
+    }
+
+    fn update_within<T>(
+        timeout: std::time::Duration,
+        path: &Path,
+        change: impl FnOnce(&mut Self) -> T,
+    ) -> anyhow::Result<Update<T>> {
+        let _lock = crate::store::try_lock_blocking("profiles", timeout)?.ok_or_else(|| {
+            crate::Coded::new(
+                crate::Code::Busy,
+                format!(
+                    "another command has been writing {} for {} s; try again",
+                    path.display(),
+                    timeout.as_secs()
+                ),
+            )
+        })?;
         let before = Self::read(path)?.unwrap_or_else(|e| {
             tracing::debug!("starting over from no profiles: {e:#}");
             Self::default()
@@ -592,23 +599,49 @@ mod tests {
         let context = crate::Context::builder()
             .keychain(crate::store::Keychain::Memory)
             .build();
+        // Whether changes merge does not depend on how long a command waits,
+        // which a slow disk with a sync per write can exceed.
+        let patient = std::time::Duration::from_secs(120);
+        let start = std::sync::Barrier::new(4);
         std::thread::scope(|scope| {
             for thread in 0..4 {
-                let (file, context) = (&file, context.clone());
+                let (file, start, context) = (&file, &start, context.clone());
                 scope.spawn(move || {
                     let _cx = context.enter();
-                    for i in 0..25 {
+                    start.wait();
+                    for i in 0..10 {
                         let name = format!("i{thread}-{i}");
                         let found = SyncedProfiles::now(vec![aws(&name, "Prod", "Admin")]);
-                        ProfileCache::update(file, |c| assert!(c.publish(&name, None, found)))
-                            .unwrap();
+                        ProfileCache::update_within(patient, file, |c| {
+                            assert!(c.publish(&name, None, found));
+                        })
+                        .unwrap();
                     }
                 });
             }
         });
         let cache = ProfileCache::load(&file).unwrap();
-        assert_eq!((cache.integrations.len(), cache.revision), (100, 100));
+        assert_eq!((cache.integrations.len(), cache.revision), (40, 40));
         std::fs::remove_dir_all(file.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn profiles_another_command_is_writing_are_left_alone() {
+        let file = scratch("busy");
+        let _cx = crate::Context::builder()
+            .keychain(crate::store::Keychain::Memory)
+            .build()
+            .enter();
+        let _lock = crate::store::try_lock_blocking("profiles", std::time::Duration::ZERO)
+            .unwrap()
+            .unwrap();
+        let update = ProfileCache::update_within(std::time::Duration::ZERO, &file, |_| {
+            panic!("lock was bypassed")
+        });
+        let error = update.map(|_| ()).unwrap_err();
+        assert_eq!(crate::classify(&error).0, crate::Code::Busy);
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(file.parent().unwrap());
     }
 
     #[test]

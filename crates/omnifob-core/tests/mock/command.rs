@@ -322,22 +322,15 @@ async fn check_names_what_the_program_printed_and_the_console_is_configured() {
 /// `credentials`.
 #[tokio::test]
 async fn programmatic_command_configs_handle_empty_blank_and_no_arg_programs() {
-    use std::os::unix::fs::PermissionsExt;
-
     let scratch = Scratch::new("omnifob-command-prog", Endpoints::default());
     let dir = scratch.state.join("bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    // It has to be executed itself, so it is a file nothing writes (see
+    // `script`), and counts its runs beside the link it is started through.
     let counter = dir.join("runs");
-    let exe = script(
-        &dir,
-        "zero-arg-helper",
-        &format!(
-            "#!/bin/sh\necho run >> '{}'\nprintf '{{\"env\":{{\"TOKEN\":\"zero-arg-ok\"}},\"expires_at\":\"2100-01-01T00:00:00Z\"}}'",
-            counter.display()
-        ),
-    );
-    let mut perms = std::fs::metadata(&exe).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&exe, perms).unwrap();
+    let exe = dir.join("zero-arg-helper");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/mock/zero-arg-helper.sh");
+    std::os::unix::fs::symlink(fixture, &exe).unwrap();
 
     // Parse a valid config with a single zero-argument executable.
     let (config, profile) = helper_config(&[exe.to_str().unwrap()], "name = \"solo\"");

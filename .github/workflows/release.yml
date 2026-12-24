@@ -163,10 +163,18 @@ jobs:
           set -euo pipefail
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
           for crate in omnifob-core omnifob; do
-            # An unreachable index counts as unpublished: cargo publish then
-            # refuses a version that exists.
-            index=$(curl -sSf "https://index.crates.io/om/ni/$crate") || index=""
-            if grep -q "\"vers\":\"$version\"" <<<"$index"; then
+            # Not found means the crate is new. Any other failure stops here,
+            # as publishing a version that exists would fail for no reason.
+            status=$(curl -sS --retry 5 --retry-all-errors -o "$RUNNER_TEMP/index" -w '%{http_code}' "https://index.crates.io/om/ni/$crate")
+            case "$status" in
+              200) published=$(jq -s --arg version "$version" 'any(.[]; .vers == $version)' "$RUNNER_TEMP/index") ;;
+              404) published=false ;;
+              *)
+                echo "::error::looking up $crate on crates.io failed ($status)"
+                exit 1
+                ;;
+            esac
+            if [[ "$published" == true ]]; then
               echo "$crate $version is on crates.io already"
               continue
             fi

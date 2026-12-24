@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use super::{check_name, check_not_blank, duration, opt_duration};
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloudflareConfig {
     /// `sign_in = "token"`: Cloudflare account ID for an account-owned

@@ -1123,6 +1123,8 @@ A release used to rely on the steps in AGENTS.md being followed: the tag was che
 
 - Without a name it opens the integration picker; interactively it asks for confirmation defaulting to No, and noninteractively it requires `--yes` (`-y`) so nothing removes configuration silently.
 - Unlike `fob logout`—which warns and still deletes the local sign-in when remote revocation fails—`fob remove` stops before deleting the local sign-in or `config.toml` entry if remote revocation or minted-token deletion fails, so the user can retry `fob remove <name>` directly without re-authenticating or losing tracked tokens. `--yes` skips only the confirmation prompt.
+- The session is ended last, and not at all while a minted token is left: only that session can delete the token on the next try. `fob logout` still ends what it can.
+- What is removed is what was confirmed. The config is locked only after the answer, so no other command waits for it, and an integration that changed meanwhile, or another one of that name, is kept.
 - On success it removes `[integrations.<name>]` (and its nested sub-tables) via `toml_edit`, drops the integration from `profiles.json` and `history.json`, and reports any remaining `<name>/...` references in `[agent]`, `[directories]`, `[[labels]]`, `[[browsers.*.containers]]` or `~/.aws/config` rather than silently rewriting policy rules.
 
 ## 2026-12-21: Left-side state markers and consistent provider display names across terminals

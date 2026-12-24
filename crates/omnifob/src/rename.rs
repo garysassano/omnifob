@@ -5,7 +5,7 @@ use omnifob_core::history::{self, History};
 use omnifob_core::profile::ProfileCache;
 use omnifob_core::providers::{self, SignInRename};
 
-use crate::files::{FileEdit, aws_config_file};
+use crate::files::{FileEdit, warn_of_exported};
 use crate::{App, profiles_file};
 
 impl App {
@@ -65,14 +65,7 @@ impl App {
             "no sign-in to keep"
         };
         eprintln!("fob: renamed '{old}' to '{new}' ({kept}); profiles are now {new}/...");
-        let aws_config = aws_config_file(None)
-            .ok()
-            .and_then(|p| std::fs::read_to_string(p).ok());
-        if aws_config.is_some_and(|t| t.contains(&format!(" creds {old}/"))) {
-            eprintln!(
-                "fob: ~/.aws/config still has profiles for '{old}'; run `fob export aws-config --write` to update them"
-            );
-        }
+        warn_of_exported(old);
         if !references.is_empty() {
             eprintln!(
                 "fob: renamed '{old}/...' references in {}: {}",

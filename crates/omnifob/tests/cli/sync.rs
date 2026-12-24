@@ -140,6 +140,10 @@ async fn sync_reports_every_integration_as_json() {
         );
     }
 
+    // One named twice is one.
+    let (_, body, _) = sync(&["acme", "acme"]);
+    assert_eq!(body["integrations"], synced, "{body}");
+
     // Some of them, and only sign-ins are missing.
     let (code, body, error) = sync(&[]);
     assert_eq!(code, Some(3), "{error}");
@@ -191,6 +195,16 @@ async fn sync_reports_every_integration_as_json() {
         std::fs::read_to_string(state.join("profiles.json")).unwrap(),
         before
     );
+
+    assert_eq!(body["unsaved"]["code"], "other", "{body}");
+    // Also when there was only something to drop.
+    portals(&[]);
+    allow(0o500);
+    let (code, body, _) = sync(&[]);
+    allow(0o700);
+    assert_eq!((code, &body["failures"]), (Some(1), &json!([])), "{body}");
+    assert_eq!(body["dropped"], json!([]), "{body}");
+    assert!(body["unsaved"]["message"].is_string(), "{body}");
 
     // Dropped from the config, and no config at all.
     portals(&["other"]);
