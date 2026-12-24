@@ -56,6 +56,94 @@ fn status_selects_one_integration_before_reading_secrets() {
     assert_eq!(error["configured"], json!(["acme", "other"]), "{error}");
 }
 
+/// A sign-in that cannot be read hides none of the others, is not called
+/// signed out, and fails the command.
+#[test]
+fn status_shows_the_rest_when_a_sign_in_cannot_be_read() {
+    let fob = Fob::new("status-unreadable");
+    let mut config = portal_config("acme");
+    config.push_str(&portal_config("other").replace("acme.awsapps.com", "other.awsapps.com"));
+    fob.write_config(&config);
+    std::fs::create_dir_all(fob.secret("aws-sso/acme/token")).unwrap();
+    fob.sign_in("other");
+
+    let output = fob.run(&["status", "--json"]);
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("the sign-in of acme"), "{stderr}");
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    let (acme, other) = (&status["integrations"][0], &status["integrations"][1]);
+    assert_eq!(acme["signed_in"], Value::Null, "{acme}");
+    assert!(acme.get("reason").is_none(), "{acme}");
+    let state = acme["state"].as_str().unwrap();
+    assert!(state.starts_with("cannot be read: "), "{acme}");
+    assert_eq!(other["signed_in"], true, "{other}");
+
+    // Alone, or when none can be read, the error is all there is to say.
+    assert!(!fob.fails(&["status", "acme"]).contains("could not read"));
+    fob.write_config(&portal_config("acme"));
+    let output = fob.run(&["status"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+}
+
+/// JSON holds only Unicode: a config file whose path is not is refused, and
+/// the path of a skill, which is only shown, is not worth failing for.
+#[cfg(target_os = "linux")]
+#[test]
+fn paths_that_are_not_unicode_do_not_break_json() {
+    use std::os::unix::ffi::OsStringExt;
+    let fob = Fob::new("not-unicode");
+    fob.write_config("");
+    let odd = |name: &[u8]| {
+        fob.root
+            .join(std::ffi::OsString::from_vec([name, b"\xff"].concat()))
+    };
+    let config = odd(b"config");
+    std::fs::write(&config, portal_config("acme")).unwrap();
+    for args in [
+        &["config", "check", "--json"][..],
+        &["status", "--json"],
+        &["sync", "--json"],
+    ] {
+        let output = fob.command(args).env("OMNIFOB_CONFIG", &config).output();
+        let output = output.unwrap();
+        let (stdout, stderr) = texts(&output);
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
+        assert!(
+            format!("{stdout}{stderr}").contains("not valid Unicode"),
+            "{args:?}: {stdout}{stderr}"
+        );
+        if args[0] == "config" {
+            let error: Value = serde_json::from_str(&stdout).unwrap();
+            assert_eq!(error["code"], "config_invalid", "{error}");
+        }
+    }
+    let link = fob.root.join("link.toml");
+    std::os::unix::fs::symlink(&config, &link).unwrap();
+    std::fs::write(
+        &config,
+        "[integrations.h]\ntype = \"command\"\ncommand = [\"false\"]\n",
+    )
+    .unwrap();
+    fob.ok(&["--config", link.to_str().unwrap(), "sync"]);
+
+    let claude = odd(b"claude");
+    let skill = claude.join("skills/omnifob");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: omnifob\nmetadata:\n  fob-version: \"0.1.0\"\n---\n",
+    )
+    .unwrap();
+    let mut status = fob.command(&["status", "--json"]);
+    let output = status.env("CLAUDE_CONFIG_DIR", &claude).output().unwrap();
+    let (stdout, stderr) = texts(&output);
+    assert!(output.status.success(), "{stderr}");
+    let status: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(status["skills"][0]["fob_version"], "0.1.0", "{status}");
+}
+
 /// `fob status` says when the token of a sign-in that renews has expired,
 /// rather than "signed in", and points to `fob check`, without asking the
 /// provider; `fob list` agrees.

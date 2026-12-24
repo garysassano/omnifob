@@ -189,20 +189,36 @@ impl App {
         let active = active_profile();
         let secrets = omnifob_core::store::description()?;
         let mut rows = Vec::new();
+        let mut unreadable = Vec::new();
         for (name, integration) in &self.config.integrations {
             if only.is_some_and(|selected| selected != name) {
                 continue;
             }
-            let providers::Snapshot { sign_in, account } = providers::snapshot(name, integration)?;
             let synced = self.cache.integrations.get(name);
-            let state = describe(
-                name,
-                integration,
-                sign_in,
-                account.as_deref(),
-                synced.is_some(),
-                now,
-            );
+            let (sign_in, account, state) = match providers::snapshot(name, integration) {
+                Ok(providers::Snapshot { sign_in, account }) => {
+                    let state = describe(
+                        name,
+                        integration,
+                        sign_in,
+                        account.as_deref(),
+                        synced.is_some(),
+                        now,
+                    );
+                    (Some(sign_in), account, state)
+                }
+                // One that cannot be read hides none of the others. What has
+                // a code, such as a locked vault, is no matter of one entry.
+                Err(e)
+                    if only.is_none()
+                        && omnifob_core::classify(&e).0 == omnifob_core::Code::Other =>
+                {
+                    let state = format!("cannot be read: {e:#}");
+                    unreadable.push((name.as_str(), e));
+                    (None, None, state)
+                }
+                Err(e) => return Err(e),
+            };
             let provider = status_provider_label(integration, account.as_deref());
             rows.push(Row {
                 name,
@@ -216,33 +232,49 @@ impl App {
                 synced_at: synced.map(|s| s.synced_at),
             });
         }
+        if !rows.is_empty() && unreadable.len() == rows.len() {
+            return Err(unreadable.swap_remove(0).1);
+        }
+        let result = if unreadable.is_empty() {
+            Ok(())
+        } else {
+            let names: Vec<&str> = unreadable.iter().map(|(name, _)| *name).collect();
+            Err(anyhow::anyhow!(
+                "could not read the sign-in of {}",
+                names.join(", ")
+            ))
+        };
         let skills = crate::skill::installed();
         if json {
             let integrations: Vec<serde_json::Value> = rows
                 .iter()
                 .map(|row| {
-                    let standing = row.sign_in.standing(now);
-                    let signed_in = standing != Standing::SignedOut;
-                    let needs_check = standing == Standing::NeedsCheck;
+                    let standing = row.standing(now);
+                    // Unknown (`null`) when it cannot be read.
+                    let signed_in = standing.map(|s| s != Standing::SignedOut);
+                    let needs_check = standing == Some(Standing::NeedsCheck);
                     // `reason` is shown only when signed out.
                     let (expires_at, renews, reason) = match row.sign_in {
-                        SignIn::SignedOut(reason) => (
+                        None => (None, false, None),
+                        Some(SignIn::SignedOut(reason)) => (
                             None,
                             false,
                             Some(signed_out_reason(reason, row.synced_at.is_some()).0),
                         ),
-                        SignIn::Token => (None, false, None),
-                        SignIn::Session {
+                        Some(SignIn::Token) => (None, false, None),
+                        Some(SignIn::Session {
                             expires_at,
                             refreshable,
-                        } => (Some(expires_at), refreshable, Some("session_expired")),
+                        }) => (Some(expires_at), refreshable, Some("session_expired")),
                     };
                     let mut obj = serde_json::Map::new();
                     obj.insert("name".into(), json!(row.name));
                     obj.insert("type".into(), json!(row.kind));
                     obj.insert("signed_in".into(), json!(signed_in));
                     obj.insert("needs_check".into(), json!(needs_check));
-                    if !signed_in && let Some(reason) = reason {
+                    if signed_in == Some(false)
+                        && let Some(reason) = reason
+                    {
                         obj.insert("reason".into(), json!(reason));
                         obj.insert("run".into(), json!(format!("fob login {}", row.name)));
                     }
@@ -259,7 +291,8 @@ impl App {
                 .iter()
                 .map(|copy| {
                     json!({
-                        "path": copy.path,
+                        // Lossy, as JSON holds only Unicode.
+                        "path": copy.path.to_string_lossy(),
                         "fob_version": copy.version,
                         "current": copy.is_current(),
                     })
@@ -276,11 +309,11 @@ impl App {
                 "warnings": crate::logging::warnings_json(),
             });
             println!("{}", serde_json::to_string_pretty(&value)?);
-            return Ok(());
+            return result;
         }
         if crate::stdout_interactive() {
             print_status_interactive(&secrets, active.as_ref(), &skills, &rows, now)?;
-            return Ok(());
+            return result;
         }
         println!("Secrets: {secrets}");
         if let Some((id, expires_at)) = &active {
@@ -321,13 +354,13 @@ impl App {
         }
         if rows
             .iter()
-            .any(|row| row.sign_in.standing(now) == Standing::NeedsCheck)
+            .any(|row| row.standing(now) == Some(Standing::NeedsCheck))
         {
             println!(
                 "Sign-ins that renew \"if still open\" may have ended since; `fob check` asks the providers."
             );
         }
-        Ok(())
+        result
     }
 }
 
@@ -403,10 +436,17 @@ struct Row<'a> {
     provider: String,
     tint: Option<Tint>,
     state: String,
-    sign_in: SignIn,
+    /// `None` when it cannot be read; `state` says why.
+    sign_in: Option<SignIn>,
     account: Option<String>,
     profiles: usize,
     synced_at: Option<Timestamp>,
+}
+
+impl Row<'_> {
+    fn standing(&self, now: Timestamp) -> Option<Standing> {
+        self.sign_in.map(|s| s.standing(now))
+    }
 }
 
 /// Terminal provider label for `fob status`. Drops the configured GitHub
@@ -557,10 +597,10 @@ fn format_status_interactive(
     let wrap_limit = cols.saturating_sub(4).max(16);
 
     for (row, meta) in rows.iter().zip(&meta_labels) {
-        let tone = match row.sign_in.standing(now) {
-            Standing::SignedIn => Tone::Good,
-            Standing::NeedsCheck => Tone::Warn,
-            Standing::SignedOut => Tone::Off,
+        let tone = match row.standing(now) {
+            Some(Standing::SignedIn) => Tone::Good,
+            Some(Standing::NeedsCheck) | None => Tone::Warn,
+            Some(Standing::SignedOut) => Tone::Off,
         };
         let (dot, dot_color) = p.dot(tone);
         let signed_out = tone == Tone::Off;
@@ -612,7 +652,7 @@ fn format_status_interactive(
     }
     if rows
         .iter()
-        .any(|row| row.sign_in.standing(now) == Standing::NeedsCheck)
+        .any(|row| row.standing(now) == Some(Standing::NeedsCheck))
     {
         let _ = writeln!(
             out,
@@ -798,7 +838,7 @@ mod tests {
                 provider: "Cloudflare".into(),
                 tint: None,
                 state: "signed out (run `fob login cf`)".into(),
-                sign_in: SignIn::SignedOut(SignedOutReason::NotSignedIn),
+                sign_in: Some(SignIn::SignedOut(SignedOutReason::NotSignedIn)),
                 account: None,
                 profiles: 20,
                 synced_at: Some(now - jiff::SignedDuration::from_hours(48)),
@@ -811,10 +851,10 @@ mod tests {
                 state:
                     "token expired 2h ago; renews on next use if the portal session is still open"
                         .into(),
-                sign_in: SignIn::Session {
+                sign_in: Some(SignIn::Session {
                     expires_at: now - jiff::SignedDuration::from_hours(2),
                     refreshable: true,
-                },
+                }),
                 account: None,
                 profiles: 3,
                 synced_at: Some(now - jiff::SignedDuration::from_hours(4)),

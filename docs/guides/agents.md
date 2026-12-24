@@ -95,7 +95,7 @@ fob-error: {"code":"login_required","integration":"acme","message":"getting cred
 | `mfa_required`          | `profile`, `run`                                  | A code from the MFA device is needed; `run` in a terminal asks for it.                                                              |
 | `vault_locked`          | `vault`                                           | The encrypted vault has not been unlocked since boot.                                                                               |
 | `use_exec`              | `run`, `profile`                                  | The command would print credentials or change the shell; run what `run` says (`fob exec`, or `fob console` without `--print`).      |
-| `config_invalid`        | `path`                                            | The config file does not load, cannot be read, or the file `--config` names does not exist.                                         |
+| `config_invalid`        | `path`                                            | The config file does not load, cannot be read, or the file `--config` names does not exist or has a path that is not Unicode.       |
 | `integration_not_found` | `integration`, `configured`                       | No integration of that name.                                                                                                        |
 | `busy`                  | `integration`                                     | Another command has been renewing or changing the sign-in for too long. Nothing is wrong with it: try again.                        |
 | `other`                 |                                                   | Anything else; the message says what.                                                                                               |
@@ -123,6 +123,7 @@ fob-error: {"code":"login_required","integration":"acme","message":"getting cred
 
 - `integrations` has those whose profiles were saved, also when nothing about them changed. `dropped` names those a full sync removed because the config no longer has them.
 - `failures` has a row per integration that was not updated, with its code and values. Its `stage` is `discover` when the provider did not answer with its profiles, and `save` when they were found but not saved. The profiles of an earlier sync stay in use.
+- `unsaved` is there only when writing the profiles failed, with the `code` and `message`: also when nothing was found that could be a row in `failures`, only integrations to drop.
 - The exit status is `0` when every integration synced, `3` when all that failed need a sign-in, and `1` otherwise, as for `fob check`.
 - When several fail, the `fob-error` line has their common code, or `other` when they differ, the values they share, and the same rows as `failures`.
 - When the command cannot start (a config that does not load, an unknown integration), it prints no object, only the error.
