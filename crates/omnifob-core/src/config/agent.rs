@@ -114,14 +114,33 @@ fn check_iam_chars(s: &str, path: &str) -> Result<(), String> {
         Err("contains a character outside U+0020 to U+00FF".to_string())
     } else {
         Err(format!(
-            "contains a character outside U+0020 to U+00FF in {path}"
+            "contains a character outside U+0020 to U+00FF in {}",
+            cut(path, SHOWN_PATH)
         ))
     }
 }
 
+/// The most characters of a key, and of a path of keys, an error repeats.
+const SHOWN_KEY: usize = 64;
+const SHOWN_PATH: usize = 256;
+
+/// `text` cut to `limit` characters.
+fn cut(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+/// A key as an error shows it: on one line, whatever is in it, and not long.
+fn shown_key(key: &str) -> String {
+    cut(&key.escape_debug().to_string(), SHOWN_KEY)
+}
+
 fn child_path(parent: &str, key: &str) -> String {
+    let key = shown_key(key);
     if parent.is_empty() {
-        key.to_string()
+        key
     } else {
         format!("{parent}.{key}")
     }
@@ -205,11 +224,14 @@ impl<'de> Visitor<'de> for PolicyNodeSeed<'_> {
                 return Err(de::Error::custom("invalid IAM policy character"));
             }
             if entries.contains_key(&key) {
-                let escaped = key.escape_debug();
+                let escaped = shown_key(&key);
                 let reason = if self.path.is_empty() {
                     format!("repeats the key \"{escaped}\"")
                 } else {
-                    format!("repeats the key \"{escaped}\" in {}", self.path)
+                    format!(
+                        "repeats the key \"{escaped}\" in {}",
+                        cut(&self.path, SHOWN_PATH)
+                    )
                 };
                 *self.error.borrow_mut() = Some(reason);
                 return Err(de::Error::custom("duplicate JSON key"));
@@ -788,6 +810,22 @@ mod tests {
             "{dup_nested}"
         );
         assert!(!dup_nested.contains("Deny"), "{dup_nested}");
+
+        // Keys are shown on one line and cut short, wherever they are.
+        let long = "k".repeat(5000);
+        for policy in [
+            r#"{"a\nb":{"c":"🚀"}}"#.to_string(),
+            r#"{"a\nb":{"c":1,"c":2}}"#.to_string(),
+            format!(r#"{{"{long}":"🚀"}}"#),
+            format!(r#"{{"{long}":1,"{long}":2}}"#),
+            format!("{}\"🚀\"{}", r#"{"key":"#.repeat(100), "}".repeat(100)),
+        ] {
+            let error = compact_aws_policy(&policy, "test").unwrap_err();
+            assert!(
+                !error.contains('\n') && error.chars().count() < 400,
+                "{error}"
+            );
+        }
 
         // Characters outside U+0020..=U+00FF (besides tab/LF/CR) are rejected without quoting values.
         let bad_char = compact_aws_policy(
