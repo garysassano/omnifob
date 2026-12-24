@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use super::{check_https_url, check_name, check_not_blank, check_unique_ids, opt_duration};
 use crate::providers::aws::partition::Partition;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AwsSsoConfig {
     /// The AWS access portal URL, e.g. `https://acme.awsapps.com/start`.
@@ -687,7 +687,7 @@ fn check_source_identity(id: &str) -> Result<(), String> {
 /// session with STS `GetSessionToken` (with an MFA code when `mfa_serial` is
 /// set), and assumes `roles` with that session, which STS counts as role
 /// chaining.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AwsIamConfig {
     /// Middle segment of the session profile's id; defaults to the account ID.
@@ -789,7 +789,7 @@ impl AwsIamConfig {
 /// them: the browser signs in with a console session (an IAM user, the root
 /// user or a federated role), and omnifob keeps a refresh token that renews
 /// 15 minute credentials for up to 12 hours, with no access key stored.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AwsLoginConfig {
     /// The Region signed in through; the refresh token works only there. It

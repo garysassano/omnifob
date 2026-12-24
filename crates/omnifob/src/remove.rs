@@ -12,7 +12,7 @@ use omnifob_core::history::{self, History};
 use omnifob_core::profile::ProfileCache;
 use omnifob_core::{files, store};
 
-use crate::files::{FileEdit, aws_config_file};
+use crate::files::{FileEdit, warn_of_exported};
 use crate::ui::Palette;
 use crate::{App, interactive, login_ui, profiles_file, ui};
 
@@ -96,9 +96,7 @@ impl App {
     /// usage history and cached credentials. Preserves the configuration and
     /// sign-in when remote revocation fails so the user can retry.
     pub(crate) async fn remove(&mut self, name: &str, yes: bool) -> anyhow::Result<()> {
-        let edit = FileEdit::config()?;
-        let path = edit.path().to_path_buf();
-        let removed = remove_integration(edit.text(), name)?;
+        let confirmed = self.config.integration(name)?.clone();
 
         if !yes {
             if !interactive() {
@@ -108,6 +106,18 @@ impl App {
                 return Err(ui::cancelled("Removal cancelled."));
             }
         }
+
+        // Only now, so no other edit waits for the answer. The name may stand
+        // for something else since, which nobody agreed to remove.
+        let edit = FileEdit::config()?;
+        let path = edit.path().to_path_buf();
+        if Config::parse(edit.text())?.integrations.get(name) != Some(&confirmed) {
+            bail!(
+                "'{name}' changed in {} meanwhile; nothing was removed, so run this again",
+                path.display()
+            );
+        }
+        let removed = remove_integration(edit.text(), name)?;
 
         let outcome = self.sign_out_strict(name).await?;
         if !outcome.remote_failures.is_empty() {
@@ -119,7 +129,9 @@ impl App {
         }
         outcome.print(name);
 
-        self.config = edit.save_config(&removed.text)?;
+        self.config = edit
+            .save_config(&removed.text)
+            .with_context(|| format!("'{name}' is signed out but still configured"))?;
 
         let update = profiles_file().and_then(|file| {
             ProfileCache::update(&file, |cache| {
@@ -135,15 +147,7 @@ impl App {
 
         login_ui::print_removed(name, &path);
 
-        let aws_config = aws_config_file(None)
-            .ok()
-            .and_then(|p| std::fs::read_to_string(p).ok());
-        if aws_config.is_some_and(|t| t.contains(&format!(" creds {name}/"))) {
-            eprintln!(
-                "fob: ~/.aws/config still has profiles for '{name}'; \
-                 run `fob export aws-config --write` to update them"
-            );
-        }
+        warn_of_exported(name);
         if !removed.references.is_empty() {
             eprintln!(
                 "fob: '{}' still has rules for no configured integration; delete them, or `fob config check` fails:\n  {}",
