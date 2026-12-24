@@ -10,8 +10,9 @@ all-features = true
 # and so does a yanked crate version. Add an entry to `ignore`, with the
 # reason, only to accept a specific advisory.
 yanked = "deny"
-# By default only direct dependencies are checked for this.
+# By default only direct dependencies are checked for these.
 unmaintained = "all"
+unsound = "all"
 ignore = [
   # zbus 6 absorbed zbus_names, zvariant and zvariant_derive, so their zbus 5
   # releases are marked unmaintained. They come only from the Linux Secret
