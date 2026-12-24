@@ -208,7 +208,7 @@ jobs:
           mise_toml: |
             [tools]
             # The version whose schema biome.json names.
-            biome = "2.6.11"
+            biome = "2.6.12"
             shellcheck = "latest"
             shfmt = "latest"
             # What `mise run lint:workflows` runs.
