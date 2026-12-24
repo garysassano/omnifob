@@ -71,6 +71,8 @@ Edits to the config (a role, a template, an integration removed) apply to the sy
 
 `fob list --json` returns `{ "profiles": [...], "warnings": [...] }`. Each profile gives `env`, `access`, where each came from (`env_source` and `access_source`: `config`, `permissions` or `name`) and the integration's `sign_in` (`signed_in`, `needs_check`, `signed_out` or `unknown`); a chained or cross-partition profile also has `via`, the Identity Center profile it is assumed from, which the table shows as a note. `warnings` (also present in `fob status --json`, `fob check --json`, `fob sync --json` and `fob discover aws --json`) lists any warnings emitted during the command, each with `message` and, when one applies, `integration` and the `run` command that fixes it.
 
+`fob status` shows a sign-in the store cannot read as such, beside the others. `signed_in` is then `null` in `--json`, and the exit status is `1`.
+
 `fob list --account <account ID or profile>` lists the profiles of one account, from least to most access and those without an access label last, with the roles chained from them: where to look when a role is denied.
 
 ## Running a command

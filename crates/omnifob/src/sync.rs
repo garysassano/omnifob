@@ -23,7 +23,9 @@ const PUBLISH_ATTEMPTS: usize = 3;
 /// The config file in use, spelled one way however it was named.
 fn active_config_file() -> anyhow::Result<PathBuf> {
     let file = paths::config_file()?;
-    Ok(file.canonicalize().unwrap_or(file))
+    // What a link leads to may have a name that JSON cannot hold.
+    let target = file.canonicalize().ok().filter(|f| f.to_str().is_some());
+    Ok(target.unwrap_or(file))
 }
 
 /// An integration that did not sync, and why.
@@ -69,12 +71,17 @@ impl Report {
         let synced = self.synced.iter();
         let synced =
             synced.map(|(name, count)| serde_json::json!({ "name": name, "profiles": count }));
-        serde_json::json!({
+        let mut report = serde_json::json!({
             "integrations": synced.collect::<Vec<_>>(),
             "dropped": self.dropped,
             "failures": self.failures.iter().map(|f| f.to_json(hints)).collect::<Vec<_>>(),
             "warnings": crate::logging::warnings_json(),
-        })
+        });
+        // Also when there is no integration it would have saved.
+        if let Some(unsaved) = &self.unsaved {
+            report["unsaved"] = crate::error_json(unsaved, hints);
+        }
+        report
     }
 
     /// The command's result. Every failure but the one returned is printed,
@@ -153,8 +160,11 @@ impl App {
         dry_run: bool,
         json: bool,
     ) -> anyhow::Result<()> {
+        // One named twice is synced once.
+        let mut seen = std::collections::HashSet::new();
+        let names: Vec<String> = names.iter().filter(|n| seen.insert(*n)).cloned().collect();
         if dry_run {
-            return self.sync_dry_run(names, json);
+            return self.sync_dry_run(&names, json);
         }
         // Naming integrations leaves the others alone, also those that are
         // gone from the config.
@@ -162,7 +172,7 @@ impl App {
         let names: Vec<String> = if everything {
             self.config.integrations.keys().cloned().collect()
         } else {
-            names.to_vec()
+            names
         };
         if names.is_empty() && self.gone()?.is_empty() {
             bail!(
@@ -291,10 +301,11 @@ impl App {
             let update = match update {
                 Ok(update) => update,
                 Err(e) => {
+                    let (code, _) = omnifob_core::classify(&e);
                     let unsaved = names.into_iter().map(|integration| Failure {
                         integration,
                         found: true,
-                        error: anyhow::anyhow!("{e:#}"),
+                        error: Coded::new(code, format!("{e:#}")).into(),
                     });
                     report.failures.extend(unsaved);
                     report.unsaved = Some(e);

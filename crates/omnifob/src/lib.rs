@@ -268,6 +268,22 @@ fn command() -> clap::Command {
 /// fob writes into other tools' files.
 pub(crate) static CONFIG_FLAG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+/// The config in use. Its path goes into JSON, which holds only Unicode: into
+/// what commands print, and into the synced profiles to say whose they are.
+fn config_file() -> anyhow::Result<std::path::PathBuf> {
+    let file = paths::config_file()?;
+    if file.to_str().is_none() {
+        let shown = file.display().to_string();
+        return Err(omnifob_core::Coded::new(
+            omnifob_core::Code::ConfigInvalid,
+            format!("the path of the config file {shown} is not valid Unicode; rename or move it"),
+        )
+        .with("path", shown)
+        .into());
+    }
+    Ok(file)
+}
+
 /// Fails when `file` was named with `--config` or `OMNIFOB_CONFIG` and is
 /// not there: taken for an empty config, a mistyped path would drop the
 /// profiles synced from it. The default file may be missing before first use.
@@ -515,8 +531,8 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
     }
     // `fob config check` validates offline and formats errors as JSON when asked.
     if let Command::Config(ConfigCommand::Check { json }) = &command {
-        let config_file = paths::config_file()?;
-        let result: anyhow::Result<Config> = (|| {
+        let result: anyhow::Result<_> = (|| {
+            let config_file = config_file()?;
             check_named_config(&config_file)?;
             let config = Config::load(&config_file)?;
             config.validate_offline().map_err(|e| {
@@ -527,10 +543,10 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
                 )
                 .with("path", config_file.display().to_string())
             })?;
-            Ok(config)
+            Ok((config_file, config))
         })();
         return match result {
-            Ok(config) => {
+            Ok((config_file, config)) => {
                 if *json {
                     let value = serde_json::json!({
                         "ok": true,
@@ -574,7 +590,7 @@ async fn run(cli: Cli, hints: &mut LoginHints) -> anyhow::Result<ExitCode> {
             Err(e) => Err(e),
         };
     }
-    let config_file = paths::config_file()?;
+    let config_file = config_file()?;
     // `fob import --write` and `fob add` may create it.
     if !matches!(command, Command::Import(_) | Command::Add { .. }) {
         check_named_config(&config_file)?;
