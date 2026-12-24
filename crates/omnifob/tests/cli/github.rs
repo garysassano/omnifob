@@ -590,6 +590,53 @@ fn shim_works_with_invalid_config() {
     assert!(shims.join(shim).is_file());
 }
 
+/// A launcher of the user's own that mentions fob's shim is not one, and
+/// `--force` replaces a link to another program rather than the program.
+#[cfg(unix)]
+#[test]
+fn shim_replaces_only_what_fob_wrote() {
+    let fob = Fob::new("gh-shim-mine");
+    let shims = fob.root.join("shims");
+    std::fs::create_dir_all(&shims).unwrap();
+    let (gh, args) = (
+        shims.join("gh"),
+        ["shim", "gh", "--dir", shims.to_str().unwrap()],
+    );
+    let forced = [&args[..], &["--force"]].concat();
+    let read = |file: &Path| std::fs::read_to_string(file).unwrap();
+    for mine in [
+        "#!/bin/sh\n# not a fob shim: mine\nexec /opt/gh \"$@\"\n",
+        // One of fob's that was changed since.
+        "#!/bin/sh\n# fob shim: gh runs\nexport GH_PAGER=cat\nexec fob gh \"$@\"\n",
+    ] {
+        std::fs::write(&gh, mine).unwrap();
+        let stderr = fob.fails(&args);
+        assert!(stderr.contains("is not fob's shim"), "{stderr}");
+        assert_eq!(read(&gh), mine);
+    }
+    fob.ok(&forced);
+    let shim = read(&gh);
+    fob.ok(&args);
+    assert_eq!(read(&gh), shim);
+
+    let link = |target: &Path| {
+        std::fs::remove_file(&gh).unwrap();
+        std::os::unix::fs::symlink(target, &gh).unwrap();
+    };
+    let real = fob.root.join("real-gh");
+    std::fs::write(&real, "real").unwrap();
+    link(&real);
+    fob.fails(&args);
+    fob.ok(&forced);
+    assert_eq!((read(&real).as_str(), read(&gh)), ("real", shim.clone()));
+    // A dotfiles manager's link to the shim stays a link.
+    std::fs::write(&real, &shim).unwrap();
+    link(&real);
+    fob.ok(&args);
+    assert!(gh.is_symlink());
+    assert_eq!(read(&real), shim);
+}
+
 /// `gh.exe` is the only `gh` left in its directory, since PowerShell would
 /// prefer `gh.ps1` to it and Git Bash `gh`. A file of any of those names that
 /// fob did not write refuses the shim, and then nothing is changed.
@@ -597,13 +644,13 @@ fn shim_works_with_invalid_config() {
 #[test]
 fn windows_shim_is_the_only_gh_in_its_directory() {
     let fob = Fob::new("gh-shim-windows");
-    let script = "# fob shim: an earlier one";
+    let batch = "@rem fob shim: an earlier one\r\n@fob gh %*\r\n";
     for mine in ["gh.exe", "gh", "gh.cmd", "gh.bat", "gh.ps1"] {
         let shims = fob.root.join(format!("shims-{mine}"));
         let args = ["shim", "gh", "--dir", shims.to_str().unwrap()];
         std::fs::create_dir_all(&shims).unwrap();
-        for name in ["gh", "gh.cmd", "gh.ps1", "other.cmd"] {
-            std::fs::write(shims.join(name), script).unwrap();
+        for name in ["gh.cmd", "other.cmd"] {
+            std::fs::write(shims.join(name), batch).unwrap();
         }
         std::fs::write(shims.join(mine), "mine").unwrap();
         let before = entries(&shims);
@@ -618,7 +665,7 @@ fn windows_shim_is_the_only_gh_in_its_directory() {
         fob.ok(&[&args[..], &["--force"]].concat());
         assert_eq!(entries(&shims), ["gh.exe", "other.cmd"]);
         // Its own files are replaced without --force.
-        std::fs::write(shims.join("gh.ps1"), script).unwrap();
+        std::fs::write(shims.join("gh.cmd"), batch).unwrap();
         fob.ok(&args);
         assert_eq!(entries(&shims), ["gh.exe", "other.cmd"]);
     }
