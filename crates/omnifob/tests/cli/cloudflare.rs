@@ -563,6 +563,66 @@ permissions = ["Workers Scripts Write"]
     );
 }
 
+/// `fob remove` ends the session last: a token it could not delete can only
+/// be deleted with that session, so the next try needs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_keeps_the_session_while_a_minted_token_is_left() {
+    let server = MockServer::start().await;
+    mount_cloudflare(&server).await;
+    let fob = Fob::new("cf-remove")
+        .with_var("OMNIFOB_CLOUDFLARE_API", &server.uri())
+        .with_var("OMNIFOB_CLOUDFLARE_DASH", &server.uri());
+    fob.write_config(
+        r#"[integrations.cf]
+type = "cloudflare"
+client_id = "client-1"
+
+[integrations.cf.templates.dev]
+permissions = ["Workers Scripts Write"]
+"#,
+    );
+    fob.put_secret(
+        "cloudflare/cf/oauth",
+        &json!({
+            "access_token": "oauth-access-1",
+            "expires_at": "2100-01-01T00:00:00Z",
+            "refresh_token": "oauth-refresh-1",
+            "scopes": ["account-api-tokens.write", "workers-scripts.write"],
+            "client_id": "client-1",
+        }),
+    );
+    fob.ok(&["sync"]);
+    exec_child(&fob, "cf/acme/dev", &[], &["CLOUDFLARE_API_TOKEN"]);
+    let revoked = async || {
+        let requests = server.received_requests().await.unwrap();
+        let revoked = requests.iter().filter(|r| r.url.path() == "/oauth2/revoke");
+        revoked.count()
+    };
+
+    Mock::given(method("DELETE"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "success": false,
+            "errors": [{ "code": 9109, "message": "not now" }],
+        })))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let stderr = fob.fails(&["remove", "cf", "--yes"]);
+    assert!(
+        stderr.contains("could not delete minted tokens") && stderr.contains("kept 'cf'"),
+        "{stderr}"
+    );
+    assert_eq!(revoked().await, 0);
+    assert!(fob.secret("cloudflare/cf/oauth").exists());
+
+    fob.ok(&["remove", "cf", "--yes"]);
+    assert_eq!(deleted_tokens(&server).await.last().unwrap(), "minted-1");
+    // The refresh token and the access token.
+    assert_eq!(revoked().await, 2);
+    assert!(!fob.secret("cloudflare/cf/oauth").exists());
+}
+
 /// A later consent that leaves an account out takes its profiles away at
 /// the next sync. A token minted in it stays tracked with its account, so
 /// `revoke --all` still deletes it there.

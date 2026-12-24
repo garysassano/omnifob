@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 /// One GitHub account, whose token gh, git and other tools get.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GitHubConfig {
     /// The GitHub account this integration signs in as: its username, as

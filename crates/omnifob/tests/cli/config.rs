@@ -1224,6 +1224,44 @@ async fn remove_interactive_picker_and_confirmation() {
     assert!(!fob.secret("aws-sso/acme/token").exists());
 }
 
+/// The question whether to remove an integration keeps no other command from
+/// editing the config. What the name stands for by the time of the answer has
+/// to be what was asked about: another integration of that name is kept, with
+/// its sign-in.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn remove_takes_only_what_was_confirmed() {
+    let (fob, server) = synced_portal("remove-changed").await;
+    Mock::given(method("POST"))
+        .and(path("/logout"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let config = || std::fs::read_to_string(fob.config_file()).unwrap();
+
+    let mut t = Terminal::run(fob.command(&["remove", "acme"]), 100);
+    t.wait_for("Confirm removal?", 1);
+    let changed = config().replace("eu-central-1", "eu-west-3");
+    fob.write_config(&changed);
+    t.type_in("y\r");
+    assert!(!t.child.wait().unwrap().success());
+    t.wait_for("nothing was removed", 1);
+    assert_eq!(config(), changed);
+    assert!(fob.secret("aws-sso/acme/token").exists());
+    let requests = server.received_requests().await.unwrap();
+    assert!(requests.iter().all(|r| r.url.path() != "/logout"));
+
+    // Another integration added meanwhile is no reason to stop.
+    let mut t = Terminal::run(fob.command(&["remove", "acme"]), 100);
+    t.wait_for("Confirm removal?", 1);
+    fob.ok(&["add", "gcp", "other"]);
+    t.type_in("y\r");
+    assert!(t.child.wait().unwrap().success(), "{}", t.text());
+    let left = config();
+    assert!(!left.contains("integrations.acme"), "{left}");
+    assert!(left.contains("[integrations.other]"), "{left}");
+}
+
 #[cfg(unix)]
 #[test]
 fn add_interactive_picker_is_sorted_and_uses_login_ui_styling() {

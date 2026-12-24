@@ -11,7 +11,7 @@ use crate::credentials::Redacted;
 /// A Google account (`type = "gcp"`), signed in the way `gcloud auth login`
 /// signs in. Profiles are the account itself in each project, and service
 /// accounts it may impersonate.
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GcpConfig {
     /// The projects to offer; by default every active project the account

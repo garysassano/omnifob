@@ -1297,7 +1297,8 @@ impl App {
 
     /// Like [`Self::sign_out`], but stops before deleting local sign-in state
     /// if any remote revocation fails so the caller can preserve the config
-    /// and let the user retry.
+    /// and let the user retry. The session outlives tokens it could not
+    /// delete, as only it can delete them on the next try.
     pub(crate) async fn sign_out_strict(&mut self, name: &str) -> anyhow::Result<LogoutOutcome> {
         self.sign_out_with(name, true).await
     }
@@ -1326,6 +1327,9 @@ impl App {
                     run: None,
                     message: format!("could not delete minted tokens: {e:#}"),
                 }),
+            }
+            if keep_on_remote_failure && !outcome.remote_failures.is_empty() {
+                return outcome;
             }
             if let Integration::AwsSso(config) = &integration {
                 match aws::sso::end_session(name, config).await {

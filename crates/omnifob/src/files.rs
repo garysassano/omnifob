@@ -89,6 +89,22 @@ pub(crate) fn aws_config_file(
         .context("cannot find the AWS config file; pass --file")
 }
 
+/// Says so when the AWS config still has profiles exported for
+/// `integration`, which has gone or has another name now.
+pub(crate) fn warn_of_exported(integration: &str) {
+    let Ok(path) = aws_config_file(None) else {
+        return;
+    };
+    if std::fs::read_to_string(&path)
+        .is_ok_and(|text| text.contains(&format!(" creds {integration}/")))
+    {
+        eprintln!(
+            "fob: {} still has profiles for '{integration}'; run `fob export aws-config --write` to update them",
+            path.display()
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

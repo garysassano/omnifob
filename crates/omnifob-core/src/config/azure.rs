@@ -67,7 +67,7 @@ impl AzureCloud {
 
 /// A Microsoft Entra ID account (`type = "azure"`), signed in the way
 /// `az login` signs in. Profiles are the account in each subscription.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AzureConfig {
     /// The Azure cloud: `public` (default), `us-gov` or `china`.

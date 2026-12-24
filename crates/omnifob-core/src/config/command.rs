@@ -13,7 +13,7 @@ use super::{opt_duration, parse_url};
 /// (`{"env": {...}, "expires_at": "<RFC 3339>"}`, as `fob creds` prints)
 /// or the AWS `credential_process` format. Credentials with an expiry are
 /// cached until then; credentials without one are fetched for each use.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CommandConfig {
     /// The program and its arguments, run without a shell. The program is a
