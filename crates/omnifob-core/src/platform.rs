@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 /// A command for a program of the system's that omnifob runs for itself,
 /// such as `powershell.exe`, without the vault's passphrase in its
 /// environment.
-pub(crate) fn command(program: &str) -> std::process::Command {
+pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let mut command = std::process::Command::new(program);
     command.env_remove(crate::context::VAULT_PASSPHRASE_VAR);
     command
@@ -45,6 +45,67 @@ pub fn wsl_interop() -> bool {
 /// the shell would find it, without running it.
 pub fn on_path(program: &str) -> bool {
     find_on_path(program).is_some()
+}
+
+/// Where WSL mounts `C:`: under `/mnt/`, or the `root` of `[automount]` in
+/// `/etc/wsl.conf`.
+pub(crate) fn wsl_c_drive() -> std::path::PathBuf {
+    let conf = std::fs::read_to_string("/etc/wsl.conf").unwrap_or_default();
+    std::path::PathBuf::from(automount_root(&conf).unwrap_or_else(|| "/mnt/".to_string())).join("c")
+}
+
+/// The `root` of `[automount]` in a `wsl.conf`'s text, if set.
+fn automount_root(conf: &str) -> Option<String> {
+    let mut in_automount = false;
+    for line in conf.lines() {
+        let line = line.split(['#', ';']).next().unwrap_or_default().trim();
+        if let Some(section) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            in_automount = section.trim().eq_ignore_ascii_case("automount");
+        } else if in_automount
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("root")
+        {
+            let value = value.trim().trim_matches('"');
+            return (!value.is_empty()).then(|| value.to_string());
+        }
+    }
+    None
+}
+
+/// Resolves a Windows system program on WSL: first on `PATH`, then at its
+/// standard path under Windows' `C:` mount (respecting `[automount] root` in
+/// `/etc/wsl.conf`) when WSL interop is enabled. Sessions started outside
+/// `wsl.exe` (`systemd --user` services, `sshd`, cron, or
+/// `appendWindowsPath=false`) omit Windows folders from `PATH` even though WSL
+/// interop still runs `.exe` binaries by full path.
+pub fn wsl_windows_program(program: &str) -> Option<std::path::PathBuf> {
+    if let Some(found) = find_on_path(program) {
+        return Some(found);
+    }
+    if !(cfg!(target_os = "linux") && is_wsl() && wsl_interop()) {
+        return None;
+    }
+    wsl_windows_fallback(&wsl_c_drive(), program)
+}
+
+fn wsl_windows_fallback(c_drive: &std::path::Path, program: &str) -> Option<std::path::PathBuf> {
+    let relative: &[&str] = match program {
+        "powershell.exe" => &[
+            "Windows",
+            "System32",
+            "WindowsPowerShell",
+            "v1.0",
+            "powershell.exe",
+        ],
+        "cmd.exe" => &["Windows", "System32", "cmd.exe"],
+        "reg.exe" => &["Windows", "System32", "reg.exe"],
+        "clip.exe" => &["Windows", "System32", "clip.exe"],
+        _ => return None,
+    };
+    let candidate = relative
+        .iter()
+        .fold(c_drive.to_path_buf(), |dir, part| dir.join(part));
+    is_executable(&candidate).then_some(candidate)
 }
 
 /// The executable file named `program` in the first `PATH` directory that
@@ -115,5 +176,42 @@ mod tests {
         assert!(!on_path("/bin/sh"));
         assert!(!on_path("bin/sh"));
         assert!(!on_path(""));
+    }
+
+    #[test]
+    fn wsl_mounts_drives_where_wsl_conf_says() {
+        assert_eq!(automount_root(""), None);
+        assert_eq!(
+            automount_root(
+                "[boot]\nroot = /x/\n[automount]\nenabled = true\nroot = \"/win/\" # drives\n"
+            ),
+            Some("/win/".to_string())
+        );
+        assert_eq!(automount_root("[automount]\nroot =\n"), None);
+    }
+
+    #[test]
+    fn wsl_windows_fallback_finds_executable_system_programs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("omnifob-wsl-prog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let ps = dir.join("Windows/System32/WindowsPowerShell/v1.0/powershell.exe");
+        let reg = dir.join("Windows/System32/reg.exe");
+        std::fs::create_dir_all(ps.parent().unwrap()).unwrap();
+        std::fs::write(&ps, "").unwrap();
+        std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(&reg, "").unwrap();
+        std::fs::set_permissions(&reg, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(
+            wsl_windows_fallback(&dir, "powershell.exe").as_deref(),
+            Some(ps.as_path())
+        );
+        assert_eq!(wsl_windows_fallback(&dir, "reg.exe"), None);
+        assert_eq!(wsl_windows_fallback(&dir, "cmd.exe"), None);
+        assert_eq!(wsl_windows_fallback(&dir, "unknown.exe"), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

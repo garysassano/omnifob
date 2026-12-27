@@ -894,12 +894,13 @@ fn find_linux(install: &Install) -> Option<Location> {
 }
 
 /// A Windows install folder as WSL sees it: Program Files on `C:`, where
-/// WSL mounts it ([`wsl_c_drive`]); the per-user `%LOCALAPPDATA%` is asked
-/// of Windows once, only when a browser is not in Program Files.
+/// WSL mounts it ([`crate::platform::wsl_c_drive`]); the per-user
+/// `%LOCALAPPDATA%` is asked of Windows once, only when a browser is not in
+/// Program Files.
 fn wsl_windows_root(root: WindowsRoot) -> Option<PathBuf> {
     match root {
-        ProgramFiles => Some(wsl_c_drive().join("Program Files")),
-        ProgramFilesX86 => Some(wsl_c_drive().join("Program Files (x86)")),
+        ProgramFiles => Some(crate::platform::wsl_c_drive().join("Program Files")),
+        ProgramFilesX86 => Some(crate::platform::wsl_c_drive().join("Program Files (x86)")),
         LocalAppData => {
             static LOCAL_APP_DATA: OnceLock<Option<PathBuf>> = OnceLock::new();
             LOCAL_APP_DATA
@@ -909,43 +910,19 @@ fn wsl_windows_root(root: WindowsRoot) -> Option<PathBuf> {
     }
 }
 
-/// Where WSL mounts `C:`: under `/mnt/`, or the `root` of `[automount]` in
-/// `/etc/wsl.conf`.
-fn wsl_c_drive() -> PathBuf {
-    let conf = std::fs::read_to_string("/etc/wsl.conf").unwrap_or_default();
-    PathBuf::from(automount_root(&conf).unwrap_or_else(|| "/mnt/".to_string())).join("c")
-}
-
-/// The `root` of `[automount]` in a `wsl.conf`'s text, if set.
-fn automount_root(conf: &str) -> Option<String> {
-    let mut in_automount = false;
-    for line in conf.lines() {
-        let line = line.split(['#', ';']).next().unwrap_or_default().trim();
-        if let Some(section) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            in_automount = section.trim().eq_ignore_ascii_case("automount");
-        } else if in_automount
-            && let Some((key, value)) = line.split_once('=')
-            && key.trim().eq_ignore_ascii_case("root")
-        {
-            let value = value.trim().trim_matches('"');
-            return (!value.is_empty()).then(|| value.to_string());
-        }
-    }
-    None
-}
-
 /// The folder a Windows environment variable such as `LOCALAPPDATA` names,
 /// as WSL sees it.
 fn wsl_windows_folder(var: &str) -> Option<PathBuf> {
     if !crate::platform::wsl_interop() {
         return None;
     }
+    let cmd_exe = crate::platform::wsl_windows_program("cmd.exe")?;
     // cmd.exe warns about a Linux working directory, so start it in C:.
     // `/u` writes UTF-16LE stdout, preserving non-ASCII Windows usernames
     // regardless of the OEM code page.
-    let mut cmd = crate::platform::command("cmd.exe");
+    let mut cmd = crate::platform::command(cmd_exe);
     cmd.args(["/d", "/u", "/c", &format!("echo %{var}%")])
-        .current_dir(wsl_c_drive());
+        .current_dir(crate::platform::wsl_c_drive());
     let stdout = process::run(&mut cmd, None, Limits::PROBE)
         .ok()?
         .success()?;
@@ -1728,18 +1705,6 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[test]
-    fn wsl_mounts_drives_where_wsl_conf_says() {
-        assert_eq!(automount_root(""), None);
-        assert_eq!(
-            automount_root(
-                "[boot]\nroot = /x/\n[automount]\nenabled = true\nroot = \"/win/\" # drives\n"
-            ),
-            Some("/win/".to_string())
-        );
-        assert_eq!(automount_root("[automount]\nroot =\n"), None);
     }
 
     #[test]

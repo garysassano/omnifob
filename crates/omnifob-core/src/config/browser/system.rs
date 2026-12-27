@@ -137,9 +137,10 @@ fn detect() -> Option<BrowserType> {
         if !crate::platform::wsl_interop() {
             return None;
         }
-        let mut reg = command("reg.exe");
+        let reg_exe = crate::platform::wsl_windows_program("reg.exe")?;
+        let mut reg = command(reg_exe);
         // A Windows program warns about a Linux working directory.
-        reg.current_dir(super::wsl_c_drive());
+        reg.current_dir(crate::platform::wsl_c_drive());
         from_prog_id(&registry_prog_id(&output(&mut reg_query(reg))?)?)
     } else {
         let id = output(command("xdg-settings").args(["get", "default-web-browser"]))?;

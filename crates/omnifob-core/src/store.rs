@@ -79,8 +79,9 @@ impl Keychain {
 pub(crate) struct Selected {
     name: String,
     store: Arc<CredentialStore>,
-    /// Whether long-lived values are also sealed with Windows DPAPI.
-    wsl: OnceLock<bool>,
+    /// Resolved `powershell.exe` path when long-lived values are also sealed
+    /// with Windows DPAPI on WSL.
+    wsl: OnceLock<Option<std::path::PathBuf>>,
 }
 
 impl Selected {
@@ -255,6 +256,12 @@ pub fn read<T: DeserializeOwned>(key: &str) -> anyhow::Result<Read<T>> {
         Ok(json) => Some(json),
         Err(KeyringError::NoEntry) if wsl::persisted(key) && wsl::enabled(&cx) => {
             restore(&cx, store, key)?
+        }
+        Err(KeyringError::NoEntry) if wsl::unreachable_for(&cx, key) => {
+            bail!(
+                "'{key}' is sealed in the WSL Windows DPAPI vault ({}), but Windows interop or powershell.exe is unavailable in this session",
+                wsl::dir(&cx)?.display()
+            );
         }
         Err(KeyringError::NoEntry) => return Ok(Read::Absent),
         Err(e) => return Err(e).with_context(|| format!("reading keychain entry '{key}'")),
@@ -491,6 +498,11 @@ pub fn description() -> anyhow::Result<String> {
             "{store}, persisted with Windows DPAPI in {}",
             wsl::dir(&cx)?.display()
         )
+    } else if wsl::unreachable_with_copies(&cx) {
+        format!(
+            "{store} (Windows DPAPI vault in {} is unreachable in this session)",
+            wsl::dir(&cx)?.display()
+        )
     } else if store == "keyutils" {
         "keyutils (lost on reboot)".to_string()
     } else {
@@ -694,22 +706,68 @@ mod wsl {
     const PROTECT: &str = "$b=[Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()); Add-Type -AssemblyName System.Security; [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect($b,$null,'CurrentUser'))";
     const UNPROTECT: &str = "$b=[Convert]::FromBase64String([Console]::In.ReadToEnd().Trim()); Add-Type -AssemblyName System.Security; [Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser'))";
 
-    pub fn enabled(cx: &Context) -> bool {
+    pub fn powershell(cx: &Context) -> Option<PathBuf> {
         #[cfg(test)]
-        if tests::FAKE_DPAPI.with_borrow(Option::is_some) {
-            return !tests::SEALING_OFF.get();
+        if let Some(fake) = tests::FAKE_DPAPI.with_borrow(Clone::clone) {
+            return (cx.wsl_dpapi() && !tests::SEALING_OFF.get()).then_some(fake);
         }
         let Ok(store) = cx.store() else {
-            return false;
+            return None;
         };
-        *store.wsl.get_or_init(|| {
-            cfg!(target_os = "linux")
-                && store.name == "keyutils"
-                && cx.wsl_dpapi()
-                && crate::platform::is_wsl()
-                && crate::platform::wsl_interop()
-                && crate::platform::on_path("powershell.exe")
-        })
+        store
+            .wsl
+            .get_or_init(|| {
+                (cfg!(target_os = "linux")
+                    && store.name == "keyutils"
+                    && cx.wsl_dpapi()
+                    && crate::platform::is_wsl()
+                    && crate::platform::wsl_interop())
+                .then(|| crate::platform::wsl_windows_program("powershell.exe"))
+                .flatten()
+            })
+            .clone()
+    }
+
+    pub fn enabled(cx: &Context) -> bool {
+        powershell(cx).is_some()
+    }
+
+    /// Whether Windows DPAPI sealing is wanted on this WSL store, but
+    /// Windows interop or `powershell.exe` is currently unreachable.
+    fn unreachable(cx: &Context) -> bool {
+        if !cx.wsl_dpapi() || enabled(cx) {
+            return false;
+        }
+        #[cfg(test)]
+        if tests::FAKE_DPAPI.with_borrow(Option::is_some) {
+            return tests::SEALING_OFF.get();
+        }
+        cfg!(target_os = "linux")
+            && crate::platform::is_wsl()
+            && cx.store().is_ok_and(|store| store.name == "keyutils")
+    }
+
+    /// Whether `key` has a sealed DPAPI copy on disk that cannot be unsealed
+    /// because Windows interop or `powershell.exe` is unreachable.
+    pub fn unreachable_for(cx: &Context, key: &str) -> bool {
+        persisted(key)
+            && unreachable(cx)
+            && may_have_copies(cx)
+            && file(cx, key).is_ok_and(|path| path.is_file())
+    }
+
+    /// Whether the DPAPI vault holds at least one sealed copy on disk while
+    /// Windows interop or `powershell.exe` is unreachable.
+    pub fn unreachable_with_copies(cx: &Context) -> bool {
+        unreachable(cx)
+            && may_have_copies(cx)
+            && dir(cx).is_ok_and(|vault| {
+                std::fs::read_dir(vault).is_ok_and(|entries| {
+                    entries
+                        .flatten()
+                        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "dpapi"))
+                })
+            })
     }
 
     /// Whether copies can be here, sealed now or while sealing was on: on
@@ -768,7 +826,7 @@ mod wsl {
     const TIMEOUT: Duration = Duration::from_secs(30);
 
     /// Runs a DPAPI script with base64 on stdin; returns base64 from stdout.
-    fn dpapi(script: &str, input_b64: &str) -> anyhow::Result<String> {
+    fn dpapi(cx: &Context, script: &str, input_b64: &str) -> anyhow::Result<String> {
         #[cfg(test)]
         if let Some(fake) = tests::FAKE_DPAPI.with_borrow(Clone::clone) {
             let mut command = Command::new("/bin/sh");
@@ -780,7 +838,9 @@ mod wsl {
             command.args(["-Command", script]);
             return run(command, input_b64, TIMEOUT);
         }
-        let mut command = crate::platform::command("powershell.exe");
+        let program = powershell(cx)
+            .ok_or_else(|| anyhow!("Windows DPAPI is unavailable: powershell.exe was not found"))?;
+        let mut command = crate::platform::command(program);
         command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
         run(command, input_b64, TIMEOUT)
     }
@@ -824,7 +884,7 @@ mod wsl {
         if !persisted(key) || !enabled(cx) {
             return Ok(());
         }
-        let sealed = dpapi(PROTECT, &BASE64.encode(json.as_bytes()))?;
+        let sealed = dpapi(cx, PROTECT, &BASE64.encode(json.as_bytes()))?;
         // The directory and file are the user's only: even sealed, the file
         // names give away integrations and profiles.
         crate::files::create_private_dir(cx.state_dir()?)?;
@@ -841,7 +901,7 @@ mod wsl {
             Err(e) => return Err(e.into()),
         };
         let plain = BASE64
-            .decode(dpapi(UNPROTECT, sealed.trim())?)
+            .decode(dpapi(cx, UNPROTECT, sealed.trim())?)
             .context("decoding the output of Windows DPAPI")?;
         Ok(Some(String::from_utf8(plain)?))
     }

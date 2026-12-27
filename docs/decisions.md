@@ -1222,3 +1222,10 @@ This replaces the two scripts of the day before. PowerShell starts a batch file 
 - **Not a small program of its own**, which every archive, `cargo install` and package would have to carry, and which would be on `PATH` under a name nobody types.
 - **The mark is at the end of the file**, after the program, where Windows ignores it. fob looks for it in the first and last bytes of a file, so it still never takes the shim for the real gh.
 - **The only `gh` in its directory.** PowerShell prefers `gh.ps1` and Git Bash `gh` to `gh.exe`, so those and the batch files are removed when they are fob's, and refuse the shim when they are not, unless `--force`. All are checked before anything is written.
+
+## 2026-12-27: Windows helpers on WSL fall back past `PATH`, and an unreachable DPAPI vault fails loudly
+
+Sessions started outside `wsl.exe` (`systemd --user` services such as remote terminal daemons, `sshd`, cron, or `appendWindowsPath=false`) omit Windows folders from `PATH`, even though WSL2's `binfmt_misc` interop still runs `.exe` binaries by full path. Previously `fob` looked up `powershell.exe`, `cmd.exe`, `reg.exe` and `clip.exe` on `PATH` alone, so DPAPI unsealing quietly turned off and every integration appeared signed out despite sealed `.dpapi` copies sitting on disk.
+
+- **`platform::wsl_windows_program`** checks `PATH` first (so explicit overrides and test shims still win), then falls back to the standard path under Windows' `C:` mount (`wsl_c_drive()`, honoring `[automount] root` in `/etc/wsl.conf`) whenever WSL interop is enabled.
+- **No silent "signed out" when sealed copies exist.** If `OMNIFOB_WSL_DPAPI` is enabled on WSL and a `.dpapi` file exists on disk while interop or `powershell.exe` is genuinely unreachable, reading fails with an error naming the vault and `fob status` reports the vault as unreachable rather than telling the user to sign in again. Setting `OMNIFOB_WSL_DPAPI=0` still treats the sealed copies as absent.

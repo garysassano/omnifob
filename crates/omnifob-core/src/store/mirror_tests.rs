@@ -506,3 +506,38 @@ fn a_dpapi_failure_keeps_what_it_printed_out() {
         "{error:#?}"
     );
 }
+
+/// When a sealed copy is on disk after a restart and Windows interop is
+/// unreachable, reading says the DPAPI vault is unreachable instead of
+/// reporting the integration as signed out.
+#[test]
+fn a_sealed_copy_reports_when_windows_is_unreachable() {
+    let t = Setup::new("unreachable-dpapi");
+    set("first").unwrap();
+    t.restart();
+    SEALING_OFF.set(true);
+
+    let err = get().unwrap_err();
+    assert!(
+        format!("{err:#}").contains("WSL Windows DPAPI vault"),
+        "{err:#}"
+    );
+    let desc = super::description().unwrap();
+    assert!(desc.contains("unreachable in this session"), "{desc}");
+
+    // Turning DPAPI off explicitly (`OMNIFOB_WSL_DPAPI=0`) treats the sealed
+    // copy as absent rather than an error.
+    let _off = crate::Context::builder()
+        .state_dir(t.dir.clone())
+        .keychain(Keychain::Custom {
+            name: "scripted".to_string(),
+            store: Arc::new(Scripted {
+                inner: t.inner.clone(),
+                failures: t.failures.clone(),
+            }),
+        })
+        .wsl_dpapi(false)
+        .build()
+        .enter();
+    assert_eq!(get().unwrap(), None);
+}
