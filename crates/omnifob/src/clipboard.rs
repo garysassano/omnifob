@@ -2,6 +2,7 @@
 //! copied in the browser reaches omnifob without being pasted on screen, and
 //! writing to it, over SSH through the local terminal.
 
+use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::process::Command;
 use std::time::Duration;
@@ -11,30 +12,45 @@ use omnifob_core::process::{self, Limits};
 
 /// Commands that print the clipboard, in order of preference for this
 /// platform.
-fn readers() -> Vec<(&'static str, Vec<&'static str>)> {
+fn readers() -> Vec<(&'static str, OsString, Vec<&'static str>)> {
     // Windows PowerShell writes to a pipe in the console's code page unless
     // told otherwise, which mangles anything outside ASCII.
-    let powershell = (
-        "powershell.exe",
-        vec![
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard",
-        ],
-    );
+    let ps_args = vec![
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-Clipboard",
+    ];
     if cfg!(target_os = "macos") {
-        vec![("pbpaste", vec![])]
+        vec![("pbpaste", OsString::from("pbpaste"), vec![])]
     } else if cfg!(windows) {
-        vec![powershell]
+        vec![("powershell.exe", OsString::from("powershell.exe"), ps_args)]
     } else {
         let mut readers = Vec::new();
-        if omnifob_core::platform::is_wsl() {
-            readers.push(powershell);
+        let wsl_ps_fallback = if omnifob_core::platform::is_wsl() {
+            if let Some(on_path) = omnifob_core::platform::find_on_path("powershell.exe") {
+                readers.push(("powershell.exe", OsString::from(on_path), ps_args.clone()));
+                None
+            } else {
+                omnifob_core::platform::wsl_windows_program("powershell.exe")
+            }
+        } else {
+            None
+        };
+        readers.push(("wl-paste", OsString::from("wl-paste"), vec!["--no-newline"]));
+        readers.push((
+            "xclip",
+            OsString::from("xclip"),
+            vec!["-selection", "clipboard", "-o"],
+        ));
+        readers.push((
+            "xsel",
+            OsString::from("xsel"),
+            vec!["--clipboard", "--output"],
+        ));
+        if let Some(fallback) = wsl_ps_fallback {
+            readers.push(("powershell.exe", OsString::from(fallback), ps_args));
         }
-        readers.push(("wl-paste", vec!["--no-newline"]));
-        readers.push(("xclip", vec!["-selection", "clipboard", "-o"]));
-        readers.push(("xsel", vec!["--clipboard", "--output"]));
         readers
     }
 }
@@ -53,14 +69,14 @@ pub fn read() -> anyhow::Result<String> {
         max_output: MAX_TEXT,
     };
     let mut tried = Vec::new();
-    for (program, args) in readers() {
+    for (label, program, args) in readers() {
         let stdout = match process::run(Command::new(program).args(&args), None, limits) {
             Ok(done) if done.status.success() => done.stdout,
             Err(process::Error::TooMuchOutput(_)) => {
                 bail!("the clipboard holds more than 1 MiB; copy only the token or secret")
             }
             _ => {
-                tried.push(program);
+                tried.push(label);
                 continue;
             }
         };
@@ -72,19 +88,37 @@ pub fn read() -> anyhow::Result<String> {
 
 /// Commands that set the clipboard from their stdin, in order of preference
 /// for this platform.
-fn writers() -> Vec<(&'static str, Vec<&'static str>)> {
+fn writers() -> Vec<(&'static str, OsString, Vec<&'static str>)> {
     if cfg!(target_os = "macos") {
-        vec![("pbcopy", vec![])]
+        vec![("pbcopy", OsString::from("pbcopy"), vec![])]
     } else if cfg!(windows) {
-        vec![("clip.exe", vec![])]
+        vec![("clip.exe", OsString::from("clip.exe"), vec![])]
     } else {
         let mut writers = Vec::new();
-        if omnifob_core::platform::is_wsl() {
-            writers.push(("clip.exe", vec![]));
+        let wsl_clip_fallback = if omnifob_core::platform::is_wsl() {
+            if let Some(on_path) = omnifob_core::platform::find_on_path("clip.exe") {
+                writers.push(("clip.exe", OsString::from(on_path), vec![]));
+                None
+            } else {
+                omnifob_core::platform::wsl_windows_program("clip.exe")
+            }
+        } else {
+            None
+        };
+        writers.push(("wl-copy", OsString::from("wl-copy"), vec![]));
+        writers.push((
+            "xclip",
+            OsString::from("xclip"),
+            vec!["-selection", "clipboard"],
+        ));
+        writers.push((
+            "xsel",
+            OsString::from("xsel"),
+            vec!["--clipboard", "--input"],
+        ));
+        if let Some(fallback) = wsl_clip_fallback {
+            writers.push(("clip.exe", OsString::from(fallback), vec![]));
         }
-        writers.push(("wl-copy", vec![]));
-        writers.push(("xclip", vec!["-selection", "clipboard"]));
-        writers.push(("xsel", vec!["--clipboard", "--input"]));
         writers
     }
 }
@@ -119,7 +153,7 @@ pub fn write(text: &str) -> anyhow::Result<&'static str> {
         return Ok("to your terminal's clipboard (OSC 52)");
     }
     let mut tried = Vec::new();
-    for (program, args) in writers() {
+    for (label, program, args) in writers() {
         // A tool that exits without reading (no display for it) fails the
         // write, and the next one is tried; each is reaped either way.
         let status = process::run_quietly(
@@ -130,7 +164,7 @@ pub fn write(text: &str) -> anyhow::Result<&'static str> {
         if status.is_ok_and(|s| s.success()) {
             return Ok("to the clipboard");
         }
-        tried.push(program);
+        tried.push(label);
     }
     bail!(
         "could not write to the clipboard (tried {}); use --print",

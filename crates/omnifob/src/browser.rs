@@ -224,8 +224,11 @@ fn windows_start(url: &str) -> (String, Vec<String>) {
     );
     let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
+    let program = omnifob_core::platform::wsl_windows_program("powershell.exe")
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "powershell.exe".to_string());
     (
-        "powershell.exe".to_string(),
+        program,
         ["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]
             .map(String::from)
             .to_vec(),
@@ -266,7 +269,12 @@ mod tests {
 
     fn decoded_script(url: &str) -> String {
         let (program, args) = windows_start(url);
-        assert_eq!(program, "powershell.exe");
+        assert_eq!(
+            std::path::Path::new(&program)
+                .file_name()
+                .and_then(|n| n.to_str()),
+            Some("powershell.exe")
+        );
         assert_eq!(
             args[..3],
             ["-NoProfile", "-NonInteractive", "-EncodedCommand"]
