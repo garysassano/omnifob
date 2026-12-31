@@ -5,6 +5,7 @@ Status: 🆕 not looked at yet, 👀 watching, ⬜ wanted, ✅ done, ➖ does no
 
 | Date | Item | Status | Changelog | Blog | Notes |
 | --- | --- | --- | --- | --- | --- |
+| 2026-12-30 | Cloudflare One, Access - Post-quantum JWT signing in Cloudflare Access (beta) | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-30-access-post-quantum-jwt-signing/) |  |  |
 | 2026-12-21 | Analytics, Cloudflare CLI - CLI SQL commands use account-scoped endpoints | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-21-sql-account-scoped-endpoints/) |  |  |
 | 2026-12-21 | Cloudflare Observability, Analytics, Cloudflare Fundamentals - New Observability and Dashboards roles | 🆕 | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-21-observability-and-dashboards-roles/) |  |  |
 | 2026-12-18 | Realtime - Faster, more reliable TURN credential generation with new TURN keys | ➖ | [Changelog](https://developers.cloudflare.com/changelog/post/2026-12-18-turn-credential-keys/) |  | WebRTC Realtime TURN keys; omnifob does not manage Realtime TURN credentials. |
